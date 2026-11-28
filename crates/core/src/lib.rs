@@ -1518,6 +1518,43 @@ impl<D: DirectoryClient + ?Sized + 'static> Client<D> {
             > 0
     }
 
+    /// Acknowledgement outcome for a DM send. On success the peer's
+    /// consecutive-failure run resets to zero. On failure it increments; once
+    /// the run crosses `sw::SEND_FAIL_RESET_THRESHOLD` we *believe the link is
+    /// wedged* (the `connected` count still says "up", but no ack is coming
+    /// back — `dial_and_wait` would keep short-circuiting on that stale count).
+    /// We then force-reset the link: `Cmd::Disconnect` tears every connection
+    /// to the peer down (firing the `ConnectionClosed` that clears the dot +
+    /// the dialer's "already connected" dedup), and clearing `known_addrs` makes
+    /// the next send re-resolve the peer's endpoints from the *directory*
+    /// (their current NAT mapping) instead of redialing the same stale cached
+    /// address. This is the active fast path complementing the passive ping
+    /// probe (`swarm.rs`, `ping_fails`).
+    fn note_dm_ack(&self, peer: &PeerId, ok: bool) {
+        if ok {
+            self.running.send_fails.lock().unwrap().remove(peer);
+            return;
+        }
+        let should_reset = {
+            let mut m = self.running.send_fails.lock().unwrap();
+            let n = *m.entry(*peer).or_insert(0) + 1;
+            m.insert(*peer, n);
+            tracing::warn!(%peer, n, "[dm] send-ack failed");
+            if n >= sw::SEND_FAIL_RESET_THRESHOLD {
+                let _ = m.remove(peer);
+                true
+            } else {
+                false
+            }
+        };
+        if should_reset {
+            tracing::warn!(%peer, "[dm] send-ack reset threshold crossed — force-resetting wedged link");
+            let _ = self.running.cmd_tx.send(sw::Cmd::Disconnect { peer: *peer });
+            self.running.known_addrs.lock().unwrap().remove(peer);
+            self.running.dial_backoff.lock().unwrap().remove(&peer.to_base58());
+        }
+    }
+
     fn dial_suppressed(&self, peer: &str) -> bool {
         let (last, fails) = {
             let m = self.running.dial_backoff.lock().unwrap();
@@ -2898,6 +2935,15 @@ impl<D: DirectoryClient + ?Sized + 'static> Client<D> {
                     .await
             }
         };
+        let acked = outcome.is_ok();
+        // Track consecutive failures and force-reset a wedged link once the run
+        // crosses the threshold. Hooked here (once per user-visible send) rather
+        // than at each `send_with_ack` — the dialing path retries internally
+        // (round 1 + round 2), which would over-count and trip the threshold on
+        // a single send.
+        if let Ok(pid) = peer_base58.parse::<PeerId>() {
+            self.note_dm_ack(&pid, acked);
+        }
         match outcome {
             Ok(()) => {
                 if let Some(pool) = self.store.pool() {

@@ -492,6 +492,23 @@ pub struct Running {
     /// `link_direct`. A non-zero count (with zero direct) means the peer is
     /// reachable but only via the relay → the chat dot is yellow.
     pub link_relay: Arc<Mutex<HashMap<PeerId, u32>>>,
+    /// Consecutive ping timeouts per live connection (`ConnectionId` → count).
+    /// libp2p 0.56's ping behaviour does NOT drop a failing connection — it
+    /// only emits a `Failure` per timeout — so we track the run here and
+    /// `close_connection` once it crosses `PING_FAIL_DROP_THRESHOLD`. The
+    /// matching `ConnectionClosed` then clears the stale `connected` /
+    /// `link_*` counts that otherwise keep the status dot green/blue on a
+    /// half-open (zombie) link, and `dial_and_wait` is no longer short-circuited.
+    pub ping_fails: Arc<Mutex<HashMap<libp2p::swarm::ConnectionId, u32>>>,
+    /// Consecutive send-ack failures per peer. The ping probe (`ping_fails`
+    /// above) is the passive backstop; this is the *active* fast path — if the
+    /// peer claims to be connected (green/blue dot) but our sends keep timing
+    /// out without an ack, the link is wedged and `dial_and_wait` keeps
+    /// short-circuiting on the stale `connected` count. Once this crosses
+    /// `SEND_FAIL_RESET_THRESHOLD` the DM path issues `Cmd::Disconnect` + clears
+    /// the `known_addrs` cache so the next send tears the zombie down and
+    /// redials fresh from the directory. Reset to zero on any successful ack.
+    pub send_fails: Arc<Mutex<HashMap<PeerId, u32>>>,
     /// Live AutoNAT reachability verdict (`true` = outside node dialed us,
     /// `false` = private/blocked/unknown). Written from `swarm_loop` on
     /// `Autonat(StatusChanged)` events, read synchronously by the directory
@@ -701,6 +718,22 @@ pub const FAIL_LOG_REPEAT_MS: u64 = 60_000;
 pub const DM_RECONNECT_BASE_MS: u64 = 2_000;
 pub const DM_RECONNECT_MAX_MS: u64 = 60_000;
 pub const DIAL_BACKOFF_DUR: std::time::Duration = std::time::Duration::from_secs(6);
+/// Consecutive ping timeouts on a single connection before we declare it a
+/// zombie (half-open: the kernel thinks it's up but no packets get through).
+/// libp2p 0.56's ping behaviour does NOT auto-drop a failing connection — it
+/// only emits a `Failure` per timeout — so we track the run here and
+/// `close_connection` ourselves once it crosses this threshold. Two failures
+/// × 20 s timeout ≈ 40 s of liveness before we tear the link down; the matching
+/// `ConnectionClosed` then clears the stale `connected` / `link_*` counts that
+/// otherwise keep the status dot green/blue on a dead link.
+pub const PING_FAIL_DROP_THRESHOLD: u32 = 2;
+/// Consecutive send-ack failures (peer "connected" per the count, but no ack)
+/// before the DM path force-resets: `Cmd::Disconnect` + `known_addrs` clear, so
+/// the next send tears the zombie link down and redials from the directory.
+/// Three failures × 8 s ack timeout ≈ 24 s of a genuinely dead link before we
+/// escalate — low enough to unstick the user quickly, high enough that a single
+/// transient network blip does not nuke a healthy connection.
+pub const SEND_FAIL_RESET_THRESHOLD: u32 = 3;
 
 pub type EventRx = mpsc::UnboundedReceiver<ChatEvent>;
 
@@ -872,6 +905,9 @@ pub async fn boot(
     let link_direct: Arc<Mutex<HashMap<PeerId, u32>>> = Arc::new(Mutex::new(HashMap::new()));
     let link_relay: Arc<Mutex<HashMap<PeerId, u32>>> = Arc::new(Mutex::new(HashMap::new()));
     let known_addrs: Arc<Mutex<HashMap<PeerId, KnownAddr>>> = Arc::new(Mutex::new(HashMap::new()));
+    let ping_fails: Arc<Mutex<HashMap<libp2p::swarm::ConnectionId, u32>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let send_fails: Arc<Mutex<HashMap<PeerId, u32>>> = Arc::new(Mutex::new(HashMap::new()));
     let dialing: Arc<Mutex<std::collections::HashSet<PeerId>>> = Arc::new(Mutex::new(std::collections::HashSet::new()));
     let approved: Arc<Mutex<std::collections::HashSet<PeerId>>> = Arc::new(Mutex::new(std::collections::HashSet::new()));
     // Start UNKNOWN (false) — the heartbeat NAT diagnostic treats `false` as
@@ -929,6 +965,8 @@ pub async fn boot(
         injected: injected_tx.clone(),
         link_direct: Arc::clone(&link_direct),
         link_relay: Arc::clone(&link_relay),
+        ping_fails: Arc::clone(&ping_fails),
+        send_fails: Arc::clone(&send_fails),
         dialing: Arc::clone(&dialing),
         approved: Arc::clone(&approved),
         nat_public: Arc::clone(&nat_public),
@@ -1373,6 +1411,11 @@ async fn swarm_loop(
                         };
                         *running.connected.lock().unwrap().entry(peer_id).or_insert(0) += 1;
                         *bucket.lock().unwrap().entry(peer_id).or_insert(0) += 1;
+                        // A fresh, live link means the peer is reachable again —
+                        // clear any stale consecutive send-failure count carried
+                        // over from a previous wedged session so `note_dm_ack`
+                        // doesn't immediately re-trip the reset threshold.
+                        running.send_fails.lock().unwrap().remove(&peer_id);
                     tracing::debug!(
                         "[swarm] {peer_id} link_{kind}={count}",
                         kind = if is_relay { "relay" } else { "direct" },
@@ -1442,11 +1485,16 @@ async fn swarm_loop(
                         }
                     }
                 }
-                SwarmEvent::ConnectionClosed { peer_id, endpoint, .. } => {
+                SwarmEvent::ConnectionClosed { peer_id, endpoint, connection_id, .. } => {
                     tracing::debug!(
                         "[swarm] DISCONNECTED from {peer_id} endpoint={endpoint:?}"
                     );
                     {
+                        // A connection that is going away no longer needs a liveness
+                        // counter (also covers the case where we closed it ourselves
+                        // after `PING_FAIL_DROP_THRESHOLD` failures — the entry was
+                        // already there). Drop it so `ping_fails` can't grow unbounded.
+                        running.ping_fails.lock().unwrap().remove(&connection_id);
                         let mut m = running.connected.lock().unwrap();
                         let dropped_all = match m.get_mut(&peer_id) {
                             Some(n) => {
@@ -1545,10 +1593,50 @@ async fn swarm_loop(
                     NetEvent::Identify(i) => {
                         tracing::debug!(?i, "[identify] exchange result");
                     }
-                    // Ping success/failure only drives the ping handler's
-                    // own connection-drop logic (keep_alive + max_failures);
-                    // we don't inspect it here.
-                    NetEvent::Ping(_) => {}
+                    // Ping liveness probe. The ping behaviour (swarm.rs, `boot`)
+                    // fires a request on every live connection every 15 s; a
+                    // response must land within 20 s. libp2p 0.56 does NOT
+                    // drop a failing connection on our behalf — it only reports
+                    // each `Failure` — so we own the liveness policy here:
+                    // count consecutive timeouts per connection and tear the
+                    // link down once it crosses `PING_FAIL_DROP_THRESHOLD`. The
+                    // resulting `ConnectionClosed` clears the stale
+                    // `connected` / `link_*` counts (the green/blue dot) and
+                    // stops `dial_and_wait` from short-circuiting on the dead
+                    // link — without this a half-open connection wedges the DM
+                    // path forever (the "green dot but no delivery" bug).
+                    NetEvent::Ping(p) => {
+                        match p.result {
+                            Ok(rtt) => {
+                                tracing::debug!(?p.connection, %p.peer, ?rtt, "[ping] ok");
+                                running.ping_fails.lock().unwrap().remove(&p.connection);
+                            }
+                             Err(f) => {
+                                 let (n, drop_now) = {
+                                     let mut m = running.ping_fails.lock().unwrap();
+                                     let c = *m.entry(p.connection).or_insert(0) + 1;
+                                     m.insert(p.connection, c);
+                                     (c, c >= PING_FAIL_DROP_THRESHOLD)
+                                 };
+                                 tracing::warn!(
+                                     ?p.connection,
+                                     %p.peer,
+                                     n,
+                                     ?f,
+                                     "[ping] FAILED — connection looks half-open"
+                                 );
+                                 if drop_now {
+                                     tracing::warn!(
+                                         %p.peer,
+                                         ?p.connection,
+                                         n,
+                                         "[ping] threshold crossed — closing zombie connection"
+                                     );
+                                     swarm.close_connection(p.connection);
+                                 }
+                             }
+                        }
+                    }
                     // Relay client: reservation accepted / circuit established.
                     // The resulting `/p2p-circuit/{me}` endpoint likewise reaches
                     // us via `ExternalAddrConfirmed`, so we only log here.
