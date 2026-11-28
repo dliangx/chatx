@@ -859,6 +859,9 @@ fn friendly_auth_error(err: &anyhow::Error) -> String {
                 Sign in with the original username, or clear this device's ChatX data first."
             .to_string();
     }
+    if lower.contains("password must be at least 6 characters") {
+        return "Password must be at least 6 characters, using letters, numbers or symbols.".to_string();
+    }
     if lower.contains("timed out")
         || lower.contains("timeout")
         || lower.contains("connect")
@@ -1703,6 +1706,20 @@ pub fn run_app() {
             }
             let rt = runtime();
             rt.spawn(async move {
+                if pass.chars().count() < 6
+                    || !pass.chars().all(|c| c.is_ascii_graphic())
+                {
+                    let res = Err(anyhow::anyhow!(
+                        "password must be at least 6 characters of letters, numbers or symbols"
+                    ));
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = weak.upgrade() {
+                            ui.global::<AppState>().set_auth_busy(false);
+                        }
+                        apply_result(weak, uid, res);
+                    });
+                    return;
+                }
                 let res = Client::bootstrap(&profile, uid.clone(), &pass, dir).await;
                 if res.is_ok() {
                     save_passphrase(&uid, &pass);
