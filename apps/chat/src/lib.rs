@@ -1247,7 +1247,6 @@ pub fn run_app() {
         if let Some(name) = selected {
             a.set_selected_model_name(name);
         }
-        a.set_model_mirror(models::is_mirror());
         a.set_models(slint::ModelRc::new(slint::VecModel::from(rows)));
     }
     {
@@ -1258,9 +1257,6 @@ pub fn run_app() {
         ui.global::<AiAssistantState>().on_model_download(|name| {
             let n = name.to_string();
             models::download(&n);
-        });
-        ui.global::<AiAssistantState>().on_model_source(|mirror| {
-            models::set_source(mirror);
         });
         ui.global::<AiAssistantState>().on_model_cancel(|name| {
             let n = name.to_string();

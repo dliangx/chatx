@@ -324,8 +324,6 @@ export global AiAssistantState {
     in property <string> selected-model-name: "";
     /// True while the model picker sheet is open over the assistant view.
     in-out property <bool> model-open: false;
-    /// Download source: false = huggingface.co, true = hf-mirror.com.
-    in-out property <bool> model-mirror: false;
     /// The user pressed send with `draft` (the view clears `draft` itself).
     callback send(string);
     /// "New conversation" was tapped (header button / chat-list top row): the
@@ -340,8 +338,6 @@ export global AiAssistantState {
     callback model-select(string);
     /// Start downloading `name`.
     callback model-download(string);
-    /// Switch the download source (false = huggingface.co, true = mirror).
-    callback model-source(bool);
     /// Cancel an in-flight download of `name`.
     callback model-cancel(string);
     /// Pause / resume the in-flight download.

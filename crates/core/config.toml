@@ -26,31 +26,36 @@ signal_url = "http://139.159.201.87:8080"
 #   * **Qwen3** (Alibaba) — `Q4_K_M` / `Q8_0` quantized GGUF.
 #   * **Gemma 3** (Google) — `Q4_K_M` GGUF.
 #
-# Gemma 3 is sourced from the `unsloth` repack (e.g.
-# `unsloth/gemma-3-4b-it-GGUF`), not the official `google/...-qat` repo:
-# Google's Gemma repos are **gated**, so they need a HF account + access token
-# and would 403 under the app's anonymous downloader. The unsloth repack is
-# public and downloads cleanly.
+# Models are downloaded from the **Ollama registry** (`registry.ollama.ai`),
+# not Hugging Face: Ollama's CDN is faster (Cloudflare-fronted) and the blob
+# URLs need no account/token. Each entry is the model weight layer's blob
+# (`/v2/library/<model>/blobs/sha256:<digest>`); the digest is resolved from
+# the manifest's `application/vnd.ollama.image.model` layer. The blob IS the
+# GGUF file, so llama.cpp loads it directly. Note the digest is content-
+# addressable — if Ollama re-quantizes a model the URL changes; re-resolve it
+# with:
+#   curl -s https://registry.ollama.ai/v2/library/<model>/manifests/<tag> \
+#     | python3 -c "import json,sys;[print(l['digest']) for l in json.load(sys.stdin)['layers'] if 'model' in l['mediaType']]"
 #
 # Keep the mobile (ios/android) entries small (0.6B–4B); desktop uses 4B–8B.
 # (Gemma 3's `mmproj-*.gguf` is the vision projector — do NOT download it;
 # chatx runs the text path only.)
 
 [models.desktop]
-"Qwen3-4B" = "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
-"Qwen3-8B" = "https://huggingface.co/lm-kit/qwen-3-8b-instruct-gguf/resolve/main/Qwen3-8B-Q4_K_M.gguf"
-"Gemma-3-4B" = "https://huggingface.co/unsloth/gemma-3-4b-it-GGUF/resolve/main/gemma-3-4b-it-Q4_K_M.gguf"
+"Qwen3-4B" = "https://registry.ollama.ai/v2/library/qwen3/blobs/sha256:3e4cb14174460404e7a233e531675303b2fbf7749c02f91864fe311ab6344e4f"
+"Qwen3-8B" = "https://registry.ollama.ai/v2/library/qwen3/blobs/sha256:a3de86cd1c132c822487ededd47a324c50491393e6565cd14bafa40d0b8e686f"
+"Gemma-3-4B" = "https://registry.ollama.ai/v2/library/gemma3/blobs/sha256:f06e91e18fc74295d0c781bf91622508c75655e2c18ed869d52447ffe1e667e1"
 
 [models.ios]
-"Qwen3-0.6B" = "https://huggingface.co/lm-kit/qwen-3-0.6b-instruct-gguf/resolve/main/Qwen3-0.6B-Q8_0.gguf"
-"Qwen3-1.7B" = "https://huggingface.co/lm-kit/qwen-3-1.7b-instruct-gguf/resolve/main/Qwen3-1.7B-Q8_0.gguf"
-"Qwen3-4B" = "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
-"Gemma-3-1B" = "https://huggingface.co/unsloth/gemma-3-1b-it-GGUF/resolve/main/gemma-3-1b-it-Q4_K_M.gguf"
-"Gemma-3-4B" = "https://huggingface.co/unsloth/gemma-3-4b-it-GGUF/resolve/main/gemma-3-4b-it-Q4_K_M.gguf"
+"Qwen3-0.6B" = "https://registry.ollama.ai/v2/library/qwen3/blobs/sha256:7f4030143c1c477224c5434f8272c662a8b042079a0a584f0a27a1684fe2e1fa"
+"Qwen3-1.7B" = "https://registry.ollama.ai/v2/library/qwen3/blobs/sha256:3d0b790534fe4b79525fc3692950408dca41171676ed7e21db57af5c65ef6ab6"
+"Qwen3-4B" = "https://registry.ollama.ai/v2/library/qwen3/blobs/sha256:3e4cb14174460404e7a233e531675303b2fbf7749c02f91864fe311ab6344e4f"
+"Gemma-3-1B" = "https://registry.ollama.ai/v2/library/gemma3/blobs/sha256:2f8c3d137f2496dcb4019e17a50f2974b89c1be1a742db3c80cc86f91cafeeef"
+"Gemma-3-4B" = "https://registry.ollama.ai/v2/library/gemma3/blobs/sha256:f06e91e18fc74295d0c781bf91622508c75655e2c18ed869d52447ffe1e667e1"
 
 [models.android]
-"Qwen3-0.6B" = "https://huggingface.co/lm-kit/qwen-3-0.6b-instruct-gguf/resolve/main/Qwen3-0.6B-Q8_0.gguf"
-"Qwen3-1.7B" = "https://huggingface.co/lm-kit/qwen-3-1.7b-instruct-gguf/resolve/main/Qwen3-1.7B-Q8_0.gguf"
-"Qwen3-4B" = "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
-"Gemma-3-1B" = "https://huggingface.co/unsloth/gemma-3-1b-it-GGUF/resolve/main/gemma-3-1b-it-Q4_K_M.gguf"
-"Gemma-3-4B" = "https://huggingface.co/unsloth/gemma-3-4b-it-GGUF/resolve/main/gemma-3-4b-it-Q4_K_M.gguf"
+"Qwen3-0.6B" = "https://registry.ollama.ai/v2/library/qwen3/blobs/sha256:7f4030143c1c477224c5434f8272c662a8b042079a0a584f0a27a1684fe2e1fa"
+"Qwen3-1.7B" = "https://registry.ollama.ai/v2/library/qwen3/blobs/sha256:3d0b790534fe4b79525fc3692950408dca41171676ed7e21db57af5c65ef6ab6"
+"Qwen3-4B" = "https://registry.ollama.ai/v2/library/qwen3/blobs/sha256:3e4cb14174460404e7a233e531675303b2fbf7749c02f91864fe311ab6344e4f"
+"Gemma-3-1B" = "https://registry.ollama.ai/v2/library/gemma3/blobs/sha256:2f8c3d137f2496dcb4019e17a50f2974b89c1be1a742db3c80cc86f91cafeeef"
+"Gemma-3-4B" = "https://registry.ollama.ai/v2/library/gemma3/blobs/sha256:f06e91e18fc74295d0c781bf91622508c75655e2c18ed869d52447ffe1e667e1"

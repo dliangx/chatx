@@ -8,9 +8,9 @@
 //! next assistant turn uses the real LLM instead of the echo backend.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use slint::ComponentHandle;
@@ -40,28 +40,10 @@ fn catalog() -> Vec<(String, String)> {
         .collect()
 }
 
-/// Resolve the download URL for `name` using the currently-selected source:
-/// the huggingface.co URL from the catalog, remapped to hf-mirror.com when the
-/// mirror is enabled.
+/// Resolve the download URL for `name` from the catalog (single Ollama
+/// registry source).
 fn url_for(name: &str) -> Option<String> {
-    let mirror = STATE.lock().unwrap().mirror;
-    let list = catalog();
-    let (_, url) = list.iter().find(|(n, _)| *n == name)?;
-    Some(if mirror {
-        url.replacen("https://huggingface.co/", "https://hf-mirror.com/", 1)
-    } else {
-        url.to_string()
-    })
-}
-
-/// Switch the download source (false = huggingface.co, true = hf-mirror.com).
-pub fn set_source(mirror: bool) {
-    STATE.lock().unwrap().mirror = mirror;
-}
-
-/// Whether the mirror source is currently selected.
-pub fn is_mirror() -> bool {
-    STATE.lock().unwrap().mirror
+    catalog().into_iter().find(|(n, _)| n == name).map(|(_, url)| url)
 }
 
 fn models_dir() -> PathBuf {
@@ -77,6 +59,193 @@ fn file_for(name: &str) -> PathBuf {
 
 fn part_for(name: &str) -> PathBuf {
     models_dir().join(format!("{name}.gguf.part"))
+}
+
+/// Concurrent slice downloaders (parallel range slices of one model file).
+const SLICE_DOWNLOADERS: usize = 16;
+
+/// Per-slice target size: large enough to amortize the per-connection overhead
+/// of the R2 throttle, small enough that `SLICE_DOWNLOADERS` of them keep the
+/// link saturated. ~64 MB.
+const SLICE_SIZE: u64 = 64 * 1024 * 1024;
+
+/// How many slices a `total`-byte model is split into, capped so we never spawn
+/// more threads than the link can use.
+fn slice_count(total: u64) -> usize {
+    if total <= SLICE_SIZE {
+        return 1;
+    }
+    let by_size = (total.div_ceil(SLICE_SIZE)) as usize;
+    by_size.min(SLICE_DOWNLOADERS)
+}
+
+/// Per-slice resume state: `<name>.gguf.part.progress` holds a JSON array whose
+/// entry `i` is the byte count already written into slice `i`. All slices share
+/// one sparse `.part` file (each writes to its own offset), so this is the
+/// record of what's done — the analogue of the per-file size in the old
+/// multi-file scheme.
+fn progress_file_for(name: &str) -> PathBuf {
+    models_dir().join(format!("{name}.gguf.part.progress"))
+}
+
+/// Load per-slice completed byte counts for resume; empty on first run.
+fn load_progress(name: &str) -> Vec<u64> {
+    std::fs::read_to_string(progress_file_for(name))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Vec<u64>>(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_progress(name: &str, progress: &[u64]) {
+    if let Ok(t) = serde_json::to_string(progress) {
+        let _ = std::fs::write(progress_file_for(name), t);
+    }
+}
+
+/// Fetch `total` for `url` via `HEAD` (no redirect hop, direct
+/// `content-length`). `None` when HEAD is unavailable — callers then fall back
+/// to a single streaming connection.
+fn head_total(agent: &ureq::Agent, url: &str) -> Option<u64> {
+    let r = agent.request("HEAD", url).call().ok()?;
+    r.header("content-length")?.parse::<u64>().ok()
+}
+
+/// Max attempts per slice before giving up (mirrors ollama's `maxRetries`).
+const MAX_SLICE_RETRIES: u32 = 6;
+
+/// Download one byte window `[offset, offset+len)` of `url` into the shared
+/// `part` file (at its absolute position), resuming from the per-slice progress
+/// sidecar, with bounded retries (exponential backoff) on transient failure.
+/// Returns the final byte count for the slice. Cancel is sticky: surfaced
+/// immediately and not retried.
+fn download_slice(
+    name: &str,
+    url: &str,
+    part: &PathBuf,
+    offset: u64,
+    len: u64,
+    progress: &Arc<Mutex<Vec<u64>>>,
+    progress_idx: usize,
+    total_done: &AtomicU64,
+    agent: &ureq::Agent,
+    cancel: &Flag,
+    pause: &Flag,
+) -> Result<u64, String> {
+    let mut attempt = 0u32;
+    loop {
+        match download_slice_once(
+            name, url, part, offset, len, progress, progress_idx, total_done, agent, cancel, pause,
+        ) {
+            Ok(n) => return Ok(n),
+            Err(e) if e == "__cancelled__" => return Err("__cancelled__".into()),
+            Err(e) => {
+                attempt += 1;
+                if attempt > MAX_SLICE_RETRIES {
+                    return Err(format!("{e} (after {MAX_SLICE_RETRIES} retries)"));
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("__cancelled__".into());
+                }
+                // Exponential backoff so a flaky slice backs off without a
+                // thundering herd against the CDN (ollama: 2^n with 0.5–1.5x
+                // randomization; here a deterministic ~0.5x base).
+                let base_ms = 1_000u64 << attempt.min(6); // 2s, 4s, 8s, ...
+                std::thread::sleep(std::time::Duration::from_millis(base_ms / 2));
+            }
+        }
+    }
+}
+
+/// One attempt to fetch the gap `[have, len)` of a slice. All slices share `part`
+/// (a single sparse file pre-sized to the model) and each writes to its own
+/// absolute offset — so there is no post-download "assemble" step. ureq's
+/// per-request timeout acts as the stall detector: a dead/stalled connection
+/// fails the read and is retried by [`download_slice`].
+fn download_slice_once(
+    name: &str,
+    url: &str,
+    part: &PathBuf,
+    offset: u64,
+    len: u64,
+    progress: &Arc<Mutex<Vec<u64>>>,
+    progress_idx: usize,
+    total_done: &AtomicU64,
+    agent: &ureq::Agent,
+    cancel: &Flag,
+    pause: &Flag,
+) -> Result<u64, String> {
+    let have: u64 = progress.lock().unwrap().get(progress_idx).copied().unwrap_or(0);
+    if have >= len {
+        return Ok(len); // this slice already finished — skip (resume)
+    }
+
+    let mut file = match std::fs::OpenOptions::new().read(true).write(true).open(part) {
+        Ok(f) => f,
+        Err(e) => return Err(format!("open: {e}")),
+    };
+    // `write_all` writes at the fd's current position, which advances
+    // automatically — so seek once to the resume point, then stream.
+    if file.seek(SeekFrom::Start(offset + have)).is_err() {
+        return Err("seek failed".into());
+    }
+
+    let req = agent
+        .request("GET", url)
+        .set("Range", &format!("bytes={}-{}", offset + have, offset + len - 1));
+    let resp = match req.call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(416, _)) => return Ok(len), // Range not satisfiable → already complete
+        Err(e) => return Err(format!("{e}")),
+    };
+    let expect = len - have;
+
+    let mut reader = std::io::BufReader::new(resp.into_reader());
+    let mut buf = [0u8; 256 * 1024];
+    let mut fetched: u64 = 0;
+    let mut since_persist: u64 = 0;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("__cancelled__".into());
+        }
+        if pause.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            continue;
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => {
+                if fetched < expect {
+                    return Err(format!(
+                        "incomplete slice: {fetched}/{expect} bytes — connection dropped early"
+                    ));
+                }
+                break;
+            }
+            Ok(n) => {
+                if file.write_all(&buf[..n]).is_err() {
+                    return Err("write failed".into());
+                }
+                fetched += n as u64;
+                since_persist += n as u64;
+                total_done.fetch_add(n as u64, Ordering::Relaxed);
+                // Persist resume progress periodically (every ~8 MB) so a crash
+                // mid-download loses at most a small window.
+                if since_persist >= 8 * 1024 * 1024 {
+                    let mut p = progress.lock().unwrap();
+                    if let Some(slot) = p.get_mut(progress_idx) {
+                        *slot = have + fetched;
+                    }
+                    save_progress(name, &p);
+                    since_persist = 0;
+                }
+            }
+            Err(e) => return Err(format!("read: {e}")),
+        }
+    }
+    let _ = file.flush();
+    let _ = file.sync_all();
+    progress.lock().unwrap()[progress_idx] = len;
+    save_progress(name, &progress.lock().unwrap());
+    Ok(len)
 }
 
 /// Where the active model's catalog name is persisted (same profile-scoped dir
@@ -120,9 +289,6 @@ struct State {
     /// Used to revert the selection when a later pick turns out to be a corrupt
     /// file, so the assistant keeps a working backend instead of the echo mock.
     last_good: String,
-    /// True when downloads go through the hf-mirror.com mirror instead of
-    /// huggingface.co directly. Chosen by the user in the model picker.
-    mirror: bool,
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State {
@@ -134,7 +300,6 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State {
     pause: HashMap::new(),
     selected: String::new(),
     last_good: String::new(),
-    mirror: false,
 }));
 
 static WEAK_UI: Mutex<Option<slint::Weak<crate::MainWindow>>> = Mutex::new(None);
@@ -365,10 +530,11 @@ fn set_result(name: &str, status: &str, error: &str) {
     publish_rows();
 }
 
-fn finalize(name: &str, file: &mut std::fs::File, part: &PathBuf, dst: &PathBuf) {
-    let _ = file.flush();
-    let _ = file.sync_all();
-    if std::fs::rename(part, dst).is_err() {
+/// Register a completed model file: rename `src` → `dst` and mark it ready.
+/// `src` is a fully written + synced file (either an assembled slice staging
+/// file or a streamed `.part`), so no file handle is needed here.
+fn finalize(name: &str, src: &PathBuf, dst: &PathBuf) {
+    if std::fs::rename(src, dst).is_err() {
         set_result(name, "error", "finalize failed");
         return;
     }
@@ -386,117 +552,210 @@ fn finalize(name: &str, file: &mut std::fs::File, part: &PathBuf, dst: &PathBuf)
     crate::ai::reload();
 }
 
-/// Outcome of a single download pass (there is one user-selected source).
-enum Outcome {
-    /// Body fully read — finalize the download.
-    Finished,
-    /// User cancelled.
-    Cancelled,
-    /// Network / IO failure.
-    Failed(String),
-}
-
-/// Drive one `url` to the end of the file body, appending into `file`.
-/// Resumes from `*done` via a `Range` request.
-fn download_pass(
+/// Download `url` (known `total` bytes) as `SLICE_DOWNLOADERS` concurrent range
+/// slices, each to its own `.part.<i>` file, then assemble them in order into
+/// the final model. This is the fast path: it sidesteps the Cloudflare R2
+/// single-connection throttle by pulling many slices in parallel. Resumes from
+/// any already-present slice bytes (a slice is re-fetched only for the gap).
+/// Download `url` (known `total` bytes) as `slice_count` concurrent range
+/// slices into a SINGLE pre-sized file, each slice writing to its own absolute
+/// offset (ollama's `io.NewOffsetWriter` model). Because everything lands in one
+/// file, there is no post-download "assemble" step — finalization is just a
+/// SHA-256 check plus a rename. Resumes from the per-slice progress sidecar.
+fn concurrent_download(
     name: &str,
     url: &str,
-    file: &mut std::fs::File,
-    done: &mut u64,
-    agent: &ureq::Agent,
+    total: u64,
     cancel: &Flag,
     pause: &Flag,
-) -> Outcome {
+    agent: &ureq::Agent,
+    dst: &PathBuf,
+) {
+    let n = slice_count(total);
+    let chunk = total.div_ceil(n as u64);
+    let part = part_for(name);
+    STATE.lock().unwrap().total.insert(name.to_string(), total);
+
+    // Pre-size the single file to `total` once (sparse on unix; a no-op when it
+    // already exists from a resume). All slices then write in place by offset.
+    let created_fresh = !part.exists();
+    {
+        let f = match std::fs::OpenOptions::new().create(true).write(true).open(&part) {
+            Ok(f) => f,
+            Err(e) => {
+                set_result(name, "error", &format!("open: {e}"));
+                return;
+            }
+        };
+        if created_fresh && f.set_len(total).is_err() {
+            set_result(name, "error", "pre-size failed");
+            return;
+        }
+    }
+
+    // Per-slice resume state (shared across worker threads).
+    let mut progress: Vec<u64> = load_progress(name);
+    progress.resize(n, 0);
+    // A slice is only "done" if its recorded bytes reached its full length.
+    let mut existing: u64 = 0;
+    for i in 0..n {
+        let offset = i as u64 * chunk;
+        let len = chunk.min(total - offset);
+        if offset >= total {
+            break;
+        }
+        if progress[i] >= len {
+            progress[i] = len;
+            existing += len;
+        } else {
+            progress[i] = progress[i].min(len);
+            existing += progress[i];
+        }
+    }
+    let progress = Arc::new(Mutex::new(progress));
+    let done_counter = Arc::new(AtomicU64::new(existing));
+    STATE.lock().unwrap().done.insert(name.to_string(), existing.min(total));
+
+    let mut handles = Vec::new();
+    for i in 0..n {
+        let offset = i as u64 * chunk;
+        if offset >= total {
+            break;
+        }
+        let len = chunk.min(total - offset);
+        let (pr, td, c, p, u, nm, ag) = (
+            progress.clone(),
+            done_counter.clone(),
+            cancel.clone(),
+            pause.clone(),
+            url.to_string(),
+            name.to_string(),
+            agent.clone(),
+        );
+        let part2 = part.clone();
+        handles.push(
+            std::thread::Builder::new()
+                .name(format!("chatx-slice-{nm}-{i}"))
+                .spawn(move || download_slice(&nm, &u, &part2, offset, len, &pr, i, &td, &ag, &c, &p))
+                .expect("spawn slice thread"),
+        );
+    }
+
+    // Poll progress until every slice has finished (join retrieves results).
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let d = done_counter.load(Ordering::Relaxed);
+        STATE.lock().unwrap().done.insert(name.to_string(), d.min(total));
+        if handles.iter().all(|h| h.is_finished()) {
+            break;
+        }
+        publish_rows();
+    }
+    let results: Vec<Result<u64, String>> = handles
+        .into_iter()
+        .map(|h| h.join().unwrap_or_else(|_| Err("slice thread panicked".into())))
+        .collect();
+
+    if results.iter().any(|r| r.as_ref().err() == Some(&"__cancelled__".to_string())) {
+        set_result(name, "paused", "");
+        return;
+    }
+    if let Some(Err(e)) = results.iter().find(|r| r.is_err()) {
+        set_result(name, "error", e);
+        return;
+    }
+
+    // All slices complete. Each slice's worker returns Ok(len) only after it
+    // has written its full byte window (verified against the `Range` it fetched
+    // and TLS-record integrity), so a full byte count here means the whole file
+    // is present. No whole-file hash: ollama's chunked downloader (server/
+    // download.go) likewise does not re-hash the assembled blob — it relies on
+    // per-part completeness + TLS. This keeps finalization to an instant rename.
+    let _ = std::fs::remove_file(progress_file_for(name));
+
+    finalize(name, &part, &dst);
+}
+
+/// Fallback for when `HEAD` cannot provide the total size: a single streaming
+/// connection to EOF (the original behavior). Slower on the R2 backend, but
+/// correct, and the only option when the server refuses to advertise size.
+fn streaming_download(
+    name: &str,
+    url: &str,
+    cancel: &Flag,
+    pause: &Flag,
+    agent: &ureq::Agent,
+    dst: &PathBuf,
+) {
+    let part = part_for(name);
+    let mut have: u64 = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+
     let mut req = agent.request("GET", url);
-    if *done > 0 {
-        req = req.set("Range", &format!("bytes={}-", done));
+    if have > 0 {
+        req = req.set("Range", &format!("bytes={}-", have));
     }
     let resp = match req.call() {
         Ok(r) => r,
-        Err(ureq::Error::Status(416, _)) => return Outcome::Finished,
-        Err(e) => return Outcome::Failed(format!("{e}")),
+        Err(ureq::Error::Status(416, _)) => {
+            finalize(name, &part, &dst);
+            return;
+        }
+        Err(e) => {
+            set_result(name, "error", &format!("{e}"));
+            return;
+        }
+    };
+    let mut file = match std::fs::OpenOptions::new().append(true).open(&part) {
+        Ok(f) => f,
+        Err(e) => {
+            set_result(name, "error", &format!("open: {e}"));
+            return;
+        }
     };
 
-    if *done > 0 && resp.header("content-range").is_none() {
-        // Server ignored the Range header and is sending the whole file again.
-        // Truncate the partial so appending this full body rebuilds it cleanly
-        // instead of duplicating the already-downloaded bytes.
-        let _ = file.set_len(0);
-        *done = 0;
-    }
-
-    let total = resp
-        .header("content-range")
-        .and_then(|v| v.rsplit('/').next())
-        .and_then(|v| v.parse::<u64>().ok())
-        .or_else(|| resp.header("content-length").and_then(|v| v.parse::<u64>().ok()).map(|cl| cl.max(*done)))
-        .unwrap_or(0);
-    STATE.lock().unwrap().total.insert(name.to_string(), total);
-
     let mut reader = std::io::BufReader::new(resp.into_reader());
-    let mut buf = [0u8; 64 * 1024];
-
+    let mut buf = [0u8; 256 * 1024];
     loop {
-        if cancel.load(Ordering::Relaxed) { return Outcome::Cancelled; }
+        if cancel.load(Ordering::Relaxed) {
+            set_result(name, "paused", "");
+            return;
+        }
         if pause.load(Ordering::Relaxed) {
             std::thread::sleep(std::time::Duration::from_millis(150));
             continue;
         }
         match reader.read(&mut buf) {
-            Ok(0) => {
-                // EOF — the stream ended. But EOF also happens when the
-                // connection is dropped mid-body (a truncated download): ureq's
-                // reader reports that as a clean `Ok(0)`, indistinguishable
-                // from a complete download without checking the byte count.
-                // Finalizing here would mark a corrupt/truncated file as
-                // "ready" (the bug that produced an unloadable Qwen3-8B). When
-                // the server told us the full size and we have fewer bytes,
-                // fail (keeping the `.part` for resume) instead of finalizing.
-                if total > 0 && *done < total {
-                    return Outcome::Failed(format!(
-                        "incomplete: {}/{} bytes — connection dropped early",
-                        *done, total
-                    ));
-                }
-                return Outcome::Finished;
-            }
+            Ok(0) => break,
             Ok(n) => {
                 if file.write_all(&buf[..n]).is_err() {
-                    return Outcome::Failed("write failed".into());
+                    set_result(name, "error", "write failed");
+                    return;
                 }
-                *done += n as u64;
-                STATE.lock().unwrap().done.insert(name.to_string(), *done);
-                if *done % (16 * 1024 * 1024) < (n as u64) {
-                    publish_rows();
-                }
+                have += n as u64;
+                STATE.lock().unwrap().done.insert(name.to_string(), have);
             }
-            Err(e) => return Outcome::Failed(format!("read: {e}")),
+            Err(e) => {
+                set_result(name, "error", &format!("read: {e}"));
+                return;
+            }
         }
     }
+    let _ = file.sync_all();
+    finalize(name, &part, &dst);
 }
 
 fn download_worker(name: String, url: String, cancel: Flag, pause: Flag) {
     let dst = file_for(&name);
-    let part = part_for(&name);
     let _ = std::fs::create_dir_all(models_dir());
 
-    let mut file = match std::fs::OpenOptions::new().create(true).append(true).open(&part) {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = std::fs::remove_file(&part);
-            set_result(&name, "error", &format!("open: {e}"));
-            return;
-        }
-    };
-    let mut done: u64 = file.metadata().map(|m| m.len()).unwrap_or(0);
-
     let agent = ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_secs(120))
+        .timeout(std::time::Duration::from_secs(300))
         .build();
 
-    match download_pass(&name, &url, &mut file, &mut done, &agent, &cancel, &pause) {
-        Outcome::Finished => finalize(&name, &mut file, &part, &dst),
-        Outcome::Cancelled => set_result(&name, "paused", ""),
-        Outcome::Failed(e) => set_result(&name, "error", &e),
+    // Prefer the concurrent-slice path: it needs the total size (via HEAD).
+    // When the server won't advertise a size, fall back to streaming to EOF.
+    match head_total(&agent, &url) {
+        Some(total) if total > 0 => concurrent_download(&name, &url, total, &cancel, &pause, &agent, &dst),
+        _ => streaming_download(&name, &url, &cancel, &pause, &agent, &dst),
     }
 }

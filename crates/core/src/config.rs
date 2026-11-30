@@ -23,14 +23,13 @@ pub struct ModelEntry {
 /// Hosts the model download URL is allowed to point at. The catalog is
 /// user-editable, so we constrain it: models are multi-gigabyte binaries that
 /// later run on-device, and an arbitrary host is a man-in-the-middle /
-/// supply-chain vector. Restrict to the Hugging Face CDN + its official
-/// mirror over TLS.
-const ALLOWED_MODEL_HOSTS: &[&str] = &["huggingface.co", "hf-mirror.com"];
+/// supply-chain vector. Restrict to the Ollama registry over TLS.
+const ALLOWED_MODEL_HOSTS: &[&str] = &["registry.ollama.ai"];
 
 /// True when `url` is a well-formed, allowed model download URL:
 ///   * `https` only
 ///   * host in [`ALLOWED_MODEL_HOSTS`]
-///   * path ends in `.gguf`
+///   * path contains `/blobs/sha256:` (Ollama registry blob)
 ///
 /// Parsed by hand (no extra dependency) so the check is cheap and explicit.
 pub fn is_allowed_model_url(url: &str) -> bool {
@@ -63,7 +62,7 @@ pub fn is_allowed_model_url(url: &str) -> bool {
     {
         return false;
     }
-    url.trim_end_matches('/').ends_with(".gguf")
+    url.contains("/blobs/sha256:")
 }
 
 /// The per-profile `config.toml` path.

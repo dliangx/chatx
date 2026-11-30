@@ -449,7 +449,7 @@ export component AiAssistantView inherits Rectangle {
                 padding-right: 16px;
                 padding-bottom: 8px;
 
-                // header row: title (stretches) + source toggle (HF / Mirror) + close
+                // header row: title (stretches) + close
                 HorizontalLayout {
                     spacing: 8px;
                     Text {
@@ -459,61 +459,6 @@ export component AiAssistantView inherits Rectangle {
                         font-weight: 600;
                         color: Theme.fg;
                         vertical-alignment: center;
-                    }
-                    // source buttons (mutually exclusive): which host to download from
-                    Rectangle {
-                        width: 40px;
-                        height: 28px;
-                        border-radius: 8px;
-                        background: !AiAssistantState.model-mirror ? Theme.brand : Theme.surface-2;
-                        clip: true;
-                        Text {
-                            width: 100%;
-                            height: 100%;
-                            text: "HF";
-                            font-size: 12px;
-                            font-weight: 600;
-                            color: !AiAssistantState.model-mirror ? Theme.fg-on-accent : Theme.fg;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        TouchArea {
-                            width: 100%;
-                            height: 100%;
-                            clicked => {
-                                if (AiAssistantState.model-mirror) {
-                                    AiAssistantState.model-mirror = false;
-                                    AiAssistantState.model-source(false);
-                                }
-                            }
-                        }
-                    }
-                    Rectangle {
-                        width: 64px;
-                        height: 28px;
-                        border-radius: 8px;
-                        background: AiAssistantState.model-mirror ? Theme.brand : Theme.surface-2;
-                        clip: true;
-                        Text {
-                            width: 100%;
-                            height: 100%;
-                            text: "Mirror";
-                            font-size: 12px;
-                            font-weight: 600;
-                            color: AiAssistantState.model-mirror ? Theme.fg-on-accent : Theme.fg;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        TouchArea {
-                            width: 100%;
-                            height: 100%;
-                            clicked => {
-                                if (!AiAssistantState.model-mirror) {
-                                    AiAssistantState.model-mirror = true;
-                                    AiAssistantState.model-source(true);
-                                }
-                            }
-                        }
                     }
                     Icon {
                         size: 20px;
@@ -525,17 +470,6 @@ export component AiAssistantView inherits Rectangle {
                             clicked => { AiAssistantState.model-open = false; }
                         }
                     }
-                }
-
-                // current download source (shown under the header row)
-                Text {
-                    width: 100%;
-                    height: 12px;
-                    text: AiAssistantState.model-mirror
-                        ? "https://hf-mirror.com"
-                        : "https://huggingface.co";
-                    font-size: 12px;
-                    color: Theme.fg-muted;
                 }
 
                 // scrollable model list — rows stack in a layout (no absolute y)
