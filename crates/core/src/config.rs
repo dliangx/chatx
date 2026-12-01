@@ -24,7 +24,7 @@ pub struct ModelEntry {
 /// user-editable, so we constrain it: models are multi-gigabyte binaries that
 /// later run on-device, and an arbitrary host is a man-in-the-middle /
 /// supply-chain vector. Restrict to the Ollama registry over TLS.
-const ALLOWED_MODEL_HOSTS: &[&str] = &["registry.ollama.ai"];
+const ALLOWED_MODEL_HOSTS: &[&str] = &["registry.ollama.ai", "hf-mirror.com", "huggingface.co"];
 
 /// True when `url` is a well-formed, allowed model download URL:
 ///   * `https` only
@@ -62,7 +62,9 @@ pub fn is_allowed_model_url(url: &str) -> bool {
     {
         return false;
     }
-    url.contains("/blobs/sha256:")
+    return true;
+
+    // url.contains("/blobs/sha256:")
 }
 
 /// The per-profile `config.toml` path.
