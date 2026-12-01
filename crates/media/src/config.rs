@@ -67,6 +67,22 @@ impl Config {
         self
     }
 
+    /// Set the TURN triple (URL + derived username + password) from the
+    /// directory's `GET /v1/turn` announcement. All three must be present —
+    /// `webrtc-rs` refuses a TURN server without credentials — and any of
+    /// them empty disables TURN (same as the default).
+    ///
+    /// Typically called once per `PeerCall::offer` / `PeerCall::answer` so
+    /// the derived credential's `unix_timestamp` is always fresh (the
+    /// directory's shared secret is long-lived, but coturn rejects
+    /// credentials older than `lt-cred-mech` TTL, default ~10 min).
+    pub fn with_turn(mut self, url: Option<String>, user: Option<String>, pass: Option<String>) -> Self {
+        self.turn_url = url.filter(|s| !s.trim().is_empty());
+        self.turn_user = user.filter(|s| !s.trim().is_empty());
+        self.turn_pass = pass.filter(|s| !s.trim().is_empty());
+        self
+    }
+
     pub fn ice_servers(&self) -> Vec<RTCIceServer> {
         let mut v = Vec::new();
 

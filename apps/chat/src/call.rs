@@ -249,8 +249,14 @@ pub fn start_call(
         e
     };
     let call_id = format!("call-{:x}", now_nanos());
+    let turn_creds = chatx_core::turn::maybe_current();
     let cfg = MediaConfig::from_env()
-        .with_stun(chatx_core::stun::custom_servers());
+        .with_stun(chatx_core::stun::custom_servers())
+        .with_turn(
+            turn_creds.as_ref().map(|c| c.url.clone()),
+            turn_creds.as_ref().map(|c| c.username.clone()),
+            turn_creds.as_ref().map(|c| c.password.clone()),
+        );
     let call_id_c = call_id.clone();
     let aud2 = Arc::clone(&aud_src);
     let cam2 = cam_src.as_ref().cloned();
@@ -362,8 +368,14 @@ pub fn answer_offer(
         e
     };
     let offer_c = offer.clone();
+    let turn_creds = chatx_core::turn::maybe_current();
     let cfg = MediaConfig::from_env()
-        .with_stun(chatx_core::stun::custom_servers());
+        .with_stun(chatx_core::stun::custom_servers())
+        .with_turn(
+            turn_creds.as_ref().map(|c| c.url.clone()),
+            turn_creds.as_ref().map(|c| c.username.clone()),
+            turn_creds.as_ref().map(|c| c.password.clone()),
+        );
     let aud2 = Arc::clone(&aud_src);
     let cam2 = cam_src.as_ref().cloned();
     let scr2 = scr_src.as_ref().cloned();

@@ -73,6 +73,33 @@ pub struct StunInfo {
     pub addr: String,
 }
 
+/// A TURN server advertisement returned by `GET /v1/turn`. The directory
+/// hosts (or points at) a TURN relay (coturn / or similar) so that
+/// client-pairs that cannot be NAT-punched (symmetric NAT vs symmetric NAT,
+/// corporate egress, etc.) still have a working media path. The server
+/// responds with a **long-lived shared secret** (coturn `use-auth-secret`
+/// mode) rather than a per-user credential: the client then derives a
+/// time-limited `(username, password)` pair locally using
+/// `HMAC-SHA1(secret, unix_timestamp)` + base64 — see
+/// [`crate::turn`]. This avoids the directory having to maintain per-user
+/// TURN credentials while still preventing unauthorized use of the relay.
+///
+/// Both fields default to empty; an older directory without a `/v1/turn`
+/// endpoint simply returns 404 and the client degrades to no-TURN
+/// (symmetric-NAT pairs then fail to call, same as before this endpoint
+/// existed).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct TurnInfo {
+    /// Full TURN URL, e.g. `turn:1.2.3.4:3478?transport=udp`. The directory
+    /// normalizes the operator's `CHATX_TURN_ADDR` (`host:port`) into this
+    /// form before responding.
+    pub addr: String,
+    /// coturn `static-auth-secret` (hex). The client keeps this locally and
+    /// never transmits it back to the directory; TURN auth uses the derived
+    /// credential.
+    pub secret: String,
+}
+
 /// A "peer X wants to reach me" wake notice, delivered by the directory to
 /// coordinate simultaneous TCP dials (hole punching). A client long-polls
 /// `/v1/notifications` and receives a `[Notice, ...]` payload within ~45 s.
@@ -271,6 +298,15 @@ pub trait DirectoryClient: Sync + Send {
     /// callers then fall back to the built-in public STUN list.
     fn list_stun(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// Discover an operator-hosted TURN server + shared secret from the
+    /// directory (`GET /v1/turn`). Returns an empty `TurnInfo` when the
+    /// directory has no TURN configured or the endpoint is unsupported —
+    /// callers then skip TURN in their ICE config and fall back to STUN-only
+    /// (symmetric-NAT pairs will fail to establish media, same as pre-TURN).
+    fn fetch_turn(&self) -> TurnInfo {
+        TurnInfo::default()
     }
 
     /// Ask the directory to wake up `peer_id` immediately (server-side wake
@@ -731,7 +767,8 @@ impl HttpDirectory {
 
     pub fn ping(&self) -> anyhow::Result<()> {
         let url = format!("{}/v1/health", self.base);
-        http_client().request("GET", &url)
+        http_client()
+            .request("GET", &url)
             .call()
             .map(|_| ())
             .map_err(|e| anyhow::anyhow!("signal server unreachable: {e}"))
@@ -747,7 +784,8 @@ impl HttpDirectory {
             "peer_id": peer_id,
             "post_ts": post_ts,
         });
-        http_client().request("POST", &url)
+        http_client()
+            .request("POST", &url)
             .set("content-type", "application/json")
             .send_string(&body.to_string())
             .map(|_| ())
@@ -758,7 +796,8 @@ impl HttpDirectory {
     /// uses this to learn which friends have new posts to fetch.
     pub fn posts_since(&self, since: i64, until: i64) -> anyhow::Result<Vec<PostPointer>> {
         let url = format!("{}/v1/posts?since={since}&until={until}", self.base);
-        let resp = http_client().request("GET", &url)
+        let resp = http_client()
+            .request("GET", &url)
             .call()
             .map_err(|e| anyhow::anyhow!("posts_since failed: {e}"))?;
         resp.into_json::<Vec<PostPointer>>()
@@ -812,6 +851,17 @@ impl DirectoryClient for HttpDirectory {
         }
     }
 
+    fn fetch_turn(&self) -> TurnInfo {
+        let url = format!("{}/v1/turn", self.base);
+        match http_client().request("GET", &url).call() {
+            Ok(resp) => resp.into_json::<TurnInfo>().unwrap_or_default(),
+            Err(e) => {
+                tracing::debug!("[dir] fetch_turn failed or unsupported: {e}");
+                TurnInfo::default()
+            }
+        }
+    }
+
     fn notify(&self, peer_id: &str, from: &str) -> bool {
         let url = format!("{}/v1/notify?peer_id={}", self.base, peer_id);
         let body = format!(r#"{{"from":"{}"}}"#, from);
@@ -848,7 +898,8 @@ impl DirectoryClient for HttpDirectory {
     fn upsert_user(&self, user: &UserRecord) {
         let url = format!("{}/v1/users/{}", self.base, user.user_id);
         let body = serde_json::to_string(user).expect("serialize UserRecord");
-        let res = http_client().request("PUT", &url)
+        let res = http_client()
+            .request("PUT", &url)
             .set("content-type", "application/json")
             .send_string(&body);
         if let Err(e) = res {
@@ -859,7 +910,8 @@ impl DirectoryClient for HttpDirectory {
     fn upsert_device(&self, rec: &DeviceRecord) {
         let url = format!("{}/v1/devices/{}", self.base, rec.peer_id);
         let body = serde_json::to_string(rec).expect("serialize DeviceRecord");
-        let res = http_client().request("PUT", &url)
+        let res = http_client()
+            .request("PUT", &url)
             .set("content-type", "application/json")
             .send_string(&body);
         if let Err(e) = res {
@@ -869,7 +921,8 @@ impl DirectoryClient for HttpDirectory {
 
     fn resolve_device(&self, peer_id: &str) -> anyhow::Result<DeviceRecord> {
         let url = format!("{}/v1/devices/{peer_id}", self.base);
-        let resp = http_client().request("GET", &url)
+        let resp = http_client()
+            .request("GET", &url)
             .call()
             .map_err(|e| anyhow::anyhow!("directory: {e}"))?;
         resp.into_json()
@@ -894,7 +947,8 @@ impl DirectoryClient for HttpDirectory {
 
     fn resolve_user(&self, user_id: &str) -> anyhow::Result<UserRecord> {
         let url = format!("{}/v1/users/{user_id}", self.base);
-        let resp = http_client().request("GET", &url)
+        let resp = http_client()
+            .request("GET", &url)
             .call()
             .map_err(|e| anyhow::anyhow!("directory: {e}"))?;
         resp.into_json()
@@ -903,7 +957,8 @@ impl DirectoryClient for HttpDirectory {
 
     fn resolve_user_and_device(&self, user_id: &str) -> anyhow::Result<UserResolve> {
         let url = format!("{}/v1/users/{user_id}/resolve", self.base);
-        let resp = http_client().request("GET", &url)
+        let resp = http_client()
+            .request("GET", &url)
             .call()
             .map_err(|e| anyhow::anyhow!("directory: {e}"))?;
         resp.into_json()
@@ -940,7 +995,8 @@ impl DirectoryClient for HttpDirectory {
     fn publish_profile(&self, user_id: &str, profile: &UserProfile) -> anyhow::Result<()> {
         let url = format!("{}/v1/users/{user_id}/profile", self.base);
         let body = serde_json::to_string(profile).expect("serialize UserProfile");
-        http_client().request("PUT", &url)
+        http_client()
+            .request("PUT", &url)
             .set("content-type", "application/json")
             .send_string(&body)
             .map(|_| ())
@@ -974,7 +1030,8 @@ impl DirectoryClient for HttpDirectory {
             "actor_user": actor_user,
         })
         .to_string();
-        http_client().request("POST", &url)
+        http_client()
+            .request("POST", &url)
             .set("content-type", "application/json")
             .send_string(&body)
             .map(|_| ())
@@ -993,7 +1050,9 @@ impl DirectoryClient for HttpDirectory {
             "{}/v1/friend-requests/{actor_user}/{other_user}/{action}/{actor_peer}",
             self.base
         );
-        http_client().request("PUT", &url).send_string("null")
+        http_client()
+            .request("PUT", &url)
+            .send_string("null")
             .map(|_| ())
             .map_err(|e| anyhow::anyhow!("fr_decide failed: {e}"))
     }
@@ -1001,7 +1060,8 @@ impl DirectoryClient for HttpDirectory {
     fn upsert_group(&self, g: &crate::group::GroupPublic) {
         let url = format!("{}/v1/groups/{}", self.base, g.group_id);
         let body = serde_json::to_string(g).expect("serialize GroupPublic");
-        let res = http_client().request("PUT", &url)
+        let res = http_client()
+            .request("PUT", &url)
             .set("content-type", "application/json")
             .send_string(&body);
         if let Err(e) = res {
@@ -1011,7 +1071,8 @@ impl DirectoryClient for HttpDirectory {
 
     fn resolve_group(&self, group_id: &str) -> anyhow::Result<crate::group::GroupPublic> {
         let url = format!("{}/v1/groups/{group_id}", self.base);
-        let resp = http_client().request("GET", &url)
+        let resp = http_client()
+            .request("GET", &url)
             .call()
             .map_err(|e| anyhow::anyhow!("directory: {e}"))?;
         resp.into_json()
@@ -1045,7 +1106,8 @@ impl DirectoryClient for HttpDirectory {
         })
         .expect("serialize group msg body");
         let url = format!("{}/v1/groups/{group_id}/messages", self.base);
-        let resp = http_client().request("POST", &url)
+        let resp = http_client()
+            .request("POST", &url)
             .set("content-type", "application/json")
             .send_string(&body)
             .map_err(|e| anyhow::anyhow!("post group message: {e}"))?;
@@ -1090,7 +1152,8 @@ impl DirectoryClient for HttpDirectory {
         })
         .expect("serialize key slot body");
         let url = format!("{}/v1/groups/{group_id}/keys/{peer_id}", self.base);
-        let res = http_client().request("PUT", &url)
+        let res = http_client()
+            .request("PUT", &url)
             .set("content-type", "application/json")
             .send_string(&body);
         res.map(|_| ())
@@ -1103,7 +1166,8 @@ impl DirectoryClient for HttpDirectory {
         peer_id: &str,
     ) -> anyhow::Result<(String, String)> {
         let url = format!("{}/v1/groups/{group_id}/keys/{peer_id}", self.base);
-        let resp = http_client().request("GET", &url)
+        let resp = http_client()
+            .request("GET", &url)
             .call()
             .map_err(|e| anyhow::anyhow!("get group key slot: {e}"))?;
         let v: (String, String) = resp
@@ -1133,7 +1197,8 @@ impl DirectoryClient for HttpDirectory {
             endpoints: endpoints.to_vec(),
         })
         .unwrap_or_else(|_| "{}".into());
-        match http_client().request("PUT", &url)
+        match http_client()
+            .request("PUT", &url)
             .set("content-type", "application/json")
             .send_string(&body)
         {

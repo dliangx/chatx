@@ -522,6 +522,63 @@ async fn list_stun() -> ApiResult {
     Ok(ok_json(&out))
 }
 
+/// Pure function: read `CHATX_TURN_ADDR` + `CHATX_TURN_SECRET` from the
+/// current process environment and shape them into a [`chatx_core::signal::TurnInfo`].
+/// Extracted as a pure fn (no axum `State`) so it can be unit-tested without
+/// spinning up a server or mutating `std::env` (which is unsafe in edition
+/// 2024 and racy under parallel tests).
+fn turn_from_env(addr: Option<&str>, secret: Option<&str>) -> chatx_core::signal::TurnInfo {
+    let addr = addr
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off"));
+    let secret = secret.map(str::trim).filter(|s| !s.is_empty());
+    chatx_core::signal::TurnInfo {
+        addr: match addr {
+            Some(a) => {
+                if a.starts_with("turn:") || a.starts_with("turns:") {
+                    a.to_string()
+                } else {
+                    format!("turn:{a}?transport=udp")
+                }
+            }
+            None => String::new(),
+        },
+        secret: secret.map(|s| s.to_string()).unwrap_or_default(),
+    }
+}
+
+/// Advertise the TURN server + shared secret so clients can derive a time-
+/// limited credential and relay their media when STUN hole-punching fails
+/// (symmetric NAT vs symmetric NAT, corporate egress, etc.). The operator
+/// configures:
+///
+///   * `CHATX_TURN_ADDR=<host:port>` — the dialable address clients should
+///     use (normalize to a full `turn:host:port?transport=udp` URL below,
+///     or supply the full URL directly).
+///   * `CHATX_TURN_SECRET=<hex>` — the coturn `static-auth-secret` (32
+///     bytes hex). Must match the secret on the coturn side; the client
+///     derives `(unix_ts, base64(HMAC-SHA256(secret, unix_ts)))` locally.
+///     Coturn must be started with the `use-sha256` flag to match.
+///
+/// Both unset (or `off`) → returns an empty `TurnInfo{addr:"",secret:""}`,
+/// which the client treats as "no TURN" (same as before this endpoint).
+///
+/// Security: the secret is shared by all users on this directory, so a
+/// leaked directory credential lets anyone use the relay. Mitigations:
+///   * keep the relay bandwidth-capped (`total-bps-allocation`),
+///   * the derived credential is per-user, per-minute (coturn's
+///     `allow-loopback-peers` off, `no-multicast-peers`),
+///   * audit relay usage by source IP in coturn logs.
+///
+/// This is the same trade-off as coturn's stock `use-auth-secret` mode; it
+/// is the simplest deployment and matches what LiveKit / Pion / Jitsi use.
+async fn fetch_turn() -> ApiResult {
+    let addr = std::env::var("CHATX_TURN_ADDR").ok();
+    let secret = std::env::var("CHATX_TURN_SECRET").ok();
+    let out = turn_from_env(addr.as_deref(), secret.as_deref());
+    Ok(ok_json(&out))
+}
+
 /// `POST /v1/notify?peer_id=<target_peer_id>` — body: `{"from": "<my_peer>"}`.
 /// Ask the server to wake up `target_peer_id` immediately. Used as the first
 /// step of TCP hole-punching: A can't reach B through direct dials, so A asks
@@ -992,6 +1049,7 @@ pub(crate) fn make_router(app: App) -> Router {
         .route("/v1/health", get(health))
         .route("/v1/relays", get(list_relays))
         .route("/v1/stun", get(list_stun))
+        .route("/v1/turn", get(fetch_turn))
         .route("/v1/notify", post(notify_peer))
         .route("/v1/notifications", get(poll_notices))
         .route("/v1/users", get(list_users))
@@ -1206,6 +1264,51 @@ mod http_tests {
         // The test server starts without a relay task, so `GET /v1/relays`
         // must answer with an empty JSON list (not an error).
         assert!(dir.list_relays().is_empty(), "server with no relay lists none");
+    }
+
+    /// `GET /v1/turn` must be a well-formed `TurnInfo` (not an error) even
+    /// when the operator has not configured TURN — both fields empty. This
+    /// is the degradation path an older / TURN-less directory exposes, and
+    /// the client's `discover_turn` treats it as "no TURN" (skip ICE).
+    #[test]
+    fn turn_endpoint_returns_empty_when_unconfigured() {
+        use chatx_core::signal::{DirectoryClient, HttpDirectory};
+        let server = Server::start();
+        let dir = HttpDirectory::new(server.base.clone());
+
+        // Test server never sets CHATX_TURN_ADDR / CHATX_TURN_SECRET, so the
+        // endpoint must answer with the default (empty) TurnInfo.
+        let info = dir.fetch_turn();
+        assert!(info.addr.is_empty(), "addr must be empty without CHATX_TURN_ADDR");
+        assert!(info.secret.is_empty(), "secret must be empty without CHATX_TURN_SECRET");
+    }
+
+    /// Unit-test the pure env→TurnInfo shaping logic (covers URL
+    /// normalization, `off` handling, and empty/whitespace rejection)
+    /// without needing an HTTP round-trip or env mutation.
+    #[test]
+    fn turn_from_env_normalizes_addr_and_rejects_off() {
+        // Bare host:port → normalized to full turn: URL.
+        let t = turn_from_env(Some("203.0.113.30:3478"), Some("abcdef0123456789abcdef0123456789"));
+        assert_eq!(t.addr, "turn:203.0.113.30:3478?transport=udp");
+        assert_eq!(t.secret, "abcdef0123456789abcdef0123456789");
+
+        // Full turn: URL is passed through untouched.
+        let t = turn_from_env(Some("turn:10.0.0.5:3478?transport=udp"), Some("0011223344556677"));
+        assert_eq!(t.addr, "turn:10.0.0.5:3478?transport=udp");
+
+        // `off` → treated as unset (empty addr).
+        let t = turn_from_env(Some("off"), Some("0011223344556677"));
+        assert!(t.addr.is_empty());
+
+        // Empty / whitespace → unset.
+        let t = turn_from_env(Some("   "), Some("   "));
+        assert!(t.addr.is_empty() && t.secret.is_empty());
+
+        // addr present, secret absent → addr still normalized, secret empty.
+        let t = turn_from_env(Some("1.2.3.4:3478"), None);
+        assert_eq!(t.addr, "turn:1.2.3.4:3478?transport=udp");
+        assert!(t.secret.is_empty());
     }
 
     /// Round-trip a wake notice: A asks to wake B; B's long-poll receives it

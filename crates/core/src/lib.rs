@@ -10,6 +10,7 @@ pub mod signal;
 pub mod store;
 pub mod stun;
 pub mod swarm;
+pub mod turn;
 
 pub use libp2p;
 
@@ -354,6 +355,22 @@ impl<D: DirectoryClient + ?Sized + 'static> Client<D> {
         }
         crate::stun::set_custom_servers(list.clone());
         tracing::info!(servers = ?list, "[dir] discovered STUN server from directory");
+    }
+
+    /// Ask the directory for a TURN server + shared secret
+    /// (`GET /v1/turn`) and stash it in [`crate::turn::set_info`]. The
+    /// client derives a time-limited credential from the secret on demand
+    /// (see `chatx-media` ICE config path), so we only need to cache the
+    /// `(url, secret)` announcement. Fire-and-forget: an older directory
+    /// without the endpoint returns an empty payload and the client keeps
+    /// operating without TURN (same degradation as no STUN).
+    pub async fn discover_turn(&self) {
+        let info = self.dir().fetch_turn();
+        if info.addr.is_empty() || info.secret.is_empty() {
+            return;
+        }
+        crate::turn::set_info(info.addr.clone(), info.secret.clone());
+        tracing::info!(addr = %info.addr, "[dir] discovered TURN server from directory");
     }
 
     pub fn reconnect_groups(&self) {
@@ -2288,6 +2305,10 @@ impl<D: DirectoryClient + ?Sized + 'static> Client<D> {
         // returns) can prefer it over the built-in public list — critical on
         // restricted networks where public STUN hosts are not UDP-reachable.
         self.discover_stun().await;
+        // And TURN: the last-resort media relay for symmetric-NAT pairs that
+        // STUN can't punch through. The announcement is cached and used by
+        // the next `PeerCall::offer` / `PeerCall::answer` to build ICE.
+        self.discover_turn().await;
         let my = self.device.peer_base58();
         if let Ok(existing) = self.dir.resolve_device(&my) {
             if existing.user_id == self.account.user_id() {

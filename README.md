@@ -1,6 +1,6 @@
 <h1 align="center">ChatX</h1>
 
-A cross-platform P2P chat application written in Rust. Private messaging, group chat, voice/video calls, screen sharing, and a social "moment" feed — with end-to-end encryption (X25519 + AES-GCM) and **no media server**: peers connect directly over libp2p (TCP / QUIC / mDNS / NAT traversal).
+A cross-platform P2P chat application written in Rust. Private messaging, group chat, voice/video calls, screen sharing, and a social "moment" feed — with end-to-end encryption (X25519 + AES-GCM) and **no media server in the default path**: peers connect directly over libp2p (TCP / QUIC / mDNS / NAT traversal). Calls are 1:1 P2P WebRTC (DTLS-SRTP over UDP); an optional TURN relay (coturn) is only needed for the symmetric-NAT pairs that hole-punching can't reach — see [Calls & TURN](#calls--turn).
 
 ## Screenshots
 
@@ -125,6 +125,14 @@ What the native shell actually does, per OS (Rust owns everything else — netwo
 | Permissions | runtime grant/reject → bridge event | system prompts |
 
 When the app needs a platform-specific flow (e.g. to ask the user to consent to screen sharing), it asks the shell, which runs the native request on the UI thread. The bridge degrades gracefully: if a platform feature isn't available, that feature simply switches off instead of blocking the build or launch.
+
+## Calls & TURN
+
+Calls are **1:1 P2P WebRTC** — the media path is DTLS-SRTP over UDP, negotiated with ICE/STUN. Signaling (SDP offer/answer, ICE candidates, hang-up) rides the same libp2p channel as chat, so it can be relayed; the **media** itself is direct peer-to-peer and never traverses the directory.
+
+For most network pairs, NAT hole-punching (STUN-learned public addresses) is enough. The exception is the **symmetric NAT ↔ symmetric NAT** case (common on mobile CGNAT and corporate egress), where the media has no channel. An optional **TURN relay** (coturn) fixes those pairs and is entirely opt-in — with no TURN configured, behavior is the hole-punch-only path above.
+
+**Deploying TURN**: coturn config, systemd, firewall, security trade-offs, and verification all live in [`signaling/README.md`](signaling/README.md) — section **3.5 Enabling TURN (coturn)**. In short: install coturn, point the signaling server at it with `CHATX_TURN_ADDR` + `CHATX_TURN_SECRET`, and the client picks it up automatically on login (`GET /v1/turn`) with no further client configuration.
 
 ### Roadmap — WASM as an X extension (planned)
 

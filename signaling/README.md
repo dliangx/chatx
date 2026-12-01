@@ -4,7 +4,7 @@ ChatX's directory / signaling server. Shipped as two independent binaries:
 
 | Binary | Role | Protocol | Default port |
 |---|---|---|---|
-| `chatx-signal` | User/device directory, group signaling keys, relay registration, wake notifications, `/v1/stun` endpoint | HTTP (axum) + libp2p relay | TCP `8080` (HTTP), TCP/UDP `1883` (relay, optional) |
+| `chatx-signal` | User/device directory, group signaling keys, relay registration, wake notifications, `/v1/stun` + `/v1/turn` endpoints | HTTP (axum) + libp2p relay | TCP `8080` (HTTP), TCP/UDP `1883` (relay, optional) |
 | `chatx-stun` | RFC 5389 STUN Binding server | UDP | UDP `3478` |
 
 The two are **completely independent processes** with no shared runtime. STUN must run as a standalone process — embedding it in the signal server would starve the runtime and block `/v1/health` (a bug hit in early versions).
@@ -61,6 +61,8 @@ brew tap messense/macos-cross-toolchains && brew install x86_64-linux-gnu
 | `CHATX_RELAY_ADDR` | `0.0.0.0:1883` | libp2p circuit relay listen address (set to `off` to disable relay) |
 | `CHATX_RELAY_ADVERTISE` | — | Public `host[:port]` the relay advertises (required inside cloud VPCs; inferred from NIC otherwise) |
 | `CHATX_STUN_ADVERTISE` | — | STUN `host:port` returned by `/v1/stun` (client dial target; keep consistent with `chatx-stun`'s `CHATX_STUN_ADVERTISE`) |
+| `CHATX_TURN_ADDR` | — | TURN `host:port` (or full `turn:host:port?transport=udp` URL) returned by `/v1/turn`. Required to enable TURN; pair with `CHATX_TURN_SECRET`. |
+| `CHATX_TURN_SECRET` | — | coturn `static-auth-secret` (32-byte hex). Must match the coturn-side secret; the client derives a per-minute credential locally (`base64(HMAC-SHA256(secret, unix_ts))`). Coturn must be started with `use-sha256`. |
 | `RUST_LOG` | `info` | Log level; logs go to `~/.chatx-signal/chatx-signal.log` |
 
 **Data / log locations**:
@@ -201,6 +203,112 @@ CHATX_STUN_ADVERTISE=<PUBLIC-IP>:3478 \
   ./chatx-signal
 ```
 
+### 3.5 Enabling TURN (coturn)
+
+> **Why TURN**: chatx's media path is P2P WebRTC (DTLS-SRTP over UDP). NAT
+> hole-punching works in most cases, but **symmetric NAT vs symmetric NAT**
+> (very common on mobile CGNAT, carrier NATs, and corporate egress) makes
+> punch-through impossible — without TURN, those pairs **cannot call**. The
+> built-in libp2p relay only carries *signaling*; it does not relay RTP.
+> Turn off the built-in relay and point `CHATX_TURN_*` at coturn to give
+> those pairs a working media path.
+
+**coturn server config** (Debian/Ubuntu example, `/etc/turnserver.conf`):
+
+```ini
+use-auth-secret
+static-auth-secret=<openssl rand -hex 32>   # 32-byte hex secret
+use-sha256                                   # matches chatx client (HMAC-SHA256)
+listening-ip=0.0.0.0
+listening-port=3478
+min-port=49152
+max-port=65535
+no-multicast-peers
+no-loopback-peers
+# Optional bandwidth / lifetime caps (per coturn docs)
+total-bps-allocation=500M
+# Optional: restrict to a set of client IPs / peer addresses
+# permitted-peer=0.0.0.0/0
+```
+
+```bash
+sudo apt install coturn
+sudo systemctl enable --now coturn
+# Firewall: 3478/UDP, 3478/TCP, 49152-65535/UDP
+sudo ufw allow 3478/udp
+sudo ufw allow 3478/tcp
+sudo ufw allow 49152:65535/udp
+```
+
+> The distro's `coturn.service` unit (from `apt install`) already points at
+> `/etc/turnserver.conf`, so the block above is enough. If you manage the
+> secret via systemd rather than the config file, override the env:
+>
+> ```ini
+> # /etc/systemd/system/coturn.service.d/override.conf
+> [Service]
+> Environment=TURN_SECRET=<openssl rand -hex 32>
+> # and in /etc/turnserver.conf: static-auth-secret=${TURN_SECRET}
+> ```
+>
+> ```sh
+> sudo systemctl daemon-reload
+> sudo systemctl restart coturn
+> ```
+>
+> Keep the value identical in coturn and in the signaling server's
+> `CHATX_TURN_SECRET` — they are the same shared secret.
+
+**Signal server** (add the two env vars alongside the existing ones):
+
+```bash
+CHATX_SIGNAL_ADDR=0.0.0.0:8080 \
+CHATX_STUN_ADVERTISE=203.0.113.10:3478 \
+CHATX_TURN_ADDR=203.0.113.30:3478 \
+CHATX_TURN_SECRET=<same-static-auth-secret-as-coturn> \
+  ./chatx-signal
+```
+
+**Verify**:
+
+```sh
+curl -s http://203.0.113.10:8080/v1/turn
+# → {"addr":"turn:203.0.113.30:3478?transport=udp","secret":"…"}
+```
+
+**Client behavior**: on login the client calls `GET /v1/turn` (via
+`Client::discover_turn` → `turn::set_info`) and caches the announcement.
+For every `PeerCall::offer` / `PeerCall::answer` it derives a fresh
+credential:
+
+```
+username = unix_timestamp
+password = base64( HMAC-SHA256( secret, unix_timestamp ) )
+```
+
+and injects it into the WebRTC `RTCIceServer` list ahead of the STUN
+entry, so ICE tries TURN first when direct / STUN-punched candidates
+are exhausted.
+
+**Security notes**:
+
+- The secret is shared by all users on this directory. Mitigate with:
+  coturn's `total-bps-allocation` (per-allocation cap), `max-bps-client`,
+  `max-bps-user` (per-user caps), and coturn's `no-multicast-peers` /
+  `no-loopback-peers`.
+- The secret is only ever transmitted over the `CHATX_SIGNAL` HTTP
+  channel (TLS in production), never sent to other peers, and never
+  written to disk by the client.
+- The derived per-minute credential is the only thing ever sent to coturn;
+  it expires with coturn's `lt-cred-mech` TTL (default ~10 min).
+
+> **Trade-off vs per-user TURN accounts**: shared-secret mode is the
+> simplest deployment (no per-user credential store, no rotation) and
+> matches what LiveKit / Pion / Jitsi use. If you need per-user billing
+> or stricter isolation, switch to `user=<name>;credential=<pass>` in
+> coturn and extend `GET /v1/turn` to return per-user credentials —
+> the client-side `MediaConfig::with_turn` already accepts any triple.
+
 ---
 
 ## 4. Client configuration
@@ -240,7 +348,8 @@ On login, the client **automatically** calls `GET /v1/stun` and registers the re
 | signal server | TCP | `8080` | inbound | HTTP API (directory, relay list, wake notifications) |
 | relay | TCP | `1883` | inbound | libp2p circuit relay |
 | relay | UDP | `1883` | inbound | libp2p QUIC |
-| STUN | UDP | `3478` | inbound | Binding request/response |
+| STUN | UDP | `3478` | inbound | Binding request/response (coturn / `chatx-stun`) |
+| TURN | UDP | `3478` (reflexive) + `49152-65535` (relay) | inbound | Media relay when hole-punch fails |
 
 Open all the ports above in your NAT/cloud security group. Set `CHATX_{SIGNAL,RELAY,STUN}_ADVERTISE` to public addresses (not internal NIC IPs), otherwise cross-network clients cannot reach them.
 
