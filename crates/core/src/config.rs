@@ -117,12 +117,124 @@ pub fn model_catalog(platform: &str) -> Vec<ModelEntry> {
     catalog_from_value(&cfg, platform)
 }
 
-/// Extract and validate the model catalog for `platform` from an already-parsed
-/// config value. The catalog is a nested table —
-/// `models.<platform>.<model-name> = "<url>"` — so the model name is the table
-/// key and the value is the download URL. Split out from [`model_catalog`] so
-/// it can be tested against a synthetic TOML without touching the on-disk user
-/// config. Returns entries in (stable) key order; malformed entries are skipped.
+/// One file belonging to a voice model (STT or TTS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceFile {
+    /// The file's path *inside the model directory* (repo-relative). This is
+    /// also where the app downloader writes it under the adk-audio cache dir,
+    /// so the on-device loader (which looks up these exact relative paths)
+    /// finds it.
+    pub path: String,
+    /// Where to download the file from (must be in [`ALLOWED_MODEL_HOSTS`]).
+    pub url: String,
+}
+
+/// A voice model in the download catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceModel {
+    /// Display name (the UI key).
+    pub name: String,
+    /// The HuggingFace `org/repo` id the adk-audio loader resolves this model
+    /// to. It determines the cache directory slug (`/` → `--`).
+    pub model_id: String,
+    /// The files to download into that cache directory.
+    pub files: Vec<VoiceFile>,
+}
+
+/// The root directory adk-audio caches voice models under.
+///
+/// Mirrors `adk_audio::LocalModelRegistry::default()` exactly: it is
+/// `$HOME/.cache/adk-audio/models` on this platform. The app downloader writes
+/// voice files into `<dir>/<org>--<name>/...` and the on-device adk-audio
+/// loader reads them from the same place — so a model downloaded by the app is
+/// seen as "already cached" and never re-fetched from HuggingFace.
+pub fn adk_audio_cache_dir() -> PathBuf {
+    let home = std::env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("."));
+    home.join(".cache").join("adk-audio").join("models")
+}
+
+/// The on-disk cache directory for one voice model, derived from its
+/// `org/repo` id the same way adk-audio does (`/` → `--`).
+pub fn adk_audio_model_dir(model_id: &str) -> PathBuf {
+    adk_audio_cache_dir().join(model_id.replace('/', "--"))
+}
+
+/// The built-in catalog for a voice kind (`"stt"` / `"tts"`) and `platform`.
+///
+/// Shape in `config.toml` — each entry is a table:
+///
+/// ```toml
+/// [stt.desktop]
+/// "whisper-small" = { id = "onnx-community/whisper-small", files = { "onnx/encoder_model.onnx" = "https://hf-mirror.com/...", ... } }
+/// ```
+///
+/// `id` is the HuggingFace `org/repo` the on-device loader resolves to (it
+/// sets the cache-directory slug); `files` maps a repo-relative path to its
+/// download URL. Returns an empty list when the section is absent or malformed.
+pub fn voice_catalog(kind: &str, platform: &str) -> Vec<VoiceModel> {
+    let cfg = load();
+    voice_catalog_from_value(&cfg, kind, platform)
+}
+
+pub fn voice_catalog_from_value(cfg: &Value, kind: &str, platform: &str) -> Vec<VoiceModel> {
+    let Some(t) = cfg
+        .get(kind)
+        .and_then(|m| m.get(platform))
+        .and_then(|v| v.as_table())
+    else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for (name, v) in t {
+        if name.trim().is_empty() {
+            continue;
+        }
+        let Some(tab) = v.as_table() else {
+            tracing::warn!(name = %name, "voice catalog entry dropped: expected a table");
+            continue;
+        };
+        let Some(model_id) = tab.get("id").and_then(|x| x.as_str()) else {
+            tracing::warn!(name = %name, "voice catalog entry dropped: missing `id`");
+            continue;
+        };
+        let model_id = model_id.trim().to_string();
+        if model_id.is_empty() {
+            continue;
+        }
+        let Some(files_tab) = tab.get("files").and_then(|x| x.as_table()) else {
+            tracing::warn!(name = %name, "voice catalog entry dropped: missing `files`");
+            continue;
+        };
+        let mut files = Vec::new();
+        for (path, url_v) in files_tab {
+            let Some(url) = url_v.as_str() else {
+                continue;
+            };
+            let url = url.trim().to_string();
+            let path = path.trim().to_string();
+            if path.is_empty() || url.is_empty() {
+                continue;
+            }
+            if !is_allowed_model_url(&url) {
+                tracing::warn!(name = %name, url = %url, "voice catalog file dropped: URL not in the allowed hosts");
+                continue;
+            }
+            files.push(VoiceFile { path, url });
+        }
+        if files.is_empty() {
+            tracing::warn!(name = %name, "voice catalog entry dropped: no valid files");
+            continue;
+        }
+        out.push(VoiceModel {
+            name: name.trim().to_string(),
+            model_id,
+            files,
+        });
+    }
+    out
+}
+
 pub fn catalog_from_value(cfg: &Value, platform: &str) -> Vec<ModelEntry> {
     let Some(t) = cfg
         .get("models")
@@ -153,4 +265,59 @@ pub fn catalog_from_value(cfg: &Value, platform: &str) -> Vec<ModelEntry> {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WHISPER_SMALL: &str = r#"
+[stt.desktop.whisper-small]
+id = "onnx-community/whisper-small"
+[stt.desktop.whisper-small.files]
+"onnx/encoder_model.onnx" = "https://hf-mirror.com/onnx-community/whisper-small/resolve/main/onnx/encoder_model.onnx"
+"onnx/decoder_model_merged.onnx" = "https://hf-mirror.com/onnx-community/whisper-small/resolve/main/onnx/decoder_model_merged.onnx"
+"tokenizer.json" = "https://hf-mirror.com/onnx-community/whisper-small/resolve/main/tokenizer.json"
+"#;
+
+    #[test]
+    fn parses_voice_catalog() {
+        let cfg: Value = WHISPER_SMALL.parse().unwrap();
+        let models = voice_catalog_from_value(&cfg, "stt", "desktop");
+        assert_eq!(models.len(), 1);
+        let m = &models[0];
+        assert_eq!(m.name, "whisper-small");
+        assert_eq!(m.model_id, "onnx-community/whisper-small");
+        let mut paths: Vec<&str> = m.files.iter().map(|f| f.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            vec![
+                "onnx/decoder_model_merged.onnx",
+                "onnx/encoder_model.onnx",
+                "tokenizer.json"
+            ]
+        );
+    }
+
+    #[test]
+    fn drops_entry_missing_id() {
+        let toml = r#"
+[stt.desktop]
+"bad" = { }
+"#;
+        let cfg: Value = toml.parse().unwrap();
+        assert!(voice_catalog_from_value(&cfg, "stt", "desktop").is_empty());
+    }
+
+    #[test]
+    fn model_dir_matches_adk_audio_slug() {
+        // adk-audio caches at $HOME/.cache/adk-audio/models/<org>--<repo>.
+        let dir = adk_audio_model_dir("onnx-community/whisper-small");
+        let expected = PathBuf::from(
+            std::env::var("HOME").unwrap_or_else(|_| ".".into()),
+        )
+        .join(".cache/adk-audio/models/onnx-community--whisper-small");
+        assert_eq!(dir, expected);
+    }
 }

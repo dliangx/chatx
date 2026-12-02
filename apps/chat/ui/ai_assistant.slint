@@ -13,7 +13,7 @@ export component AiAssistantView inherits Rectangle {
     out property <length> list-top: 48px;
     out property <length> bubble-pad: 12px;
     out property <length> bubble-min-h: 38px;
-    out property <bool> can-send: !AiAssistantState.busy && AiAssistantState.draft != "";
+    out property <bool> can-send: AiAssistantState.draft != "";
 
     // ── scroll position restore (same pattern as chat.slint) ─────────────────
     in-out property <bool> requested: false;
@@ -32,7 +32,7 @@ export component AiAssistantView inherits Rectangle {
     out property <length> box-bottom-pad: 8px;
     out property <length> box-h-min: 40px;
     out property <length> box-h-max: 168px;
-    out property <length> box-w: root.width - 92px;
+    out property <length> box-w: root.width - 134px;
     out property <length> field-w: root.box-w - 2 * root.in-pad;
     out property <length> raw-h: imeasure.preferred-height;
     out property <length> box-h: min(root.box-h-max, max(root.box-h-min,
@@ -43,7 +43,9 @@ export component AiAssistantView inherits Rectangle {
 
     function send() {
         let t = AiAssistantState.draft;
-        if (t != "" && !AiAssistantState.busy) {
+        // Send depends ONLY on the input box having text. No `busy` gate: the
+        // user decides when to send (voice fills the box; it never auto-sends).
+        if (t != "") {
             AiAssistantState.draft = "";
             AiAssistantState.error = "";
             AiAssistantState.busy = true;
@@ -51,11 +53,13 @@ export component AiAssistantView inherits Rectangle {
         }
     }
 
-    // Pump tokens from the actor thread while a turn is in flight
-    // (the `pump-mini-app` pattern: a UI Timer drains the channel).
+    // Pump events from the actor thread (the `pump-mini-app` pattern: a UI
+    // Timer drains the channel). Runs always: voice `Draft` events arrive
+    // without any `busy` being set (voice only fills the input box; it never
+    // auto-sends or generates), so a busy-gated timer would never deliver them.
     Timer {
         interval: 30ms;
-        running: AiAssistantState.busy;
+        running: true;
         triggered => { AiAssistantState.pump(); }
     }
 
@@ -399,6 +403,45 @@ export component AiAssistantView inherits Rectangle {
             }
         }
 
+        // mic button — toggles *continuous listening*. While on (red, "close"
+        // glyph), an on-device energy VAD auto-detects the start/end of each
+        // utterance and hands it to the assistant — the user just talks and
+        // pauses; no tap-per-sentence. Tapping again stops listening.
+        Rectangle {
+            x: parent.width - 128px;
+            y: (parent.height - 40px) / 2;
+            width: 48px;
+            height: 40px;
+            border-radius: 14px;
+            background: AiAssistantState.voice-on ? Theme.danger : Theme.surface;
+            border-width: 1px;
+            border-color: AiAssistantState.voice-on ? Theme.danger : Theme.border;
+            clip: true;
+            Icon {
+                x: (48px - 20px) / 2;
+                y: (40px - 20px) / 2;
+                size: 20px;
+                glyph: Glyph.voice;
+                tint: AiAssistantState.voice-on ? white : Theme.fg;
+            }
+            TouchArea {
+                width: 100%;
+                height: 100%;
+                // While listening (voice-on), the button must ALWAYS be tappable
+                // so the user can stop — a one-way `!voice-busy` gate deadlocks
+                // as soon as an utterance is heard (on_heard sets voice-busy).
+                // When idle, only allow starting if not busy.
+                enabled: AiAssistantState.voice-on || !AiAssistantState.busy;
+                clicked => {
+                    if (AiAssistantState.voice-on) {
+                        AiAssistantState.voice-finish();
+                    } else if (!AiAssistantState.busy) {
+                        AiAssistantState.voice-start();
+                    }
+                }
+            }
+        }
+
         // send button.
         Rectangle {
             x: parent.width - 70px;
@@ -472,20 +515,38 @@ export component AiAssistantView inherits Rectangle {
                     }
                 }
 
-                // scrollable model list — rows stack in a layout (no absolute y)
+                // scrollable model list — LLM / STT / TTS sections, each a
+                // titled group of rows (name / status / progress + action).
                 Flickable {
                     width: 100%;
-                    content-height: AiAssistantState.models.length * 56px;
-                    interactive: AiAssistantState.models.length * 56px > self.height;
+                    content-height:
+                        (AiAssistantState.models.length + AiAssistantState.stt-models.length + AiAssistantState.tts-models.length) * 56px
+                        + (AiAssistantState.models.length > 0 ? 32px : 0px)
+                        + (AiAssistantState.stt-models.length > 0 ? 32px : 0px)
+                        + (AiAssistantState.tts-models.length > 0 ? 32px : 0px);
+                    interactive: self.content-height > self.height;
 
                     VerticalLayout {
                         spacing: 0px;
-                        padding-top: 20px;
+                        padding-top: 12px;
+                        padding-bottom: 12px;
+
+                        // ── LLM (the assistant's brain) ──────────────────────
+                        if AiAssistantState.models.length > 0:
+                        Text {
+                            width: 100%;
+                            height: 32px;
+                            x: 0px;
+                            text: @tr("Assistant model");
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: Theme.fg-muted;
+                            vertical-alignment: center;
+                        }
                         for row in AiAssistantState.models: Rectangle {
                             width: 100%;
                             height: 56px;
 
-                            // text block — relative layout (name / status / progress bar stack)
                             VerticalLayout {
                                 x: 0;
                                 width: parent.width - 116px;
@@ -529,7 +590,6 @@ export component AiAssistantView inherits Rectangle {
                                 }
                             }
 
-                            // action button — anchored to the row's right edge
                             Rectangle {
                                 x: parent.width - 116px;
                                 y: 14px;
@@ -574,6 +634,224 @@ export component AiAssistantView inherits Rectangle {
                                             AiAssistantState.model-pause(row.name);
                                         } else {
                                             AiAssistantState.model-download(row.name);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ── STT (speech-to-text) ─────────────────────────────
+                        if AiAssistantState.stt-models.length > 0:
+                        Text {
+                            width: 100%;
+                            height: 32px;
+                            x: 0px;
+                            text: @tr("Voice input (speech-to-text)");
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: Theme.fg-muted;
+                            vertical-alignment: center;
+                        }
+                        for row in AiAssistantState.stt-models: Rectangle {
+                            width: 100%;
+                            height: 56px;
+
+                            VerticalLayout {
+                                x: 0;
+                                width: parent.width - 116px;
+                                spacing: 2px;
+                                padding-top: 6px;
+                                padding-bottom: 4px;
+
+                                Text {
+                                    width: 100%;
+                                    height: 24px;
+                                    text: row.name;
+                                    font-size: 14px;
+                                    color: Theme.fg;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    width: 100%;
+                                    height: 16px;
+                                    font-size: 11px;
+                                    color: row.status == "error" ? Theme.danger : Theme.fg-muted;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                    text:
+                                        row.status == "not-started" ? @tr("Not downloaded")
+                                        : row.status == "downloading" ? @tr("Downloading…")
+                                        : row.status == "paused" ? @tr("Paused")
+                                        : row.status == "ready" ? (@tr("Ready") + (row.selected ? " · " + @tr("Selected") : ""))
+                                        : row.error;
+                                }
+                                Rectangle {
+                                    width: 100%;
+                                    height: 3px;
+                                    background: Theme.border;
+                                    clip: true;
+                                    Rectangle {
+                                        width: parent.width * row.progress;
+                                        height: 100%;
+                                        background: row.selected ? Theme.success : Theme.brand;
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                x: parent.width - 116px;
+                                y: 14px;
+                                width: 100px;
+                                height: 28px;
+                                border-radius: 14px;
+                                background:
+                                    row.status == "ready" ? Theme.brand
+                                    : row.status == "downloading" ? Theme.surface-2
+                                    : row.status == "paused" ? Theme.surface-2
+                                    : row.status == "error" ? Theme.danger
+                                    : Theme.brand;
+                                opacity: (row.status == "ready" && row.selected) ? 0.5 : 1.0;
+                                clip: true;
+                                Text {
+                                    width: 100%;
+                                    height: 100%;
+                                    font-size: 12px;
+                                    color: (row.status == "ready" || row.status == "error")
+                                        ? (row.status == "error" ? #ffffff : Theme.fg-on-accent)
+                                        : Theme.fg;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    text:
+                                        row.status == "not-started" ? @tr("Download")
+                                        : row.status == "downloading" ? @tr("Cancel")
+                                        : row.status == "paused" ? @tr("Resume")
+                                        : row.status == "ready" ? @tr("Select")
+                                        : @tr("Retry");
+                                }
+                                TouchArea {
+                                    width: 100%;
+                                    height: 100%;
+                                    enabled: !(row.status == "ready" && row.selected);
+                                    clicked => {
+                                        if (row.status == "ready") {
+                                            AiAssistantState.stt-select(row.name);
+                                            AiAssistantState.model-open = false;
+                                        } else if (row.status == "downloading") {
+                                            AiAssistantState.stt-cancel(row.name);
+                                        } else if (row.status == "paused") {
+                                            AiAssistantState.stt-pause(row.name);
+                                        } else {
+                                            AiAssistantState.stt-download(row.name);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ── TTS (text-to-speech) ─────────────────────────────
+                        if AiAssistantState.tts-models.length > 0:
+                        Text {
+                            width: 100%;
+                            height: 32px;
+                            x: 0px;
+                            text: @tr("Voice output (text-to-speech)");
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: Theme.fg-muted;
+                            vertical-alignment: center;
+                        }
+                        for row in AiAssistantState.tts-models: Rectangle {
+                            width: 100%;
+                            height: 56px;
+
+                            VerticalLayout {
+                                x: 0;
+                                width: parent.width - 116px;
+                                spacing: 2px;
+                                padding-top: 6px;
+                                padding-bottom: 4px;
+
+                                Text {
+                                    width: 100%;
+                                    height: 24px;
+                                    text: row.name;
+                                    font-size: 14px;
+                                    color: Theme.fg;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    width: 100%;
+                                    height: 16px;
+                                    font-size: 11px;
+                                    color: row.status == "error" ? Theme.danger : Theme.fg-muted;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                    text:
+                                        row.status == "not-started" ? @tr("Not downloaded")
+                                        : row.status == "downloading" ? @tr("Downloading…")
+                                        : row.status == "paused" ? @tr("Paused")
+                                        : row.status == "ready" ? (@tr("Ready") + (row.selected ? " · " + @tr("Selected") : ""))
+                                        : row.error;
+                                }
+                                Rectangle {
+                                    width: 100%;
+                                    height: 3px;
+                                    background: Theme.border;
+                                    clip: true;
+                                    Rectangle {
+                                        width: parent.width * row.progress;
+                                        height: 100%;
+                                        background: row.selected ? Theme.success : Theme.brand;
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                x: parent.width - 116px;
+                                y: 14px;
+                                width: 100px;
+                                height: 28px;
+                                border-radius: 14px;
+                                background:
+                                    row.status == "ready" ? Theme.brand
+                                    : row.status == "downloading" ? Theme.surface-2
+                                    : row.status == "paused" ? Theme.surface-2
+                                    : row.status == "error" ? Theme.danger
+                                    : Theme.brand;
+                                opacity: (row.status == "ready" && row.selected) ? 0.5 : 1.0;
+                                clip: true;
+                                Text {
+                                    width: 100%;
+                                    height: 100%;
+                                    font-size: 12px;
+                                    color: (row.status == "ready" || row.status == "error")
+                                        ? (row.status == "error" ? #ffffff : Theme.fg-on-accent)
+                                        : Theme.fg;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    text:
+                                        row.status == "not-started" ? @tr("Download")
+                                        : row.status == "downloading" ? @tr("Cancel")
+                                        : row.status == "paused" ? @tr("Resume")
+                                        : row.status == "ready" ? @tr("Select")
+                                        : @tr("Retry");
+                                }
+                                TouchArea {
+                                    width: 100%;
+                                    height: 100%;
+                                    enabled: !(row.status == "ready" && row.selected);
+                                    clicked => {
+                                        if (row.status == "ready") {
+                                            AiAssistantState.tts-select(row.name);
+                                            AiAssistantState.model-open = false;
+                                        } else if (row.status == "downloading") {
+                                            AiAssistantState.tts-cancel(row.name);
+                                        } else if (row.status == "paused") {
+                                            AiAssistantState.tts-pause(row.name);
+                                        } else {
+                                            AiAssistantState.tts-download(row.name);
                                         }
                                     }
                                 }

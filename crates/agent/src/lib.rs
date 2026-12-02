@@ -15,6 +15,11 @@
 //! * **Budgeted context**: [`Conversation`] renders a single prompt and can
 //!   trim its own history to fit a context window, so long chats don't
 //!   silently overflow a local model's `n_ctx`.
+//! * **Voice I/O**: the STT/TTS/VAD *inference* lives in the separate
+//!   `chatx-voice` crate (Candle-backed: Qwen3-ASR, Qwen3-TTS, Silero VAD).
+//!   This crate keeps the *selected model* placeholders ([`SttModel`] /
+//!   [`TtsVoice`]) so the in-app download manager can register a downloaded
+//!   voice and the `voice` crate / the voice loop can read its directory.
 //!
 //! The LLM is a **plain assistant**: it must never be handed E2E keys,
 //! group secrets, or `keystore` material — only plaintext the user chose to
@@ -138,6 +143,61 @@ pub fn try_load_selected(path: std::path::PathBuf) -> Result<Box<dyn Llm>> {
         let _ = path;
         Err(Error::Model("llama feature disabled".into()))
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Voice I/O — STT (speech-to-text) + TTS (text-to-speech)
+//
+// The traits and mock fallbacks live in `transcribe` / `synth`. The selected
+// model paths below mirror the LLM's `SELECTED` override so the in-app download
+// manager can register a freshly-downloaded voice without an env var.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A process-local override of the active STT model (the ONNX Whisper
+/// `onnx-community/whisper-<size>` model), set at runtime once the download
+/// finishes. Carries both the cache directory the app downloaded into and the
+/// `org/repo` model id (whose suffix selects the whisper size). `None` means
+/// "none selected".
+#[derive(Clone)]
+pub struct SttModel {
+    /// The model directory (adk-audio cache dir + `org--repo`).
+    pub dir: std::path::PathBuf,
+    /// The HuggingFace `org/repo` id, e.g. `onnx-community/whisper-small`.
+    pub model_id: String,
+}
+
+static SELECTED_STT: std::sync::Mutex<Option<SttModel>> = std::sync::Mutex::new(None);
+
+/// Set the active STT model for this process.
+pub fn set_selected_stt_model(model: Option<SttModel>) {
+    *SELECTED_STT.lock().unwrap() = model;
+}
+
+/// The currently-selected STT model (if any).
+pub fn resolved_selected_stt_model() -> Option<SttModel> {
+    SELECTED_STT.lock().unwrap().clone()
+}
+
+/// A process-local override of the active TTS voice directory, set at runtime
+/// once the download finishes. Qwen3-TTS (Candle) loads every file relative to
+/// one model directory, so the app hands us the directory it downloaded into —
+/// the same directory `adk_audio::LocalModelRegistry` would resolve.
+#[derive(Clone)]
+pub struct TtsVoice {
+    /// The model directory (adk-audio cache dir + `org--repo`).
+    pub dir: std::path::PathBuf,
+}
+
+static SELECTED_TTS: std::sync::Mutex<Option<TtsVoice>> = std::sync::Mutex::new(None);
+
+/// Set the active TTS voice for this process.
+pub fn set_selected_tts_voice(voice: Option<TtsVoice>) {
+    *SELECTED_TTS.lock().unwrap() = voice;
+}
+
+/// The currently-selected TTS voice (if any).
+pub fn resolved_selected_tts_voice() -> Option<TtsVoice> {
+    SELECTED_TTS.lock().unwrap().clone()
 }
 
 /// A no-op stand-in backend that echoes the last user message.

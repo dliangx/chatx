@@ -72,6 +72,14 @@ enum Cmd {
         target: String,
         reply: std::sync::mpsc::Sender<String>,
     },
+    /// A voice turn: behaves exactly like [`Cmd::Send`] (user turn on the
+    /// running conversation, streamed to the UI + persisted), but also returns
+    /// the full reply text to the caller (the voice loop) so it can be
+    /// synthesized with TTS. Delivered on the provided oneshot channel.
+    VoiceTurn {
+        text: String,
+        reply: std::sync::mpsc::Sender<String>,
+    },
 }
 
 /// The actor's command sender (created once by [`ensure_actor`]).
@@ -268,55 +276,98 @@ fn actor_loop(cmd_rx: Receiver<Cmd>) {
                 let _ = reply.send(collected);
             }
             Cmd::Send(text) => {
-                let tx = OUT_TX.lock().unwrap().clone();
-                let Some(tx) = tx else { continue };
-
-                let ui_text = text.clone();
-                conv.user(text);
-
-                let _ = tx.send(UiEvent::Row(AiMessageRow {
-                    side: 0,
-                    pending: false,
-                    text: SharedString::from(ui_text),
-                }));
-                let _ = tx.send(UiEvent::Row(AiMessageRow {
-                    side: 1,
-                    pending: true,
-                    text: SharedString::new(),
-                }));
-
-                let mut collected = String::new();
-                let result = backend.generate(&conv, &mut |tok: String| {
-                    // Stream each piece to the UI the moment it is decoded.
-                    collected.push_str(&tok);
-                    let _ = tx.send(UiEvent::Text(tok));
-                });
-                match result {
-                    Ok(full) => {
-                        collected = full;
-                        conv.assistant(collected.clone());
-                        let _ = tx.send(UiEvent::Done);
-                        // Persist the assistant turn to the AI conversation (type-2)
-                        // on the UI/runtime side — registered by lib.rs.
-                        if let Some(h) = DONE_HOOK.lock().unwrap().as_ref() {
-                            h(collected);
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.send(UiEvent::Err(e.to_string()));
-                    }
-                }
+                let _ = run_turn(&mut backend, &mut conv, &text);
+            }
+            Cmd::VoiceTurn { text, reply } => {
+                let out = run_turn(&mut backend, &mut conv, &text);
+                let _ = reply.send(out);
             }
         }
     }
 }
 
+/// Execute one assistant turn: add `text` as a user message on `conv`, stream
+/// the reply to the UI (rows + tokens), persist the assistant turn, and return
+/// the full reply text (so the voice loop can TTS it). Shared by [`Cmd::Send`]
+/// (typed) and [`Cmd::VoiceTurn`] (voice).
+fn run_turn(
+    backend: &mut Box<dyn chatx_agent::Llm>,
+    conv: &mut chatx_agent::Conversation,
+    text: &str,
+) -> String {
+    tracing::warn!("[turn] got text: {:?}", text.chars().take(60).collect::<String>());
+    let tx = OUT_TX.lock().unwrap().clone();
+    let Some(tx) = tx else {
+        return String::new();
+    };
+
+    let ui_text = text.to_string();
+    conv.user(text);
+
+    let _ = tx.send(UiEvent::Row(AiMessageRow {
+        side: 0,
+        pending: false,
+        text: SharedString::from(ui_text),
+    }));
+    let _ = tx.send(UiEvent::Row(AiMessageRow {
+        side: 1,
+        pending: true,
+        text: SharedString::new(),
+    }));
+
+    let mut collected = String::new();
+    let result = backend.generate(conv, &mut |tok: String| {
+        // Stream each piece to the UI the moment it is decoded.
+        collected.push_str(&tok);
+        let _ = tx.send(UiEvent::Text(tok));
+    });
+    tracing::warn!("[turn] LLM returned: {:?}", result.as_ref().map(|s| s.chars().take(60).collect::<String>()).map_err(|e| e.to_string()));
+    match result {
+        Ok(full) => {
+            collected = full;
+            conv.assistant(collected.clone());
+            let _ = tx.send(UiEvent::Done);
+            // Persist the assistant turn to the AI conversation (type-2) on the
+            // UI/runtime side — registered by lib.rs.
+            if let Some(h) = DONE_HOOK.lock().unwrap().as_ref() {
+                h(collected.clone());
+            }
+        }
+        Err(e) => {
+            let _ = tx.send(UiEvent::Err(e.to_string()));
+        }
+    }
+    collected
+}
+
 pub fn send(text: &str) {
     ensure_actor();
+    tracing::warn!("[send] typed input → actor: {:?}", text.chars().take(60).collect::<String>());
     let Some(cmd_tx) = CMD.lock().unwrap().clone() else {
         return;
     };
     let _ = cmd_tx.send(Cmd::Send(text.to_string()));
+}
+
+/// One voice turn: ask the running AI-assistant conversation about `text` (a
+/// transcribed utterance), streaming + persisting exactly like a typed
+/// [`send`], and **return the full reply** so the caller (the voice loop) can
+/// synthesize it with TTS. Blocks until the turn completes (or a 120 s
+/// timeout), the same contract as [`ask_on`].
+pub fn voice_turn(text: &str) -> Result<String, String> {
+    ensure_actor();
+    let Some(cmd_tx) = CMD.lock().unwrap().clone() else {
+        return Err("AI actor unavailable".to_string());
+    };
+    let (tx, rx) = channel::<String>();
+    cmd_tx
+        .send(Cmd::VoiceTurn {
+            text: text.to_string(),
+            reply: tx,
+        })
+        .map_err(|e| e.to_string())?;
+    rx.recv_timeout(std::time::Duration::from_secs(120))
+        .map_err(|e| format!("AI voice turn timed out: {e}"))
 }
 
 /// Rebuild the actor's backend from the currently-selected model. Called after
@@ -468,4 +519,5 @@ fn finalize(a: &AiAssistantState) {
         a.set_messages(slint::ModelRc::new(slint::VecModel::from(rows)));
     }
     a.set_busy(false);
+    a.set_voice_busy(false);
 }

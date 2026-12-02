@@ -318,8 +318,12 @@ export global AiAssistantState {
     in property <bool> busy: false;
     /// One-line status: "" = ok, otherwise the last error (shown under the list).
     in property <string> error: "";
-    /// The available models (one row each), populated by the model manager.
+    /// The available LLM models (one row each), populated by the model manager.
     in property <[AiModelRow]> models: [];
+    /// The available STT (speech-to-text) models.
+    in property <[AiModelRow]> stt-models: [];
+    /// The available TTS (text-to-speech) voices.
+    in property <[AiModelRow]> tts-models: [];
     /// The name of the currently-active model ("" = the built-in default).
     in property <string> selected-model-name: "";
     /// True while the model picker sheet is open over the assistant view.
@@ -342,6 +346,22 @@ export global AiAssistantState {
     callback model-cancel(string);
     /// Pause / resume the in-flight download.
     callback model-pause(string);
+    /// Pick `name` as the active STT model (must already be downloaded).
+    callback stt-select(string);
+    /// Start downloading STT model `name`.
+    callback stt-download(string);
+    /// Cancel an in-flight STT download.
+    callback stt-cancel(string);
+    /// Pause / resume an in-flight STT download.
+    callback stt-pause(string);
+    /// Pick `name` as the active TTS voice (must already be downloaded).
+    callback tts-select(string);
+    /// Start downloading TTS voice `name`.
+    callback tts-download(string);
+    /// Cancel an in-flight TTS download.
+    callback tts-cancel(string);
+    /// Pause / resume an in-flight TTS download.
+    callback tts-pause(string);
     /// Persisted list scroll position (distance from the bottom, px). Restored
     /// on load so re-entering a conversation lands where the user left off.
     in property <length> scroll-dist: 0px;
@@ -352,4 +372,22 @@ export global AiAssistantState {
     callback scroll-save(length);
     /// View mounted / conversation re-opened: pull the saved position back in.
     callback scroll-request();
+
+    // ── Voice input (continuous listening, auto VAD) ────────────────────────
+    /// True while the assistant is *listening* (tapping the mic toggles it).
+    /// While on, an on-device energy VAD auto-detects the start/end of each
+    /// utterance and submits it to the AI pipeline — the user never taps once
+    /// per sentence, they just talk.
+    in-out property <bool> voice-on: false;
+    /// True while a voice turn is in flight (transcribe → LLM → TTS → play).
+    /// While busy the mic button is disabled to avoid overlap.
+    in property <bool> voice-busy: false;
+    /// Last auto-segmented utterance (for the UI to flash "heard: …" briefly).
+    in property <string> voice-heard: "";
+    /// Mic tapped while idle: the view flips `voice-on` and Rust starts
+    /// continuous listening (`listen::start`).
+    callback voice-start();
+    /// Mic tapped while listening: the view flips `voice-on` off and Rust
+    /// stops the listener (`listen::stop`).
+    callback voice-finish();
 }

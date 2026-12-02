@@ -21,6 +21,7 @@ pub mod process;
 pub mod record;
 pub mod time;
 pub mod trans;
+pub mod voice_loop;
 use image::{
     ChatMsg, Image, RenderedMsg, Side, load_avatar_path_capped, load_image_cached, make_avatar,
     make_avatar_cached, make_preview_image, qr_image, render_msg, to_message_data,
@@ -72,6 +73,26 @@ static AI_CONV: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 /// The currently-open AI conversation's name, or `""` for a fresh one.
 fn ai_conv_name() -> String {
     AI_CONV.lock().unwrap().clone()
+}
+
+/// A weak UI handle, kept so background threads (the voice loop) can persist AI
+/// turns on the UI thread without owning a strong reference.
+static AI_WEAK_UI: std::sync::Mutex<Option<slint::Weak<MainWindow>>> =
+    std::sync::Mutex::new(None);
+
+/// Persist a user (transcript) turn for the voice loop: mint the conversation
+/// on first use and save the user line. Called from the voice loop thread; hops
+/// to the UI thread to use the pool/runtime. No-op if no UI is available.
+pub fn persist_voice_user_turn(text: String) {
+    let Some(weak) = AI_WEAK_UI.lock().unwrap().clone() else {
+        return;
+    };
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = weak.upgrade() {
+            let _ = ui; // ensures the weak is valid on the UI thread
+            persist_ai_turn(&weak, false, text);
+        }
+    });
 }
 
 /// Open an AI conversation in the assistant view: set it as current, load its
@@ -1162,6 +1183,19 @@ pub fn run_app() {
             let wp = weak.clone();
             move || ai::pump(wp.clone())
         });
+        // ── Voice loop (mic → VAD → STT → LLM → TTS → speaker) ─────────────
+        // The mic button toggles continuous listening. The loop runs on its
+        // own thread (see `voice_loop`); here we only start/stop it.
+        ui.global::<AiAssistantState>().on_voice_start({
+            move || voice_loop::start()
+        });
+        ui.global::<AiAssistantState>().on_voice_finish({
+            move || voice_loop::stop()
+        });
+        // Give the voice loop (a non-UI thread) a weak UI handle to surface the
+        // transcribed text + persist the user (transcript) turn.
+        voice_loop::set_ui(weak.clone());
+        *AI_WEAK_UI.lock().unwrap() = Some(weak.clone());
         ui.global::<AiAssistantState>().on_scroll_save({
             move |dist| {
                 let d = dist as f32;
@@ -1200,6 +1234,13 @@ pub fn run_app() {
                 }
             }
         });
+
+        // Voice input (STT/VAD/TTS) — the live voice loop. The Slint mic button
+        // drives `on_voice_start` / `on_voice_finish` (bound just below the model
+        // handlers); `voice_loop` owns the mic → endpoint → Qwen3-ASR STT →
+        // assistant turn → Qwen3-TTS TTS → speaker pipeline on its own thread.
+        // Engines are the Candle-backed backends in `crates/voice` (feature
+        // `stt`/`tts`/`vad`), with mock fallbacks when no model is downloaded.
     }
 
     // ── Open an AI-assistant conversation from the chat list ─────────────────
@@ -1241,6 +1282,9 @@ pub fn run_app() {
         // Restore the persisted model selection so the actor's backend (created
         // lazily on the first turn) loads the real GGUF, not the echo backend.
         models::restore_on_launch();
+        // Likewise restore any persisted STT/TTS voice so the voice path uses
+        // the real engines instead of the mocks.
+        models::voice_restore_on_launch();
         let a = ui.global::<AiAssistantState>();
         let rows = models::rows();
         let selected = rows.iter().find(|r| r.selected).map(|r| r.name.clone());
@@ -1248,6 +1292,8 @@ pub fn run_app() {
             a.set_selected_model_name(name);
         }
         a.set_models(slint::ModelRc::new(slint::VecModel::from(rows)));
+        a.set_stt_models(slint::ModelRc::new(slint::VecModel::from(models::stt_rows())));
+        a.set_tts_models(slint::ModelRc::new(slint::VecModel::from(models::tts_rows())));
     }
     {
         ui.global::<AiAssistantState>().on_model_select(|name| {
@@ -1265,6 +1311,40 @@ pub fn run_app() {
         ui.global::<AiAssistantState>().on_model_pause(|name| {
             let n = name.to_string();
             models::pause_toggle(&n);
+        });
+        // ── STT (speech-to-text) models ──────────────────────────────────────
+        ui.global::<AiAssistantState>().on_stt_select(|name| {
+            let n = name.to_string();
+            models::stt_select(&n);
+        });
+        ui.global::<AiAssistantState>().on_stt_download(|name| {
+            let n = name.to_string();
+            models::stt_download(&n);
+        });
+        ui.global::<AiAssistantState>().on_stt_cancel(|name| {
+            let n = name.to_string();
+            models::stt_cancel(&n);
+        });
+        ui.global::<AiAssistantState>().on_stt_pause(|name| {
+            let n = name.to_string();
+            models::stt_pause(&n);
+        });
+        // ── TTS (text-to-speech) voices ──────────────────────────────────────
+        ui.global::<AiAssistantState>().on_tts_select(|name| {
+            let n = name.to_string();
+            models::tts_select(&n);
+        });
+        ui.global::<AiAssistantState>().on_tts_download(|name| {
+            let n = name.to_string();
+            models::tts_download(&n);
+        });
+        ui.global::<AiAssistantState>().on_tts_cancel(|name| {
+            let n = name.to_string();
+            models::tts_cancel(&n);
+        });
+        ui.global::<AiAssistantState>().on_tts_pause(|name| {
+            let n = name.to_string();
+            models::tts_pause(&n);
         });
     }
 

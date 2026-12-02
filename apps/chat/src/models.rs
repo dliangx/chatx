@@ -46,6 +46,40 @@ fn url_for(name: &str) -> Option<String> {
     catalog().into_iter().find(|(n, _)| n == name).map(|(_, url)| url)
 }
 
+/// The kind of downloadable model. LLM is a single `.gguf`; STT is the
+/// Qwen3-ASR weight set; TTS is the Qwen3-TTS weight set; VAD is the Silero
+/// ONNX graph (a single small file, auto-downloaded, no picker row).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[allow(dead_code)] // `Llm` is matched for exhaustiveness; LLM models use the
+// dedicated (older) download path and never construct `Kind::Llm`.
+enum Kind {
+    Llm,
+    Stt,
+    Tts,
+    Vad,
+}
+
+impl Kind {
+    fn cfg_key(self) -> &'static str {
+        match self {
+            Kind::Llm => "models",
+            Kind::Stt => "stt",
+            Kind::Tts => "tts",
+            Kind::Vad => "vad",
+        }
+    }
+
+    /// Parse a public kind label (`"stt"` / `"tts"` / `"vad"`) into the internal kind.
+    fn from_label(s: &str) -> Option<Kind> {
+        match s {
+            "stt" => Some(Kind::Stt),
+            "tts" => Some(Kind::Tts),
+            "vad" => Some(Kind::Vad),
+            _ => None,
+        }
+    }
+}
+
 fn models_dir() -> PathBuf {
     let base = chatx_core::identity::DeviceIdentity::home_dir();
     let p = crate::profile().trim().to_lowercase();
@@ -59,6 +93,29 @@ fn file_for(name: &str) -> PathBuf {
 
 fn part_for(name: &str) -> PathBuf {
     models_dir().join(format!("{name}.gguf.part"))
+}
+
+/// The adk-audio cache directory a voice model is downloaded into — the exact
+/// directory the on-device adk-audio loader resolves (`<cache>/<org>--<repo>`).
+fn voice_model_dir(model_id: &str) -> PathBuf {
+    chatx_core::config::adk_audio_model_dir(model_id)
+}
+
+/// The on-disk path for a voice model file: the model dir + its repo-relative
+/// path. Matches the loader's exact layout, so a downloaded file is found with
+/// no re-fetch.
+fn voice_file_path(model_id: &str, rel: &str) -> PathBuf {
+    voice_model_dir(model_id).join(rel)
+}
+
+/// The `.part` staging file for a voice download (one per relative path).
+fn voice_part_path(model_id: &str, rel: &str) -> PathBuf {
+    voice_model_dir(model_id).join(format!("{rel}.part"))
+}
+
+/// The persisted "selected" voice name file (per kind).
+fn voice_selected_file(kind: Kind) -> PathBuf {
+    models_dir().join(format!("{}-selected", kind.cfg_key()))
 }
 
 /// Concurrent slice downloaders (parallel range slices of one model file).
@@ -353,11 +410,15 @@ pub fn rows() -> Vec<crate::AiModelRow> {
 
 fn publish_rows() {
     let rows = rows();
+    let stt_rows = voice_rows(Kind::Stt);
+    let tts_rows = voice_rows(Kind::Tts);
     let Some(weak) = WEAK_UI.lock().unwrap().clone() else { return };
     let _ = slint::invoke_from_event_loop(move || {
         let Some(ui) = weak.upgrade() else { return };
         let a = ui.global::<AiAssistantState>();
         a.set_models(slint::ModelRc::new(slint::VecModel::from(rows)));
+        a.set_stt_models(slint::ModelRc::new(slint::VecModel::from(stt_rows)));
+        a.set_tts_models(slint::ModelRc::new(slint::VecModel::from(tts_rows)));
     });
 }
 
@@ -758,4 +819,570 @@ fn download_worker(name: String, url: String, cancel: Flag, pause: Flag) {
         Some(total) if total > 0 => concurrent_download(&name, &url, total, &cancel, &pause, &agent, &dst),
         _ => streaming_download(&name, &url, &cancel, &pause, &agent, &dst),
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Voice models (STT speech-to-text + TTS text-to-speech)
+//
+// Same UX as the LLM picker (download / select / progress / cancel / pause),
+// but the catalog is `chatx_core::config::voice_catalog` (an `[stt.*]` /
+// `[tts.*]` table) and a "model" may be one file (STT whisper) or a pair
+// (TTS piper `.onnx` + `.onnx.json`). Downloads are simple resumable streams —
+// voice models are far smaller than LLMs, so the concurrent-slice path is not
+// worth the machinery. Selection registers the voice with `chatx_agent` and
+// tells the actor to (re)build its STT/TTS backends.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Per-voice-model download/selection bookkeeping (mirrors the LLM `State`).
+struct VoiceState {
+    status: HashMap<String, String>,
+    done: HashMap<String, u64>,
+    total: HashMap<String, u64>,
+    error: HashMap<String, String>,
+    cancel: HashMap<String, Flag>,
+    pause: HashMap<String, Flag>,
+    selected: String,
+}
+
+impl VoiceState {
+    fn new() -> Self {
+        VoiceState {
+            status: HashMap::new(),
+            done: HashMap::new(),
+            total: HashMap::new(),
+            error: HashMap::new(),
+            cancel: HashMap::new(),
+            pause: HashMap::new(),
+            selected: String::new(),
+        }
+    }
+}
+
+struct VoiceManager {
+    stt: VoiceState,
+    tts: VoiceState,
+    vad: VoiceState,
+}
+
+static VOICE: LazyLock<Mutex<VoiceManager>> = LazyLock::new(|| Mutex::new(VoiceManager {
+    stt: VoiceState::new(),
+    tts: VoiceState::new(),
+    vad: VoiceState::new(),
+}));
+
+fn voice_state(s: &mut VoiceManager, kind: Kind) -> &mut VoiceState {
+    match kind {
+        Kind::Stt => &mut s.stt,
+        Kind::Tts => &mut s.tts,
+        Kind::Vad => &mut s.vad,
+        Kind::Llm => unreachable!("LLM models are not voice models"),
+    }
+}
+
+fn voice_catalog(kind: Kind) -> Vec<chatx_core::config::VoiceModel> {
+    chatx_core::config::voice_catalog(kind.cfg_key(), platform())
+}
+
+/// True when every file of voice model `name` is present on disk.
+fn voice_ready(kind: Kind, name: &str) -> bool {
+    voice_catalog(kind)
+        .into_iter()
+        .find(|m| m.name == name)
+        .map(|m| !m.files.is_empty() && m.files.iter().all(|f| voice_file_path(&m.model_id, &f.path).exists()))
+        .unwrap_or(false)
+}
+
+fn voice_persisted_selected(kind: Kind) -> Option<String> {
+    let name = std::fs::read_to_string(voice_selected_file(kind)).ok()?.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    if !voice_ready(kind, &name) {
+        return None;
+    }
+    Some(name)
+}
+
+fn voice_save_selected(kind: Kind, name: &str) {
+    let _ = std::fs::create_dir_all(models_dir());
+    let _ = std::fs::write(voice_selected_file(kind), name);
+}
+
+fn voice_init(s: &mut VoiceState, kind: Kind) {
+    if !s.status.is_empty() {
+        return;
+    }
+    s.selected = voice_persisted_selected(kind).unwrap_or_default();
+    for m in voice_catalog(kind) {
+        if voice_ready(kind, &m.name) {
+            s.status.insert(m.name.clone(), "ready".into());
+            s.done.insert(m.name.clone(), u64::MAX);
+            s.total.insert(m.name.clone(), u64::MAX);
+        } else {
+            s.status.insert(m.name.clone(), "not-started".into());
+            s.done.insert(m.name.clone(), 0);
+            s.total.insert(m.name.clone(), 0);
+        }
+    }
+}
+
+fn voice_frac(s: &VoiceState, name: &str) -> f32 {
+    let total = s.total.get(name).copied().unwrap_or(0);
+    let done = s.done.get(name).copied().unwrap_or(0);
+    if total == 0 || total == u64::MAX {
+        return if done == u64::MAX { 1.0 } else { 0.0 };
+    }
+    (done as f32 / total as f32).min(1.0)
+}
+
+fn voice_row(name: &str, s: &VoiceState) -> crate::AiModelRow {
+    crate::AiModelRow {
+        name: SharedString::from(name),
+        status: SharedString::from(s.status.get(name).map(|v| v.as_str()).unwrap_or("not-started")),
+        progress: voice_frac(s, name),
+        error: SharedString::from(s.error.get(name).map(|v| v.as_str()).unwrap_or("")),
+        selected: *name == s.selected,
+    }
+}
+
+fn voice_rows(kind: Kind) -> Vec<crate::AiModelRow> {
+    let mut vm = VOICE.lock().unwrap();
+    let s = voice_state(&mut vm, kind);
+    voice_init(s, kind);
+    let names: Vec<String> = voice_catalog(kind).into_iter().map(|m| m.name).collect();
+    names.iter().map(|n| voice_row(n, s)).collect()
+}
+
+/// Point `chatx_agent` at the downloaded voice for `kind`. Both backends load
+/// from the adk-audio cache directory the app downloaded into (`<cache>/<org>--<repo>`),
+/// so we hand the agent that directory (plus the STT `org/repo` id, which
+/// selects the whisper size).
+fn voice_register(kind: Kind, name: &str) {
+    let Some(m) = voice_catalog(kind).into_iter().find(|x| x.name == name) else {
+        return;
+    };
+    let dir = voice_model_dir(&m.model_id);
+    match kind {
+        Kind::Stt => {
+            chatx_agent::set_selected_stt_model(Some(chatx_agent::SttModel {
+                dir,
+                model_id: m.model_id,
+            }));
+        }
+        Kind::Tts => {
+            chatx_agent::set_selected_tts_voice(Some(chatx_agent::TtsVoice { dir }));
+        }
+        // VAD is loaded directly by the `voice` crate from the directory; no
+        // `chatx_agent` registration needed (the loop reads the dir itself).
+        Kind::Vad => {}
+        Kind::Llm => {}
+    }
+}
+
+fn voice_select(kind: Kind, name: &str) {
+    if !voice_ready(kind, name) {
+        return;
+    }
+    voice_register(kind, name);
+    let mut vm = VOICE.lock().unwrap();
+    voice_state(&mut vm, kind).selected = name.to_string();
+    voice_save_selected(kind, name);
+    drop(vm);
+    crate::ai::reload();
+    publish_rows();
+}
+
+fn voice_set_result(kind: Kind, name: &str, status: &str, error: &str) {
+    {
+        let mut vm = VOICE.lock().unwrap();
+        let s = voice_state(&mut vm, kind);
+        s.status.insert(name.to_string(), status.to_string());
+        if !error.is_empty() {
+            s.error.insert(name.to_string(), error.to_string());
+        }
+        s.cancel.remove(name);
+        s.pause.remove(name);
+    }
+    if !error.is_empty() {
+        tracing::error!("[voice:{:?}] download failed: {name} — {error}", kind);
+    }
+    publish_rows();
+}
+
+/// Mark a fully-downloaded voice ready and make it the active one.
+fn voice_finalize(kind: Kind, name: &str) {
+    voice_register(kind, name);
+    voice_save_selected(kind, name);
+    {
+        let mut vm = VOICE.lock().unwrap();
+        let s = voice_state(&mut vm, kind);
+        s.status.insert(name.to_string(), "ready".into());
+        s.done.insert(name.to_string(), u64::MAX);
+        s.total.insert(name.to_string(), u64::MAX);
+        s.selected = name.to_string();
+        s.error.insert(name.to_string(), String::new());
+    }
+    crate::ai::reload();
+    publish_rows();
+}
+
+fn voice_download(kind: Kind, name: &str) {
+    let Some(m) = voice_catalog(kind).into_iter().find(|x| x.name == name) else {
+        return;
+    };
+    let name = name.to_string();
+    let model_id = m.model_id.clone();
+    let files: Vec<chatx_core::config::VoiceFile> = m.files;
+    let cancel: Flag = Arc::new(AtomicBool::new(false));
+    let pause: Flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut vm = VOICE.lock().unwrap();
+        let s = voice_state(&mut vm, kind);
+        voice_init(s, kind);
+        s.cancel.insert(name.clone(), cancel.clone());
+        s.pause.insert(name.clone(), pause.clone());
+        s.status.insert(name.clone(), "downloading".into());
+        s.error.insert(name.clone(), String::new());
+    }
+    publish_rows();
+    std::thread::Builder::new()
+        .name(format!("chatx-voice-{name}"))
+        .spawn(move || voice_download_worker(kind, name, model_id, files, cancel, pause))
+        .ok();
+}
+
+fn voice_cancel(kind: Kind, name: &str) {
+    {
+        let mut vm = VOICE.lock().unwrap();
+        let s = voice_state(&mut vm, kind);
+        if let Some(flag) = s.cancel.get(name).cloned() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        s.cancel.remove(name);
+        s.pause.remove(name);
+        s.status.insert(name.to_string(), "not-started".into());
+        s.done.insert(name.to_string(), 0);
+        s.error.insert(name.to_string(), String::new());
+    }
+    publish_rows();
+}
+
+fn voice_pause_toggle(kind: Kind, name: &str) {
+    let has_session = VOICE.lock().unwrap().stt.pause.contains_key(name)
+        || VOICE.lock().unwrap().tts.pause.contains_key(name);
+    if has_session {
+        {
+            let mut vm = VOICE.lock().unwrap();
+            let s = voice_state(&mut vm, kind);
+            if let Some(flag) = s.pause.get(name).cloned() {
+                flag.store(false, Ordering::Relaxed);
+            }
+            s.status.insert(name.to_string(), "downloading".into());
+        }
+        publish_rows();
+    } else {
+        voice_download(kind, name);
+    }
+}
+
+/// Stream a single voice file to `<model-dir>/<rel>`, resuming from any
+/// existing `.part`. Reports byte progress to the shared `done` counter.
+fn voice_download_file(
+    kind: Kind,
+    name: &str,
+    model_id: &str,
+    f: &chatx_core::config::VoiceFile,
+    cancel: &Flag,
+    pause: &Flag,
+) -> Result<(), String> {
+    let part = voice_part_path(model_id, &f.path);
+    let dst = voice_file_path(model_id, &f.path);
+    if dst.exists() {
+        return Ok(()); // this file already downloaded
+    }
+    let have: u64 = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    // Files may live in subdirectories (`onnx/…`, `speech_tokenizer/…`), so
+    // ensure the part file's parent exists before opening it.
+    if let Some(parent) = part.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(300))
+        .build();
+    let mut req = agent.request("GET", &f.url);
+    if have > 0 {
+        req = req.set("Range", &format!("bytes={}-", have));
+    }
+    let resp = match req.call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(416, _)) => return Ok(()), // already complete
+        Err(e) => return Err(format!("{e}")),
+    };
+    // Add this file's remaining size to the model's `total` so the progress
+    // bar is meaningful. The GET response (which follows hf-mirror's 302 to the
+    // CDN) carries the real `content-length`; a Range resume returns the slice
+    // size, so subtract what's already on disk.
+    if let Some(len) = resp.header("content-length").and_then(|v| v.parse::<u64>().ok()) {
+        let remaining = len.saturating_sub(have);
+        let mut vm = VOICE.lock().unwrap();
+        let s = voice_state(&mut vm, kind);
+        *s.total.entry(name.to_string()).or_insert(0) += remaining;
+    }
+    // `append(true)` alone does NOT create a missing file (no `O_CREAT`); the
+    // first download has no `.part` yet, so also set `create(true)`.
+    let mut file = match std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&part)
+    {
+        Ok(f) => f,
+        Err(e) => return Err(format!("open {:?}: {e}", part.display())),
+    };
+    let mut reader = std::io::BufReader::new(resp.into_reader());
+    let mut buf = [0u8; 256 * 1024];
+    // Throttle UI refreshes to ~5/s so the progress bar moves live instead of
+    // only jumping when the file finishes (publish_rows re-locks + wakes the
+    // Slint event loop, so we don't want to call it on every 256 KiB chunk).
+    let mut last_publish = std::time::Instant::now();
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("__cancelled__".into());
+        }
+        if pause.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            continue;
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if file.write_all(&buf[..n]).is_err() {
+                    return Err("write failed".into());
+                }
+                let mut vm = VOICE.lock().unwrap();
+                let s = voice_state(&mut vm, kind);
+                *s.done.entry(name.to_string()).or_insert(0) += n as u64;
+            }
+            Err(e) => return Err(format!("read: {e}")),
+        }
+        if last_publish.elapsed() > std::time::Duration::from_millis(200) {
+            last_publish = std::time::Instant::now();
+            publish_rows();
+        }
+    }
+    let _ = file.sync_all();
+    if std::fs::rename(&part, &dst).is_err() {
+        return Err("finalize failed".into());
+    }
+    Ok(())
+}
+
+fn voice_download_worker(
+    kind: Kind,
+    name: String,
+    model_id: String,
+    files: Vec<chatx_core::config::VoiceFile>,
+    cancel: Flag,
+    pause: Flag,
+) {
+    let _ = std::fs::create_dir_all(voice_model_dir(&model_id));
+    // Seed `done` from whatever is already on disk so resume progress shows up
+    // immediately. `total` is filled in per file from the GET response's
+    // `content-length` (HEAD on these hf-mirror URLs is unreliable — they 302 to
+    // a CDN and the redirect page's tiny content-length is what HEAD returns, so
+    // a HEAD-based total would be ~0 and the bar would never move).
+    {
+        let mut vm = VOICE.lock().unwrap();
+        let s = voice_state(&mut vm, kind);
+        let on_disk: u64 = files
+            .iter()
+            .map(|f| {
+                std::fs::metadata(voice_part_path(&model_id, &f.path))
+                    .map(|m| m.len())
+                    .unwrap_or(0)
+            })
+            .sum();
+        s.done.insert(name.clone(), on_disk);
+    }
+
+    for f in &files {
+        match voice_download_file(kind, &name, &model_id, f, &cancel, &pause) {
+            Ok(()) => {}
+            Err(e) if e == "__cancelled__" => {
+                voice_set_result(kind, &name, "paused", "");
+                return;
+            }
+            Err(e) => {
+                voice_set_result(kind, &name, "error", &e);
+                return;
+            }
+        }
+    }
+    // Clear any stale `.part` (e.g. a 416 that left an empty staging file).
+    for f in &files {
+        let _ = std::fs::remove_file(voice_part_path(&model_id, &f.path));
+    }
+    voice_finalize(kind, &name);
+}
+
+/// On launch, restore persisted voice selections so the actor's STT/TTS
+/// backends use the real engines instead of the mocks. Safe no-ops otherwise.
+pub fn voice_restore_on_launch() {
+    for kind in [Kind::Stt, Kind::Tts] {
+        if let Some(name) = voice_persisted_selected(kind) {
+            voice_register(kind, &name);
+        }
+    }
+}
+
+// ── Read accessors for the live voice loop (apps/chat/src/voice_loop.rs) ────
+
+/// The currently-selected STT model's cache directory, if a model is selected
+/// and its files are present. The `voice` crate loads Qwen3-ASR from this dir.
+/// `None` → the loop uses its mock STT.
+pub fn selected_stt_dir() -> Option<std::path::PathBuf> {
+    selected_voice_dir(Kind::Stt)
+}
+
+/// The currently-selected TTS model's cache directory, if a voice is selected
+/// and its files are present. The `voice` crate loads Qwen3-TTS from this dir.
+/// `None` → the loop uses its mock TTS.
+pub fn selected_tts_dir() -> Option<std::path::PathBuf> {
+    selected_voice_dir(Kind::Tts)
+}
+
+/// Resolve the selected model of `kind` to its cache directory, if present.
+fn selected_voice_dir(kind: Kind) -> Option<std::path::PathBuf> {
+    let name = voice_persisted_selected(kind).or_else(|| {
+        let mut vm = VOICE.lock().unwrap();
+        let st = voice_state(&mut *vm, kind).selected.clone();
+        if st.is_empty() {
+            None
+        } else {
+            Some(st)
+        }
+    })?;
+    let m = voice_catalog(kind).into_iter().find(|m| m.name == name)?;
+    if !voice_ready(kind, &name) {
+        return None;
+    }
+    Some(voice_model_dir(&m.model_id))
+}
+
+/// Ensure the VAD (Silero) model is present and return its directory.
+///
+/// VAD is a ~2 MB single-file model and a hard prerequisite for the loop, so
+/// it is downloaded **synchronously** here (blocking the voice thread, which is
+/// fine — the UI is not blocked) if it is not already on disk. Reuses the same
+/// cache directory the picker would, so a later manual download is a no-op.
+///
+/// Returns the directory on success (model ready), or `None` if no VAD entry is
+/// configured or the download failed (the loop then falls back to its mock VAD).
+pub fn ensure_vad() -> Option<std::path::PathBuf> {
+    let m = voice_catalog(Kind::Vad).into_iter().next()?;
+    let dir = voice_model_dir(&m.model_id);
+    let _ = std::fs::create_dir_all(&dir);
+    for f in &m.files {
+        let dst = voice_file_path(&m.model_id, &f.path);
+        if dst.exists() {
+            continue;
+        }
+        if vad_download_file(&m.model_id, f).is_err() {
+            tracing::warn!("[vad] download of {} failed — using mock VAD", f.path);
+            return None;
+        }
+    }
+    Some(dir)
+}
+
+/// Synchronous, resumable download of one VAD file (Range-resumable, a few
+/// bounded retries). Deliberately simple — VAD models are tiny, so the
+/// concurrent-slice machinery the LLM path uses is overkill.
+fn vad_download_file(model_id: &str, f: &chatx_core::config::VoiceFile) -> Result<(), String> {
+    let part = voice_part_path(model_id, &f.path);
+    let dst = voice_file_path(model_id, &f.path);
+    if let Some(parent) = part.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(300)).build();
+
+    for attempt in 0..6u32 {
+        let have: u64 = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        let mut req = agent.request("GET", &f.url);
+        if have > 0 {
+            req = req.set("Range", &format!("bytes={}-", have));
+        }
+        let resp = match req.call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(416, _)) => {
+                // Range not satisfiable → already complete.
+                return std::fs::rename(&part, &dst).map(|_| ()).map_err(|e| e.to_string());
+            }
+            Err(e) => {
+                if attempt >= 5 {
+                    return Err(e.to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1000 << attempt.min(5)));
+                continue;
+            }
+        };
+        let mut file = match std::fs::OpenOptions::new().append(true).create(true).open(&part) {
+            Ok(file) => file,
+            Err(e) => return Err(format!("open: {e}")),
+        };
+        let mut reader = std::io::BufReader::new(resp.into_reader());
+        let mut buf = [0u8; 256 * 1024];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if file.write_all(&buf[..n]).is_err() {
+                        return Err("write failed".into());
+                    }
+                }
+                Err(e) => return Err(format!("read: {e}")),
+            }
+        }
+        let _ = file.sync_all();
+        return std::fs::rename(&part, &dst).map(|_| ()).map_err(|e| e.to_string());
+    }
+    Err("too many retries".into())
+}
+
+// ── Public, label-based entry points (used across the crate, e.g. from lib.rs) ──
+
+fn kind_of(label: &str) -> Option<Kind> {
+    Kind::from_label(label)
+}
+
+pub fn stt_rows() -> Vec<crate::AiModelRow> {
+    voice_rows(Kind::Stt)
+}
+pub fn tts_rows() -> Vec<crate::AiModelRow> {
+    voice_rows(Kind::Tts)
+}
+
+pub fn stt_select(name: &str) {
+    if let Some(k) = kind_of("stt") { voice_select(k, name); }
+}
+pub fn stt_download(name: &str) {
+    if let Some(k) = kind_of("stt") { voice_download(k, name); }
+}
+pub fn stt_cancel(name: &str) {
+    if let Some(k) = kind_of("stt") { voice_cancel(k, name); }
+}
+pub fn stt_pause(name: &str) {
+    if let Some(k) = kind_of("stt") { voice_pause_toggle(k, name); }
+}
+
+pub fn tts_select(name: &str) {
+    if let Some(k) = kind_of("tts") { voice_select(k, name); }
+}
+pub fn tts_download(name: &str) {
+    if let Some(k) = kind_of("tts") { voice_download(k, name); }
+}
+pub fn tts_cancel(name: &str) {
+    if let Some(k) = kind_of("tts") { voice_cancel(k, name); }
+}
+pub fn tts_pause(name: &str) {
+    if let Some(k) = kind_of("tts") { voice_pause_toggle(k, name); }
 }

@@ -1,6 +1,6 @@
 <h1 align="center">ChatX</h1>
 
-A cross-platform P2P chat application written in Rust. Private messaging, group chat, voice/video calls, screen sharing, and a social "moment" feed — with end-to-end encryption (X25519 + AES-GCM) and **no media server in the default path**: peers connect directly over libp2p (TCP / QUIC / mDNS / NAT traversal). Calls are 1:1 P2P WebRTC (DTLS-SRTP over UDP); an optional TURN relay (coturn) is only needed for the symmetric-NAT pairs that hole-punching can't reach — see [Calls & TURN](#calls--turn).
+A cross-platform P2P chat application written in Rust. Private messaging, group chat, voice/video calls, screen sharing, and a social "moment" feed — with end-to-end encryption  and **no media server in the default path**: peers connect directly over libp2p .
 
 ## Screenshots
 
@@ -17,6 +17,7 @@ A cross-platform P2P chat application written in Rust. Private messaging, group 
 - **Moments / Discover** — a post feed with photos, likes, comments and recommendations
 - **Accounts & devices** — a local sealed keystore, device approval, multi-profile and autologin
  - **AI assistant** — local, on-device LLM copilot (no network) via `llama.cpp`/GGUF: a built-in assistant page with **persistent conversation history**, an in-chat **`@bot`** question that answers from the conversation's context and posts the reply, and a **model download manager** (resumable, pulls from the Ollama registry) — details in [`apps/bot/README.md`](apps/bot/README.md)
+ - **Voice conversation** — fully on-device voice I/O for the AI assistant (no network): tap the mic to talk, and each utterance is segmented by **Silero VAD**, transcribed by **Qwen3-ASR**, answered by the local LLM, and spoken back by **Qwen3-TTS** — all Candle-backed (Metal on Apple Silicon), with the STT/TTS/VAD models downloaded on demand and mock fallbacks when none are loaded
 - **UI** — Slint, light/dark themes, and i18n (English, 中文, 日本語, Español, Français, Русский…)
 - **Storage** — local SQLite database; log file under the user's home directory
 
@@ -84,7 +85,6 @@ The bubble compositor is intentionally renderer-agnostic: a small, pure-Rust mod
 
 | Concern | ChatX approach |
 |---|---|
-| **Binary size** | Release build output **69 MB** (macOS arm64) |
 | **UI performance** | Slint's reactive property system (no virtual DOM, no JS garbage collector); all background → UI updates hop onto the event loop in order (no busy-polling); chat bubbles, images and avatars are cached and only re-rendered on real changes; a single async runtime is shared across the whole process |
 | **Memory** | Per-thread state keeps cross-thread locks narrow; shared render state uses a single short-held mutex, so contention stays minimal even with a long message list |
 | **Stability / safety** | Written in safely-checked Rust, so memory corruption and data races — the usual crash sources in C/C++ client apps — are ruled out at compile time. Failures are handled deliberately: errors are typed and propagated, user-facing messages are human-friendly while full details go to the log file, and local account data is never lost to a transient UI bug. Every native↔Rust boundary (camera, audio, screen) follows an explicit threading contract and passes only raw buffers across, so a misbehaving OS callback can't corrupt the core. The client degrades gracefully where a platform feature is missing (e.g. no capture shim) instead of failing to build or launch. |

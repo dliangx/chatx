@@ -1,0 +1,37 @@
+[package]
+name = "chatx-voice"
+description = "On-device voice I/O for the chatx AI assistant: STT (Qwen3-ASR), TTS (Qwen3-TTS) and VAD (Silero), all Candle-backed."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "voice"
+
+[features]
+default = []
+# Qwen3-ASR speech-to-text (Candle, Metal/CUDA).
+stt = ["dep:qwen3-asr", "dep:serde_json", "dep:candle-core"]
+# Qwen3-TTS text-to-speech (Candle, Metal/CUDA).
+tts = ["dep:qwen_tts", "dep:candle-core"]
+# Silero VAD (Candle) — tiny, runs on CPU.
+vad = ["dep:extract-speech"]
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+serde_json = { version = "1", optional = true }
+
+# ── Candle backends (feature-gated) ─────────────────────────────────────────
+# STT: pure-Rust Qwen3-ASR on Candle (Metal by default). `qwen3-asr` (the
+# Candle build) — NOT the libtorch `qwen3-asr-rs`.
+qwen3-asr = { version = "0.2.2", default-features = false, features = ["metal"], optional = true }
+# TTS: Qwen3-TTS on Candle.
+qwen_tts = { version = "0.1.1", optional = true, features = ["metal"] }
+# Shared Candle core for the STT/TTS `Device` type (0.9.x, same minor both
+# backends use). Enabled only with `tts` (for `Device::new_metal`).
+candle-core = { version = "0.9", optional = true, features = ["metal"] }
+# VAD: Silero VAD on Candle (its own candle 0.11; we use the re-exported
+# `candle_core::Device::Cpu` — VAD is CPU-bound and tiny).
+extract-speech = { version = "0.9.1", default-features = false, features = ["candle"], optional = true }
