@@ -434,8 +434,10 @@ export component AiAssistantView inherits Rectangle {
                 enabled: AiAssistantState.voice-on || !AiAssistantState.busy;
                 clicked => {
                     if (AiAssistantState.voice-on) {
+                        AiAssistantState.voice-on = false;
                         AiAssistantState.voice-finish();
                     } else if (!AiAssistantState.busy) {
+                        AiAssistantState.voice-on = true;
                         AiAssistantState.voice-start();
                     }
                 }

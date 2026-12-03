@@ -367,6 +367,82 @@ fn rms(frame: &[f32]) -> f32 {
     (sum / frame.len() as f32).sqrt()
 }
 
+/// A single long-lived worker thread that owns the (thread-confined,
+/// multi-GB) TTS engine. `speak_reply` sends text in; the thread synthesizes +
+/// plays it. Kept alive across calls so the model is loaded only once.
+static SPEAK_TX: std::sync::Mutex<Option<std::sync::mpsc::Sender<String>>> =
+    std::sync::Mutex::new(None);
+
+/// Speak `text` aloud (TTS) and play it.
+///
+/// Used for the *typed* reply path: while voice mode is on (`voice-on`), a
+/// typed question's assistant answer is read out even though STT was never in
+/// the loop. The TTS engine is thread-confined (Candle) and multi-GB, so it
+/// lives on a single long-lived worker thread (loaded once, see
+/// [`SPEAK_TX`]); playback reuses the `record::play` path the voice loop's own
+/// TTS output uses. No-ops (with a log) when no TTS voice is selected.
+pub fn speak_reply(text: &str) {
+    if text.trim().is_empty() {
+        return;
+    }
+    let Some(dir) = crate::models::selected_tts_dir() else {
+        tracing::warn!("[voice] speak_reply: no TTS voice selected — not reading reply");
+        return;
+    };
+    if SPEAK_TX.lock().unwrap().is_none() {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::Builder::new()
+            .name("chatx-voice-speak".into())
+            .spawn(move || speak_worker(dir, rx))
+            .expect("spawn voice speak thread");
+        *SPEAK_TX.lock().unwrap() = Some(tx);
+    }
+    if let Some(tx) = SPEAK_TX.lock().unwrap().as_ref() {
+        if tx.send(text.to_string()).is_err() {
+            tracing::warn!("[voice] speak_reply: speak worker gone — dropping reply");
+        }
+    }
+}
+
+/// The long-lived TTS worker: load the engine once, then synthesize + play each
+/// queued reply until the sender is dropped (process exit).
+fn speak_worker(dir: std::path::PathBuf, rx: std::sync::mpsc::Receiver<String>) {
+    let tts = match voice::tts::QwenTts::load(&dir) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!("[voice] speak_worker: TTS load failed ({e})");
+            for _ in rx {} // drain so any pending senders unblock
+            return;
+        }
+    };
+    tracing::info!("[voice] speak_worker: TTS ready");
+    while let Ok(text) = rx.recv() {
+        let t0 = std::time::Instant::now();
+        let synth = match tts.synthesize(&text) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("[voice] speak_worker: synth failed ({e})");
+                continue;
+            }
+        };
+        tracing::info!(
+            "[voice] speak_worker: synth OK in {:.1}s ({} samples @ {} Hz)",
+            t0.elapsed().as_secs_f32(),
+            synth.samples.len(),
+            synth.sample_rate
+        );
+        let s16le = voice::f32_to_s16le(&synth.samples);
+        if let Err(e) = crate::record::play(s16le, synth.sample_rate, 1) {
+            tracing::warn!("[voice] speak_worker: playback failed ({e})");
+        } else {
+            tracing::info!(
+                "[voice] speak_worker: playing typed-reply TTS {:.1}s",
+                synth.samples.len() as f32 / synth.sample_rate.max(1) as f32
+            );
+        }
+    }
+}
+
 /// A weak reference to the main UI, set once by `crate::lib` on startup, so the
 /// voice loop (a non-UI thread) can surface the transcript without holding a
 /// strong reference.

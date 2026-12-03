@@ -54,6 +54,13 @@ impl QwenStt {
             .map_err(|e| Error::Inference(e.to_string()))?;
         let text = res.text.trim().to_string();
         if text.is_empty() {
+            tracing::warn!(
+                "[stt] empty transcript (len={} samples, {:.2}s) raw_output={:?} language={:?}",
+                samples_16k.len(),
+                samples_16k.len() as f32 / 16000.0,
+                res.raw_output,
+                res.language
+            );
             return Err(Error::Empty);
         }
         Ok(text)

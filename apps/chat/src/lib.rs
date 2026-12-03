@@ -1168,6 +1168,18 @@ pub fn run_app() {
             move |text| {
                 let t = text.to_string();
                 persist_ai_turn(&w, false, t.clone());
+                // Voice mode on → read this typed question's reply aloud.
+                let voice_on = w
+                    .upgrade()
+                    .map(|ui| ui.global::<AiAssistantState>().get_voice_on())
+                    .unwrap_or(false);
+                tracing::warn!(
+                    "[ai-send] text={:?} voice_on={voice_on}",
+                    t.chars().take(20).collect::<String>()
+                );
+                if voice_on {
+                    ai::arm_speak_next();
+                }
                 ai::send(&t);
             }
         });

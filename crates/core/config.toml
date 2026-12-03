@@ -150,6 +150,12 @@ id = "onnx-community/silero-vad"
 #     speech_tokenizer/config.json      (audio-tokenizer config)
 #     speech_tokenizer/model.safetensors (audio tokenizer weights)
 #     vocab.json + merges.txt           (BPE text tokenizer)
+#     tokenizer_config.json             (special tokens — REQUIRED: the qwen_tts
+#                                        BPE fallback reads added_tokens_decoder
+#                                        from here to wire the chat-template and
+#                                        tts_bos/eos/pad tokens; without it the
+#                                        talker conditions on garbage and emits
+#                                        fluent-but-wrong speech)
 #
 #   Qwen3-TTS-12Hz-0.6B-CustomVoice ~ 1.2 GB (multilingual, natural).
 
@@ -163,6 +169,7 @@ id = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
 "speech_tokenizer/model.safetensors" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/speech_tokenizer/model.safetensors"
 "vocab.json" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/vocab.json"
 "merges.txt" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/merges.txt"
+"tokenizer_config.json" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/tokenizer_config.json"
 
 [tts.ios.qwen3-tts]
 id = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
@@ -174,6 +181,7 @@ id = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
 "speech_tokenizer/model.safetensors" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/speech_tokenizer/model.safetensors"
 "vocab.json" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/vocab.json"
 "merges.txt" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/merges.txt"
+"tokenizer_config.json" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/tokenizer_config.json"
 
 [tts.android.qwen3-tts]
 id = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
@@ -185,3 +193,4 @@ id = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
 "speech_tokenizer/model.safetensors" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/speech_tokenizer/model.safetensors"
 "vocab.json" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/vocab.json"
 "merges.txt" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/merges.txt"
+"tokenizer_config.json" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/tokenizer_config.json"

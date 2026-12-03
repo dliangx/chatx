@@ -114,6 +114,15 @@ pub fn set_done_hook(f: impl Fn(String) + Send + 'static) {
     *DONE_HOOK.lock().unwrap() = Some(Box::new(f));
 }
 
+/// When set, the next completed assistant turn (a typed [`send`] while voice
+/// mode is on) is read out aloud via TTS. `pump` clears it after firing.
+static SPEAK_NEXT: AtomicBool = AtomicBool::new(false);
+
+/// Arm the "speak the next typed reply" flag (see [`SPEAK_NEXT`]).
+pub fn arm_speak_next() {
+    SPEAK_NEXT.store(true, Ordering::SeqCst);
+}
+
 fn ensure_actor() {
     if CMD.lock().unwrap().is_some() {
         return;
@@ -473,6 +482,19 @@ pub fn pump(weak: slint::Weak<MainWindow>) {
                 }
                 UiEvent::Done => {
                     finalize(&a);
+                    // Voice mode on: read the just-finished typed reply aloud.
+                    if SPEAK_NEXT.swap(false, Ordering::SeqCst) {
+                        use slint::Model as _;
+                        let n = a.get_messages().row_count();
+                        if n > 0 {
+                            if let Some(last) = a.get_messages().row_data(n - 1) {
+                                let t = last.text.to_string();
+                                if !t.trim().is_empty() {
+                                    crate::voice_loop::speak_reply(&t);
+                                }
+                            }
+                        }
+                    }
                     finished = true;
                     break;
                 }
