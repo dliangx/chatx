@@ -390,4 +390,14 @@ export global AiAssistantState {
     /// Mic tapped while listening: the view flips `voice-on` off and Rust
     /// stops the listener (`listen::stop`).
     callback voice-finish();
+
+    // ── TTS playback (separate speaker process) ──────────────────────────────
+    /// True while TTS playback is on (tapping the volume icon toggles it).
+    /// When on, a separate `chatx --tts-server` process is spawned and all
+    /// replies are read aloud. When off, replies are text-only.
+    in-out property <bool> tts-on: false;
+    /// TTS icon tapped while off: Rust spawns the TTS server process.
+    callback tts-start();
+    /// TTS icon tapped while on: Rust kills the TTS server process.
+    callback tts-finish();
 }

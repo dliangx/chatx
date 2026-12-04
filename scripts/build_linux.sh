@@ -160,6 +160,8 @@ else
 fi
 BIN="$ROOT/target/$TARGET/$MODE/chatx"
 [ -x "$BIN" ] || { echo "binary not found: $BIN" >&2; exit 1; }
+TTS_BIN="$ROOT/target/$TARGET/$MODE/chatx-tts"
+[ -x "$TTS_BIN" ] || { echo "chatx-tts binary not found: $TTS_BIN" >&2; exit 1; }
 
 # ── X mini-app artifacts (x-t/) — same self-contained approach as build_osx ──
 # Built via scripts/build_x.sh (wasm32-wasip1); bundled next to the exe so the
@@ -174,6 +176,7 @@ fi
 echo "==> packaging $OUT_DIR"
 rm -rf "$OUT_DIR"; mkdir -p "$OUT_DIR"
 install -m 0755 "$BIN" "$OUT_DIR/chatx"
+install -m 0755 "$TTS_BIN" "$OUT_DIR/chatx-tts"
 
 HAVE_X=0
 if [ -f "$ROOT/x-t/x.hello/0.1.0/app.wasm" ]; then

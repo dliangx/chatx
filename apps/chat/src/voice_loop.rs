@@ -32,7 +32,6 @@ use std::sync::{Arc, Mutex};
 use slint::ComponentHandle;
 
 use voice::stt::QwenStt;
-use voice::tts::KokoroTts;
 use voice::vad::SileroVad;
 use voice::{Stt, SynthAudio, Vad};
 
@@ -254,7 +253,9 @@ fn launcher_run(
                 audio.in_rate(),
                 audio.in_channels()
             );
-            run_loop(&mut audio, &mut *vad, &*stt, &l_mic, &l_rate, &l_ch, &l_stop);
+            run_loop(
+                &mut audio, &mut *vad, &*stt, &l_mic, &l_rate, &l_ch, &l_stop,
+            );
 
             // Tear down on exit (same thread that opened the streams).
             audio.stop_input();
@@ -358,10 +359,7 @@ fn run_loop(
                     silence_frames = 0;
                     if played > 0.0 {
                         mute_for((played * 1000.0) as u64);
-                        tracing::info!(
-                            "[voice] muting mic for {:.1}s (anti-echo)",
-                            played
-                        );
+                        tracing::info!("[voice] muting mic for {:.1}s (anti-echo)", played);
                     }
                 }
             }
@@ -405,15 +403,25 @@ fn handle_utterance(
         (0, utterance_16k.len())
     } else {
         let start = segs.iter().map(|s| s.start).min().unwrap_or(0);
-        let end = segs.iter().map(|s| s.end).max().unwrap_or(utterance_16k.len());
+        let end = segs
+            .iter()
+            .map(|s| s.end)
+            .max()
+            .unwrap_or(utterance_16k.len());
         (start, end.min(utterance_16k.len()).max(start))
     };
     let region = &utterance_16k[seg_start..seg_end];
     if region.len() < MIN_UTTERANCE_FRAMES * FRAME_SAMPLES {
-        tracing::debug!("[voice] utterance too short ({} samples) — skipped", region.len());
+        tracing::debug!(
+            "[voice] utterance too short ({} samples) — skipped",
+            region.len()
+        );
         return 0.0;
     }
-    tracing::info!("[voice] utterance captured: {:.1}s", region.len() as f32 / 16000.0);
+    tracing::info!(
+        "[voice] utterance captured: {:.1}s",
+        region.len() as f32 / 16000.0
+    );
 
     // STT.
     if cancelled() {
@@ -480,6 +488,11 @@ fn play_paced(
 ) -> f32 {
     use std::sync::mpsc::TryRecvError;
 
+    // TTS off (icon greyed) — text-only mode: don't synthesize/play anything.
+    if !crate::tts_proc::tts_enabled() {
+        return 0.0;
+    }
+
     let (out_rate, out_ch) = match audio.start_output() {
         Ok(rc) => rc,
         Err(e) => {
@@ -499,7 +512,7 @@ fn play_paced(
     // Pull all currently-available sentences from the LLM into `pending`.
     // Returns `true` once the LLM's sender has disconnected (no more to come).
     let top_up = |rx: &std::sync::mpsc::Receiver<String>,
-                 pending: &mut std::collections::VecDeque<String>| {
+                  pending: &mut std::collections::VecDeque<String>| {
         loop {
             match rx.try_recv() {
                 Ok(s) => {
@@ -533,7 +546,6 @@ fn play_paced(
                     }
                 }
                 Err(_) => {
-                    llm_done = true;
                     break 'outer;
                 }
             }
@@ -639,13 +651,46 @@ fn clean_for_tts(text: &str) -> String {
             c.is_alphanumeric()
                 || matches!(
                     c,
-                    ' ' | '\t' | '\n' | '\r'
-                        | ',' | '.' | '!' | '?' | ';' | ':'
-                        | '\'' | '"' | '‘' | '’' | '“' | '”'
-                        | '(' | ')' | '/' | '-' | '%' | '·' | '°'
-                        | '，' | '。' | '！' | '？' | '；' | '：'
-                        | '、' | '…' | '—' | '～'
-                        | '（' | '）' | '【' | '】' | '《' | '》' | '〈' | '〉'
+                    ' ' | '\t'
+                        | '\n'
+                        | '\r'
+                        | ','
+                        | '.'
+                        | '!'
+                        | '?'
+                        | ';'
+                        | ':'
+                        | '\''
+                        | '"'
+                        | '‘'
+                        | '’'
+                        | '“'
+                        | '”'
+                        | '('
+                        | ')'
+                        | '/'
+                        | '-'
+                        | '%'
+                        | '·'
+                        | '°'
+                        | '，'
+                        | '。'
+                        | '！'
+                        | '？'
+                        | '；'
+                        | '：'
+                        | '、'
+                        | '…'
+                        | '—'
+                        | '～'
+                        | '（'
+                        | '）'
+                        | '【'
+                        | '】'
+                        | '《'
+                        | '》'
+                        | '〈'
+                        | '〉'
                 )
         })
         .collect();
@@ -666,27 +711,19 @@ fn clean_for_tts(text: &str) -> String {
     res.trim().to_string()
 }
 
-/// Synthesize a single sentence on the process-wide shared TTS engine and
-/// return its audio. Blocks until the worker finishes this one sentence.
+/// Synthesize a single sentence on the **separate TTS server process** and
+/// return its audio. Blocks until the server responds (typically <2 s for a
+/// short sentence). Requires the server to be running (started via the TTS
+/// icon → `tts_proc::tts_start`).
 fn synth_one(text: &str) -> Result<SynthAudio, String> {
-    // Clean markdown/emoji BEFORE synthesis so a sentence with `**`/emoji
-    // doesn't crash the engine (see `clean_for_tts`).
+    // Clean markdown/emoji BEFORE sending so the server's g2p doesn't crash
+    // (see `clean_for_tts`).
     let text = clean_for_tts(text);
     if text.is_empty() {
-        // Nothing speech-able in this sentence — skip it cleanly (the caller
-        // treats this as "no audio", not an engine error).
+        // Nothing speech-able — skip cleanly (not an engine error).
         return Err("sentence had no speech-able text".to_string());
     }
-    let Some(sender) = ensure_shared_synth() else {
-        return Err("no TTS voice selected".to_string());
-    };
-    let (reply_tx, reply_rx) = std::sync::mpsc::channel::<Result<SynthAudio, String>>();
-    if sender.send((text, reply_tx)).is_err() {
-        return Err("TTS worker gone".to_string());
-    }
-    reply_rx
-        .recv_timeout(std::time::Duration::from_secs(120))
-        .map_err(|e| format!("TTS synth timed out: {e}"))?
+    crate::tts_proc::tts_synth(&text).map_err(|e| format!("TTS synth failed: {e}"))
 }
 
 /// RMS energy of a 16 kHz mono frame (f32 in [-1, 1]).
@@ -696,82 +733,6 @@ fn rms(frame: &[f32]) -> f32 {
     }
     let sum: f32 = frame.iter().map(|s| s * s).sum();
     (sum / frame.len() as f32).sqrt()
-}
-
-/// The process-wide TTS synthesis service.
-///
-/// The TTS engine is a single heavy instance, so it is owned by ONE thread.
-/// Previously two threads each loaded their own copy (the voice-loop reply path
-/// and the typed-reply path) — a duplicate set of multi-GB weights. Now ONE
-/// long-lived thread owns the *only* engine; callers send text in over a
-/// channel and receive the [`SynthAudio`] back, then play it on whatever
-/// speaker they own (cpal streams are likewise thread-confined, so playback
-/// stays on each caller's own thread).
-///
-/// A request is the text plus a one-shot channel to return the audio.
-type SynthRequest = (String, std::sync::mpsc::Sender<Result<SynthAudio, String>>);
-
-/// `None` until the first request; spawned lazily by [`ensure_shared_synth`].
-static SHARED_SYNTH: std::sync::Mutex<Option<std::sync::mpsc::Sender<SynthRequest>>> =
-    std::sync::Mutex::new(None);
-
-/// Ensure the shared TTS thread is running and return its request sender.
-///
-/// Loads the engine (once, on the worker thread) and returns a [`Sender`] that
-/// any caller can use to dispatch [`synth_stream`] requests. Idempotent:
-/// subsequent calls reuse the same thread + engine.
-fn ensure_shared_synth() -> Option<std::sync::mpsc::Sender<SynthRequest>> {
-    {
-        if let Some(tx) = SHARED_SYNTH.lock().unwrap().as_ref() {
-            return Some(tx.clone());
-        }
-    }
-    let dir = crate::models::selected_tts_dir()?;
-    let (tx, rx) = std::sync::mpsc::channel::<SynthRequest>();
-    std::thread::Builder::new()
-        .name("chatx-tts-shared".into())
-        .spawn(move || shared_synth_worker(dir, rx))
-        .expect("spawn shared TTS thread");
-    *SHARED_SYNTH.lock().unwrap() = Some(tx.clone());
-    Some(tx)
-}
-
-/// The single long-lived TTS worker: load the engine once, then for each
-/// request synthesize the text and ship the [`SynthAudio`] back over the
-/// request's one-shot channel. Runs until the request sender is dropped
-/// (process exit).
-fn shared_synth_worker(dir: std::path::PathBuf, rx: std::sync::mpsc::Receiver<SynthRequest>) {
-    // Read the app's language once, when the shared engine is first built
-    // (it is the value persisted in the `settings` table under "lang", mirrored
-    // into the thread-safe `trans::get_lang()`; defaults to "en" when unset).
-    // A Chinese code picks a Mandarin voice, anything else English.
-    let lang = crate::trans::get_lang();
-    let tts = match KokoroTts::with_language(&dir, &lang) {
-        Ok(m) => m,
-        Err(e) => {
-            tracing::warn!("[voice] shared_tts: load failed ({e})");
-            for (_text, reply_tx) in rx {
-                let _ = reply_tx.send(Err(format!("TTS engine unavailable: {e}")));
-            }
-            return;
-        }
-    };
-    tracing::info!("[voice] shared_tts: engine ready (lang={lang})");
-    // One request = one sentence (the caller splits the reply). Synthesize it
-    // and ship the audio back. The caller paces *when* to issue each request so
-    // synthesis keeps up with playback without over-running.
-    for (text, reply_tx) in rx {
-        match tts.synth(&text) {
-            Ok(a) => {
-                if reply_tx.send(Ok(a)).is_err() {
-                    tracing::warn!("[voice] shared_tts: caller dropped the reply");
-                }
-            }
-            Err(e) => {
-                let _ = reply_tx.send(Err(e.to_string()));
-            }
-        }
-    }
 }
 
 /// Split `text` into sentences for TTS, breaking on sentence-final

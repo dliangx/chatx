@@ -403,6 +403,40 @@ export component AiAssistantView inherits Rectangle {
             }
         }
 
+        // TTS speaker button — toggles voice playback on/off. When on, replies
+        // are read aloud (separate TTS process). When off, text-only mode.
+        Rectangle {
+            x: parent.width - 186px;
+            y: (parent.height - 40px) / 2;
+            width: 48px;
+            height: 40px;
+            border-radius: 14px;
+            background: AiAssistantState.tts-on ? Theme.brand : Theme.surface;
+            border-width: 1px;
+            border-color: AiAssistantState.tts-on ? Theme.brand : Theme.border;
+            clip: true;
+            Icon {
+                x: (48px - 20px) / 2;
+                y: (40px - 20px) / 2;
+                size: 20px;
+                glyph: Glyph.volume;
+                tint: AiAssistantState.tts-on ? white : Theme.fg;
+            }
+            TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => {
+                    if (AiAssistantState.tts-on) {
+                        AiAssistantState.tts-on = false;
+                        AiAssistantState.tts-finish();
+                    } else {
+                        AiAssistantState.tts-on = true;
+                        AiAssistantState.tts-start();
+                    }
+                }
+            }
+        }
+
         // mic button — toggles *continuous listening*. While on (red, "close"
         // glyph), an on-device energy VAD auto-detects the start/end of each
         // utterance and hands it to the assistant — the user just talks and

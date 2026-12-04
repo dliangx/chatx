@@ -21,6 +21,7 @@ pub mod process;
 pub mod record;
 pub mod time;
 pub mod trans;
+pub mod tts_proc;
 pub mod voice_loop;
 use image::{
     ChatMsg, Image, RenderedMsg, Side, load_avatar_path_capped, load_image_cached, make_avatar,
@@ -1168,16 +1169,16 @@ pub fn run_app() {
             move |text| {
                 let t = text.to_string();
                 persist_ai_turn(&w, false, t.clone());
-                // Voice mode on → read this typed question's reply aloud.
-                let voice_on = w
+                // TTS playback on → read this typed question's reply aloud.
+                let tts_on = w
                     .upgrade()
-                    .map(|ui| ui.global::<AiAssistantState>().get_voice_on())
+                    .map(|ui| ui.global::<AiAssistantState>().get_tts_on())
                     .unwrap_or(false);
                 tracing::warn!(
-                    "[ai-send] text={:?} voice_on={voice_on}",
+                    "[ai-send] text={:?} tts_on={tts_on}",
                     t.chars().take(20).collect::<String>()
                 );
-                if voice_on {
+                if tts_on {
                     ai::arm_speak_next();
                 }
                 ai::send(&t);
@@ -1203,6 +1204,42 @@ pub fn run_app() {
         });
         ui.global::<AiAssistantState>().on_voice_finish({
             move || voice_loop::stop()
+        });
+        // ── TTS server process (volume icon: start / stop the separate process) ──
+        // `tts_start` blocks up to ~5 s waiting for the server's socket, so it
+        // must NOT run on the Slint event-loop thread — do it on a background
+        // thread and flip the icon back off if the server fails to come up.
+        ui.global::<AiAssistantState>().on_tts_start({
+            let w = weak.clone();
+            move || {
+                let dir = match models::selected_tts_dir() {
+                    Some(d) => d,
+                    None => {
+                        tracing::warn!("[tts] no TTS model selected");
+                        return;
+                    }
+                };
+                let dir_s = dir.to_string_lossy().into_owned();
+                let lang = trans::get_lang();
+                let w2 = w.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = tts_proc::tts_start(&dir_s, &lang) {
+                        tracing::warn!("[tts] failed to start server: {e}");
+                        // Server didn't come up — flip the icon back off.
+                        let _ = slint::invoke_from_event_loop({
+                            let w3 = w2.clone();
+                            move || {
+                                if let Some(ui) = w3.upgrade() {
+                                    ui.global::<AiAssistantState>().set_tts_on(false);
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+        });
+        ui.global::<AiAssistantState>().on_tts_finish({
+            move || tts_proc::tts_stop()
         });
         // Give the voice loop (a non-UI thread) a weak UI handle to surface the
         // transcribed text + persist the user (transcript) turn.
@@ -2858,6 +2895,9 @@ pub fn run_app() {
     ui.run().expect("window run failed");
 
     ai::shutdown();
+    // Kill the separate TTS server process (if still running) so no orphan
+    // Kokoro engine lingers after the app exits.
+    tts_proc::tts_stop();
 }
 
 #[cfg(target_os = "android")]
