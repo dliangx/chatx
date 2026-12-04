@@ -1,24 +1,27 @@
-//! Separate TTS server process (Kokoro/sherpa-onnx) + in-process client.
+//! In-process TTS engine (Kokoro / sherpa-onnx) + a small client API.
 //!
-//! ## Server (the `chatx-tts` bin — see `src/bin/chatx-tts.rs`)
+//! The heavy Kokoro engine (onnxruntime) is loaded **once** and held
+//! process-wide in a static; each synthesis call runs against that shared
+//! engine. Synthesis is serialized by a dedicated lock so concurrent callers
+//! (the live voice loop and the typed-reply path) get the same one-at-a-time,
+//! ordered behavior the old separate-server model provided, without ever
+//! spawning a second OS process.
 //!
-//! Launched by the app with `<model_dir> <lang> <socket_path>`. Loads the
-//! Kokoro engine once, listens on a Unix domain socket, and accepts
-//! connections. Each connection = one synthesis request:
-//!   * Client sends: 4-byte BE length + UTF-8 sentence
-//!   * Server replies: 4-byte BE length + [4-byte BE rate][s16le PCM]
-//!     OR a 0-length reply (failure).
+//! Why in-process instead of a separate `chatx-tts` binary + Unix socket:
+//!   * `std::os::unix` doesn't exist on Windows (the old code didn't compile);
+//!   * iOS / Android apps are sandboxed to a **single** process — you cannot
+//!     ship a second executable and `exec` it.
+//! An in-process engine works uniformly on Windows, macOS, Linux, iOS and
+//! Android. (Trade-off: a Kokoro/onnxruntime crash now takes down the app;
+//! that isolation only ever mattered on desktop, and mobile never had it.)
 //!
-//! The server runs in its own OS process (the `chatx-tts` binary), so Kokoro
-//! memory, thread pool, and onnxruntime all live independently of the main
-//! GUI process.
+//! The [`KokoroTts`] engine is `Send + Sync` and `synth(&self)` is
+//! thread-confined-safe, so a single `Arc`-shared instance can serve any
+//! thread.
 
-use std::io::{Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 // ── Global enabled flag ──────────────────────────────────────────────────────
 
@@ -32,194 +35,65 @@ pub fn tts_set_enabled(v: bool) {
     TTS_ENABLED.store(v, Ordering::SeqCst);
 }
 
-// ── Client (lives in the main GUI process) ───────────────────────────────────
+// ── Shared engine + serialization ────────────────────────────────────────────
 
-/// The spawned TTS server child (killed on shutdown). `Option` so we can take()
-/// it out without holding the lock during the blocking `wait()`.
-static TTS_CHILD: Mutex<Option<Child>> = Mutex::new(None);
-/// Unix socket path the server listens on (set on start, read by each synth).
-static TTS_SOCK: Mutex<Option<String>> = Mutex::new(None);
+/// The process-wide Kokoro engine. `Option` so `tts_start` can (re)load it and
+/// `tts_stop` can drop it; `Arc` so a synth call can take a clone out and
+/// release the engine lock immediately (letting `tts_start`/`tts_stop` proceed
+/// even mid-synthesis).
+static TTS_ENGINE: Mutex<Option<Arc<voice::tts::KokoroTts>>> = Mutex::new(None);
 
-/// Synthesize one sentence on the TTS server and return audio as
-/// [`voice::SynthAudio`], or `Err` if the server isn't running / refused.
+/// Serializes synthesis so calls run one at a time (matching the old
+/// server's single-connection-at-a-time behavior). Deliberately separate from
+/// `TTS_ENGINE` so a long in-flight synth doesn't block `tts_start`/`tts_stop`.
+static TTS_LOCK: Mutex<()> = Mutex::new(());
+
+/// Synthesize one sentence on the shared TTS engine and return audio as
+/// [`voice::SynthAudio`], or `Err` if the engine isn't loaded yet.
+///
+/// Blocks until synthesis finishes (typically <2 s for a short sentence).
 pub fn tts_synth(text: &str) -> Result<voice::SynthAudio, String> {
-    let sock = TTS_SOCK.lock().unwrap().clone().ok_or("TTS server not running")?;
-    let stream = UnixStream::connect(&sock).map_err(|e| format!("TTS server unreachable: {e}"))?;
-    let mut s = stream;
-    let bytes = text.as_bytes();
-    s.write_all(&(bytes.len() as u32).to_be_bytes())
-        .and_then(|_| s.write_all(bytes))
-        .map_err(|e| format!("TTS send: {e}"))?;
-
-    // 4-byte length header, then payload = [4-byte BE rate][s16le pcm...].
-    let mut hdr = [0u8; 4];
-    s.read_exact(&mut hdr).map_err(|e| format!("TTS recv hdr: {e}"))?;
-    let alen = u32::from_be_bytes(hdr) as usize;
-    if alen < 4 {
-        return Err("TTS server returned empty (synthesis failed)".into());
-    }
-    let mut buf = vec![0u8; alen];
-    s.read_exact(&mut buf).map_err(|e| format!("TTS recv data: {e}"))?;
-    let rate = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    let s16le = &buf[4..];
-    // Convert s16le → f32 [-1, 1].
-    let samples: Vec<f32> = (0..s16le.len() / 2)
-        .map(|i| i16::from_le_bytes([s16le[2 * i], s16le[2 * i + 1]]) as f32 / 32768.0)
-        .collect();
-    Ok(voice::SynthAudio { samples, sample_rate: rate })
+    // Grab a handle to the engine, then release the engine lock before the
+    // (slow) synth so start/stop aren't wedged behind it.
+    let engine = {
+        TTS_ENGINE
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or("TTS engine not loaded (call tts_start first)")?
+    };
+    let _serial = TTS_LOCK.lock().unwrap();
+    engine
+        .synth(text)
+        .map_err(|e| format!("TTS synth failed: {e}"))
 }
 
-/// Locate the `chatx-tts` server binary. It is built as a sibling bin target
-/// of the `chatx` app and installed next to the main binary, so it sits in the
-/// same directory as the running exe (the `.app`'s MacOS dir in a bundle, or
-/// the cargo target dir in dev).
-fn tts_server_exe() -> Option<std::path::PathBuf> {
-    let base = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    let bin = base.join("chatx-tts");
-    if bin.exists() {
-        return Some(bin);
-    }
-    // Dev fallback: cargo run from the repo root — look under target/{debug,release}.
-    let cwd = std::env::current_dir().ok()?;
-    for mode in ["debug", "release"] {
-        let cand = cwd.join("target").join(mode).join("chatx-tts");
-        if cand.exists() {
-            return Some(cand);
-        }
-    }
-    None
-}
-
-/// Spawn the `chatx-tts` TTS server process and wait for its socket.
+/// Load the Kokoro TTS engine for `(model_dir, lang)` and hold it
+/// process-wide. Non-blocking beyond the one-time model load (~1 s). Idempotent:
+/// a second call while already loaded is a no-op.
+///
+/// Call this off the UI thread (model load is slow); `lib.rs` already does.
 pub fn tts_start(model_dir: &str, lang: &str) -> Result<(), String> {
-    if TTS_SOCK.lock().unwrap().is_some() {
-        return Ok(()); // already running
+    if TTS_ENGINE.lock().unwrap().is_some() {
+        return Ok(()); // already loaded
     }
-    let sock_path = std::env::temp_dir().join(format!("chatx-tts-{}.sock", std::process::id()));
-    let sock_str = sock_path.to_string_lossy().into_owned();
-    let _ = std::fs::remove_file(&sock_path);
-
-    // Spawn the dedicated `chatx-tts` server binary (built as a sibling bin
-    // target and installed next to the main binary).
-    let bin = tts_server_exe().ok_or("chatx-tts server binary not found")?;
-    let child = std::process::Command::new(&bin)
-        .args([model_dir, lang, &sock_str])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("spawn chatx-tts: {e}"))?;
-    *TTS_CHILD.lock().unwrap() = Some(child);
-
-    // Wait for the socket to appear (up to 5 s — Kokoro load takes ~1 s).
-    let mut ready = false;
-    for _ in 0..50 {
-        if UnixStream::connect(&sock_str).is_ok() {
-            ready = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    if !ready {
-        shutdown_inner();
-        return Err("TTS server did not start within 5 s".into());
-    }
-    *TTS_SOCK.lock().unwrap() = Some(sock_str.clone());
+    let dir = Path::new(model_dir);
+    tracing::info!(
+        "[tts-proc] loading Kokoro TTS (in-process) from {} (lang={lang})",
+        dir.display()
+    );
+    let tts = voice::tts::KokoroTts::with_language(dir, lang)
+        .map_err(|e| format!("load TTS model failed: {e}"))?;
+    *TTS_ENGINE.lock().unwrap() = Some(Arc::new(tts));
     TTS_ENABLED.store(true, Ordering::SeqCst);
-    tracing::info!("[tts-proc] server started (socket={sock_str})");
+    tracing::info!("[tts-proc] TTS engine ready");
     Ok(())
 }
 
-fn shutdown_inner() {
-    *TTS_SOCK.lock().unwrap() = None;
-    TTS_ENABLED.store(false, Ordering::SeqCst);
-    if let Some(mut c) = TTS_CHILD.lock().unwrap().take() {
-        let _ = c.kill();
-        let _ = c.wait();
-    }
-    let p = std::env::temp_dir().join(format!("chatx-tts-{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&p);
-    tracing::info!("[tts-proc] server stopped");
-}
-
-/// Kill the TTS server (no-op if not running).
+/// Drop the shared engine (no-op if not loaded). Frees the onnxruntime session
+/// and Kokoro weights so nothing lingers after the app exits.
 pub fn tts_stop() {
-    shutdown_inner();
-}
-
-// ── Server (runs in the spawned child process) ───────────────────────────────
-
-pub fn tts_server_main(model_dir: &str, lang: &str, sock_path: &str) -> ! {
-    let dir = Path::new(model_dir);
-    tracing::info!(
-        "[tts-proc] loading Kokoro from {} (lang={lang})",
-        dir.display()
-    );
-    let tts = match voice::tts::KokoroTts::with_language(dir, lang) {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::error!("[tts-proc] model load failed: {e}");
-            std::process::exit(1);
-        }
-    };
-    tracing::info!("[tts-proc] Kokoro ready");
-
-    let _ = std::fs::remove_file(sock_path);
-    let listener = match UnixListener::bind(sock_path) {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::error!("[tts-proc] bind {sock_path}: {e}");
-            std::process::exit(1);
-        }
-    };
-    tracing::info!("[tts-proc] listening on {sock_path}");
-
-    for stream in listener.incoming() {
-        match stream {
-            Ok(mut s) => {
-                // Read 4-byte length + payload.
-                let mut hdr = [0u8; 4];
-                if s.read_exact(&mut hdr).is_err() {
-                    continue;
-                }
-                let len = u32::from_be_bytes(hdr) as usize;
-                if len == 0 || len > 65536 {
-                    continue;
-                }
-                let mut text = vec![0u8; len];
-                if s.read_exact(&mut text).is_err() {
-                    continue;
-                }
-                let text = match String::from_utf8(text) {
-                    Ok(t) => t,
-                    Err(_) => continue,
-                };
-
-                // Synthesize.
-                let result = tts.synth(&text);
-                let response: Vec<u8> = match result {
-                    Ok(audio) => {
-                        let rate = audio.sample_rate.to_be_bytes().to_vec();
-                        let pcm = voice::f32_to_s16le(&audio.samples);
-                        let mut buf = rate;
-                        buf.extend_from_slice(&pcm);
-                        buf
-                    }
-                    Err(e) => {
-                        tracing::warn!("[tts-proc] synth failed: {e}");
-                        Vec::new()
-                    }
-                };
-                let rlen = (response.len() as u32).to_be_bytes();
-                let _ = s.write_all(&rlen);
-                if !response.is_empty() {
-                    let _ = s.write_all(&response);
-                }
-            }
-            Err(e) => {
-                tracing::warn!("[tts-proc] accept: {e}");
-            }
-        }
-    }
-    std::process::exit(0);
+    *TTS_ENGINE.lock().unwrap() = None;
+    TTS_ENABLED.store(false, Ordering::SeqCst);
+    tracing::info!("[tts-proc] TTS engine stopped");
 }

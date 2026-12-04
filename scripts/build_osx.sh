@@ -78,17 +78,12 @@ else
 fi
 BIN="$ROOT/target/$TARGET/$MODE/chatx"
 [ -x "$BIN" ] || { echo "binary not found: $BIN" >&2; exit 1; }
-TTS_BIN="$ROOT/target/$TARGET/$MODE/chatx-tts"
-[ -x "$TTS_BIN" ] || { echo "chatx-tts binary not found: $TTS_BIN" >&2; exit 1; }
-
 # ── 3. assemble the .app bundle ─────────────────────────────────────────────
 echo "==> assembling $APP"
 rm -rf "$OUT_DIR"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 install -m 0755 "$BIN" "$APP/Contents/MacOS/chatx"
-# TTS server: sibling binary the app spawns for voice playback.
-install -m 0755 "$TTS_BIN" "$APP/Contents/MacOS/chatx-tts"
 
 # Icon: PNG → multi-resolution .icns (macOS-native tools, no deps).
 if [ -f "$ICON_SRC" ]; then
@@ -171,7 +166,7 @@ fi
 # ── 6. summary / optional launch ────────────────────────────────────────────
 echo
 echo "──────── done ────────"
-ls -lh "$APP/Contents/MacOS/chatx" "$APP/Contents/MacOS/chatx-tts"
+ls -lh "$APP/Contents/MacOS/chatx"
 du -sh "$APP" | awk '{print "  bundle size: "$1}'
 if [ "$DMG" -eq 1 ]; then ls -lh "$OUT_DIR/Chatx.dmg"; fi
 

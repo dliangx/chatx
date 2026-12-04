@@ -32,7 +32,10 @@ export component AiAssistantView inherits Rectangle {
     out property <length> box-bottom-pad: 8px;
     out property <length> box-h-min: 40px;
     out property <length> box-h-max: 168px;
-    out property <length> box-w: root.width - 134px;
+    // Right edge must clear the mic button (left edge at width-128): box x=10,
+    // so box-w ≤ width-138. Use width-144 to leave a 6px gap (was -134 → 4px
+    // overlap under the mic).
+    out property <length> box-w: root.width - 144px;
     out property <length> field-w: root.box-w - 2 * root.in-pad;
     out property <length> raw-h: imeasure.preferred-height;
     out property <length> box-h: min(root.box-h-max, max(root.box-h-min,
@@ -89,10 +92,41 @@ export component AiAssistantView inherits Rectangle {
                 clicked => { AiAssistantState.ai-new-chat(); }
             }
         }
+        // TTS playback toggle — reads replies aloud (in-process Kokoro engine).
+        // On = brand-highlighted. Sits between "new chat" and settings.
+        Rectangle {
+            x: 36px;
+            width: 28px;
+            height: 28px;
+            border-radius: 14px;
+            background: AiAssistantState.tts-on ? Theme.brand-soft-bg : transparent;
+            Icon {
+                x: (28px - 20px) / 2;
+                y: (28px - 20px) / 2;
+                size: 20px;
+                glyph: Glyph.volume;
+                tint: AiAssistantState.tts-on ? Theme.brand : Theme.fg;
+            }
+            TouchArea {
+                width: 40px;
+                height: 40px;
+                x: -6px;
+                y: -6px;
+                clicked => {
+                    if (AiAssistantState.tts-on) {
+                        AiAssistantState.tts-on = false;
+                        AiAssistantState.tts-finish();
+                    } else {
+                        AiAssistantState.tts-on = true;
+                        AiAssistantState.tts-start();
+                    }
+                }
+            }
+        }
         // Download / model-picker button in the header's right zone, on the
         // same baseline as the title.
         Rectangle {
-            x: 56px;
+            x: 68px;
             width: 28px;
             height: 28px;
             border-radius: 14px;
@@ -399,40 +433,6 @@ export component AiAssistantView inherits Rectangle {
                     color: Theme.fg-muted;
                     visible: AiAssistantState.draft == "";
                     vertical-alignment: top;
-                }
-            }
-        }
-
-        // TTS speaker button — toggles voice playback on/off. When on, replies
-        // are read aloud (separate TTS process). When off, text-only mode.
-        Rectangle {
-            x: parent.width - 186px;
-            y: (parent.height - 40px) / 2;
-            width: 48px;
-            height: 40px;
-            border-radius: 14px;
-            background: AiAssistantState.tts-on ? Theme.brand : Theme.surface;
-            border-width: 1px;
-            border-color: AiAssistantState.tts-on ? Theme.brand : Theme.border;
-            clip: true;
-            Icon {
-                x: (48px - 20px) / 2;
-                y: (40px - 20px) / 2;
-                size: 20px;
-                glyph: Glyph.volume;
-                tint: AiAssistantState.tts-on ? white : Theme.fg;
-            }
-            TouchArea {
-                width: 100%;
-                height: 100%;
-                clicked => {
-                    if (AiAssistantState.tts-on) {
-                        AiAssistantState.tts-on = false;
-                        AiAssistantState.tts-finish();
-                    } else {
-                        AiAssistantState.tts-on = true;
-                        AiAssistantState.tts-start();
-                    }
                 }
             }
         }

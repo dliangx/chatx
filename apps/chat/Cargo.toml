@@ -2,6 +2,8 @@
 name = "chatx"
 version = "0.9.0"
 edition = "2024"
+# `cargo run` launches the GUI. TTS is now in-process (see `src/tts_proc.rs`).
+default-run = "chatx"
 
 [dependencies]
 slint = {workspace = true}
