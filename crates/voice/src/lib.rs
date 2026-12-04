@@ -3,23 +3,23 @@
 //! Three engines, each feature-gated so the crate (and the app that depends on
 //! it) can be built with none, some, or all of them:
 //!
-//! | Role | Feature | Crate            | Model                                     |
-//! |------|---------|------------------|-------------------------------------------|
-//! | STT  | `stt`   | `qwen3-asr`      | Qwen3-ASR (Candle, Metal/CUDA)            |
-//! | TTS  | `tts`   | `sherpa-onnx`    | Kokoro int8 zh+en (non-autoregressive)    |
-//! | VAD  | `vad`   | `extract-speech` | Silero VAD (1.2 MB, CPU)                  |
+//! | Role | Feature | Crate            | Model                                        |
+//! |------|---------|------------------|----------------------------------------------|
+//! | STT  | `stt`   | `sherpa-onnx`    | Qwen3-ASR int8 (ONNX)                        |
+//! | TTS  | `tts`   | `sherpa-onnx`    | Kokoro int8 zh+en (non-autoregressive)       |
+//! | VAD  | `vad`   | `extract-speech` | Silero VAD (1.2 MB, CPU)                     |
 //!
-//! **Local-first**: all inference runs on-device (Metal on Apple Silicon,
-//! CUDA on Linux/Windows, CPU otherwise) so speech never leaves the machine —
-//! consistent with chatx's E2E / no-network privacy model.
+//! **Local-first**: all inference runs on-device so speech never leaves the
+//! machine — consistent with chatx's E2E / no-network privacy model. STT and
+//! TTS both run on the sherpa-onnx / ONNX runtime (int8 weights), VAD on a
+//! tiny Candle graph (CPU).
 //!
 //! ## Trait design
 //!
-//! [`Stt`] / [`Tts`] / [`Vad`] are object-safe, synchronous, and *thread
-//! confined*: a Candle backend owns GPU-resident state that must be used from
-//! one thread at a time, so the methods take `&self` / `&mut self` with no
-//! `Send` bound. The voice loop in the app owns all three on a single
-//! dedicated thread and crosses only plain audio bytes / text over channels.
+//! [`Stt`] / [`Tts`] / [`Vad`] are object-safe and synchronous. The STT/TTS
+//! engines are `Send + Sync` (sherpa-onnx guards its C handle); the methods
+//! take `&self` so any thread can call them. The voice loop in the app owns
+//! them and crosses only plain audio bytes / text over channels.
 //!
 //! Every engine has a **mock** fallback (no model, no GPU) so the loop,
 //! tests, and the app's default (feature-less) build all work end-to-end
@@ -139,24 +139,6 @@ pub trait Vad {
 
     /// Human-readable name (for logs / the UI).
     fn name(&self) -> &str;
-}
-
-/// Best available Candle device for the STT backend (Candle 0.9):
-/// Metal on Apple Silicon, CUDA where built with it, CPU otherwise.
-///
-/// The TTS backend no longer uses Candle (it is sherpa-onnx / onnxruntime),
-/// so this is now STT-only. VAD uses its own Candle (0.11) and runs on CPU.
-#[cfg(feature = "stt")]
-pub fn best_device() -> candle_core::Device {
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(d) = candle_core::Device::new_metal(0) {
-            tracing::debug!("[voice] using Metal device");
-            return d;
-        }
-    }
-    tracing::debug!("[voice] using CPU device");
-    candle_core::Device::Cpu
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

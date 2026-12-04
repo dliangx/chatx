@@ -59,53 +59,62 @@ signal_url = "http://139.159.201.87:8080"
 "Gemma-3-4B" = "https://registry.ollama.ai/v2/library/gemma3/blobs/sha256:f06e91e18fc74295d0c781bf91622508c75655e2c18ed869d52447ffe1e667e1"
 
 # ── Voice input (speech-to-text) ─────────────────────────────────────────────
-# Qwen3-ASR (Candle / Metal) — pure-Rust, no Python/PyTorch. Each entry is a
-# HuggingFace `id` (the `org/repo` the loader resolves) plus the `files` it
-# reads, mapped from a repo-relative path to a download URL. The app writes
-# these into `~/.cache/adk-audio/models/<org>--<name>/` and the on-device
-# `qwen3-asr` loader picks them up from the same place — no re-download.
+# Qwen3-ASR int8 (sherpa-onnx / ONNX) — pure-Rust, no Python/PyTorch. Each
+# entry is a HuggingFace `id` (the `org/repo` the loader resolves) plus the
+# `files` it reads, mapped from a repo-relative path to a download URL. The app
+# writes these into `~/.cache/adk-audio/models/<org>--<repo>/` and the
+# `voice` crate's sherpa-onnx `OfflineRecognizer` loads them from the same
+# place — no re-download.
 #
-#   Files Qwen3-ASR `AsrInference::load` reads (all at the model dir root):
-#     config.json                  (model config — required)
-#     model.safetensors            (weights — required, ~1.7 GB for 0.6B)
-#     tokenizer_config.json        (used to reconstruct the tokenizer)
-#     vocab.json                   (BPE vocab)
-#     merges.txt                   (BPE merges)
-#   `tokenizer.json` is NOT in the repo — the `voice` crate reconstructs it
-#   from the three files above on first load (same logic as upstream `hub`).
+#   The int8 ONNX export (csukuangfj = the sherpa-onnx maintainer) ships:
+#     conv_frontend.onnx            (mel/conv feature frontend — fp32, ~44 MB)
+#     encoder.int8.onnx             (audio encoder — int8, ~182 MB)
+#     decoder.int8.onnx             (LM decoder — int8, ~756 MB)
+#     tokenizer/vocab.json          (BPE vocab)
+#     tokenizer/merges.txt          (BPE merges)
+#     tokenizer/tokenizer_config.json
+#   The `tokenizer/` subdirectory is passed to the recognizer as a *dir* (not a
+#   single `tokens.txt`), so the app's downloader stores the three files under
+#   `<model-dir>/tokenizer/`.
 #
-#   Sizes: Qwen3-ASR-0.6B ~1.7 GB (fast, ~4x real-time on Apple Silicon);
-#   Qwen3-ASR-1.7B ~4.5 GB (more accurate, more RAM).
+#   Total ~1 GB (vs ~1.7 GB for the old bf16 safetensors). The model is
+#   multilingual (zh/en/ja/… auto-detected), so no per-language variant is
+#   needed.
+#
+#   Repo: https://hf-mirror.com/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25
 
 [stt.desktop.qwen3-asr-06b]
-id = "Qwen/Qwen3-ASR-0.6B"
+id = "csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25"
 
 [stt.desktop.qwen3-asr-06b.files]
-"config.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/config.json"
-"model.safetensors" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/model.safetensors"
-"tokenizer_config.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/tokenizer_config.json"
-"vocab.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/vocab.json"
-"merges.txt" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/merges.txt"
+"conv_frontend.onnx" = "https://hf-mirror.com/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/main/conv_frontend.onnx"
+"encoder.int8.onnx" = "https://hf-mirror.com/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/main/encoder.int8.onnx"
+"decoder.int8.onnx" = "https://hf-mirror.com/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/main/decoder.int8.onnx"
+"tokenizer/vocab.json" = "https://hf-mirror.com/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/main/tokenizer/vocab.json"
+"tokenizer/merges.txt" = "https://hf-mirror.com/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/main/tokenizer/merges.txt"
+"tokenizer/tokenizer_config.json" = "https://hf-mirror.com/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/main/tokenizer/tokenizer_config.json"
 
 [stt.ios.qwen3-asr-06b]
-id = "Qwen/Qwen3-ASR-0.6B"
+id = "csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25"
 
 [stt.ios.qwen3-asr-06b.files]
-"config.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/config.json"
-"model.safetensors" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/model.safetensors"
-"tokenizer_config.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/tokenizer_config.json"
-"vocab.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/vocab.json"
-"merges.txt" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/merges.txt"
+"conv_frontend.onnx" = "https://hf-mirror.com/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/main/conv_frontend.onnx"
+"encoder.int8.onnx" = "https://hf-mirror.com/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/main/encoder.int8.onnx"
+"decoder.int8.onnx" = "https://hf-mirror.com/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/main/decoder.int8.onnx"
+"tokenizer/vocab.json" = "https://hf-mirror.com/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/main/tokenizer/vocab.json"
+"tokenizer/merges.txt" = "https://hf-mirror.com/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/main/tokenizer/merges.txt"
+"tokenizer/tokenizer_config.json" = "https://hf-mirror.com/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/main/tokenizer/tokenizer_config.json"
 
 [stt.android.qwen3-asr-06b]
-id = "Qwen/Qwen3-ASR-0.6B"
+id = "csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25"
 
 [stt.android.qwen3-asr-06b.files]
-"config.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/config.json"
-"model.safetensors" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/model.safetensors"
-"tokenizer_config.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/tokenizer_config.json"
-"vocab.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/vocab.json"
-"merges.txt" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/merges.txt"
+"conv_frontend.onnx" = "https://hf-mirror.com/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/main/conv_frontend.onnx"
+"encoder.int8.onnx" = "https://hf-mirror.com/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/main/encoder.int8.onnx"
+"decoder.int8.onnx" = "https://hf-mirror.com/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/main/decoder.int8.onnx"
+"tokenizer/vocab.json" = "https://hf-mirror.com/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/main/tokenizer/vocab.json"
+"tokenizer/merges.txt" = "https://hf-mirror.com/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/main/tokenizer/merges.txt"
+"tokenizer/tokenizer_config.json" = "https://hf-mirror.com/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/main/tokenizer/tokenizer_config.json"
 
 # ── Voice activity detection (endpointing) ──────────────────────────────────
 # Silero VAD (Candle, CPU) — a ~2 MB ONNX graph. A hard prerequisite for the
