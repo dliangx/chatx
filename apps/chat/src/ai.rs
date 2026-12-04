@@ -571,6 +571,13 @@ pub fn pump(weak: slint::Weak<MainWindow>) {
 
 fn push_row(a: &AiAssistantState, row: AiMessageRow) {
     use slint::Model as _;
+    // A new row means a turn is starting. Arm `busy` so the auto-scroll timer
+    // (gated on `busy` in ai_assistant.slint) keeps the newest bubble in view
+    // during streaming. `finalize()` clears it again. This covers the *voice*
+    // turn path too — it goes through `run_turn` → `pump` but never via the
+    // slint `send()` that arms `busy` for typed messages — which is why voice
+    // replies used to need a manual scroll-to-bottom.
+    a.set_busy(true);
     let mut rows: Vec<AiMessageRow> = (0..a.get_messages().row_count())
         .map(|i| a.get_messages().row_data(i).unwrap_or_default())
         .collect();
