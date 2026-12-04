@@ -24,9 +24,9 @@ wasmhost = { path = "../../crates/wasmhost" }
 pdf = { path = "../../crates/pdf" }
 audio = { path = "../../crates/audio" }
 media = { path = "../../crates/media" }
-# On-device voice I/O for the AI assistant: STT (Qwen3-ASR), TTS (Qwen3-TTS),
-# VAD (Silero) — all Candle-backed, local-first. Feature-gated so the heavy
-# Candle backends only build when the voice features are on.
+# On-device voice I/O for the AI assistant: STT (Qwen3-ASR, Candle), TTS
+# (Kokoro int8, sherpa-onnx), VAD (Silero) — local-first. Feature-gated so the
+# heavy backends only build when the voice features are on.
 voice = { path = "../../crates/voice", package = "chatx-voice", features = ["stt", "tts", "vad"] }
 cpal = "0.16"
 tracing = { workspace = true }
@@ -49,11 +49,11 @@ doc = { path = "../../crates/doc" }
 notify-rust = { workspace = true }
 
 [features]
-# Voice I/O (STT/VAD/TTS) is on-device via the `voice` crate (Candle-backed:
-# Qwen3-ASR STT, Qwen3-TTS TTS, Silero VAD) — see `crates/voice`. The `voice`
-# dependency enables all three engines; the live loop is in `src/voice_loop.rs`
-# and the mic → speaker path reuses the `audio` crate. The in-app model
-# *download* manager (STT/TTS/VAD) is in `src/models.rs`.
+# Voice I/O (STT/VAD/TTS) is on-device via the `voice` crate (Qwen3-ASR STT on
+# Candle, Kokoro int8 TTS via sherpa-onnx, Silero VAD) — see `crates/voice`.
+# The `voice` dependency enables all three engines; the live loop is in
+# `src/voice_loop.rs` and the mic → speaker path reuses the `audio` crate. The
+# in-app model *download* manager (STT/TTS/VAD) is in `src/models.rs`.
 default = []
 
 [build-dependencies]

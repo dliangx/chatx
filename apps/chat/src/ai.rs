@@ -74,11 +74,14 @@ enum Cmd {
     },
     /// A voice turn: behaves exactly like [`Cmd::Send`] (user turn on the
     /// running conversation, streamed to the UI + persisted), but also returns
-    /// the full reply text to the caller (the voice loop) so it can be
-    /// synthesized with TTS. Delivered on the provided oneshot channel.
-    VoiceTurn {
+    /// the full reply text to the caller (the voice loop). Each completed
+    /// sentence is sent on `sentence_tx` as soon as the LLM emits it, so the
+    /// caller can start TTS on sentence 1 while the LLM is still generating
+    /// sentence 2 — true LLM↔TTS pipeline overlap.
+    VoiceTurnStream {
         text: String,
         reply: std::sync::mpsc::Sender<String>,
+        sentence_tx: std::sync::mpsc::Sender<String>,
     },
 }
 
@@ -124,9 +127,20 @@ pub fn arm_speak_next() {
 }
 
 fn ensure_actor() {
-    if CMD.lock().unwrap().is_some() {
-        return;
+    {
+        let cmd = CMD.lock().unwrap();
+        if cmd.is_some() {
+            // Verify the actor thread is still alive (it may have panicked).
+            let thread = ACTOR_THREAD.lock().unwrap();
+            if let Some(h) = thread.as_ref() {
+                if !h.is_finished() {
+                    return; // alive
+                }
+            }
+        }
     }
+    // Actor is dead (or never started) — respawn.
+    tracing::warn!("[ai] actor thread dead or missing; respawning");
     let (cmd_tx, cmd_rx) = channel::<Cmd>();
     let (out_tx, out_rx) = channel::<UiEvent>();
     *OUT_RX.lock().unwrap() = Some(out_rx);
@@ -285,10 +299,18 @@ fn actor_loop(cmd_rx: Receiver<Cmd>) {
                 let _ = reply.send(collected);
             }
             Cmd::Send(text) => {
-                let _ = run_turn(&mut backend, &mut conv, &text);
+                let mut on_sentence = None;
+                let _ = run_turn(&mut backend, &mut conv, &text, &mut on_sentence);
             }
-            Cmd::VoiceTurn { text, reply } => {
-                let out = run_turn(&mut backend, &mut conv, &text);
+            Cmd::VoiceTurnStream {
+                text,
+                reply,
+                sentence_tx,
+            } => {
+                let mut on_sentence = Some(Box::new(move |s: &str| {
+                    let _ = sentence_tx.send(s.to_string());
+                }) as Box<dyn FnMut(&str)>);
+                let out = run_turn(&mut backend, &mut conv, &text, &mut on_sentence);
                 let _ = reply.send(out);
             }
         }
@@ -298,11 +320,12 @@ fn actor_loop(cmd_rx: Receiver<Cmd>) {
 /// Execute one assistant turn: add `text` as a user message on `conv`, stream
 /// the reply to the UI (rows + tokens), persist the assistant turn, and return
 /// the full reply text (so the voice loop can TTS it). Shared by [`Cmd::Send`]
-/// (typed) and [`Cmd::VoiceTurn`] (voice).
+/// (typed) and [`Cmd::VoiceTurnStream`] (voice).
 fn run_turn(
     backend: &mut Box<dyn chatx_agent::Llm>,
     conv: &mut chatx_agent::Conversation,
     text: &str,
+    on_sentence: &mut Option<Box<dyn FnMut(&str)>>,
 ) -> String {
     tracing::warn!("[turn] got text: {:?}", text.chars().take(60).collect::<String>());
     let tx = OUT_TX.lock().unwrap().clone();
@@ -325,11 +348,33 @@ fn run_turn(
     }));
 
     let mut collected = String::new();
+    // When a sentence sink is provided, accumulate the streamed tokens and emit
+    // each completed sentence the moment its terminator is decoded, so the
+    // caller can start TTS on sentence 1 while the LLM is still producing
+    // sentence 2 (true LLM↔TTS overlap).
+    let mut sentence_buf = String::new();
     let result = backend.generate(conv, &mut |tok: String| {
         // Stream each piece to the UI the moment it is decoded.
         collected.push_str(&tok);
-        let _ = tx.send(UiEvent::Text(tok));
+        let _ = tx.send(UiEvent::Text(tok.clone()));
+        if let Some(cb) = on_sentence.as_mut() {
+            sentence_buf.push_str(&tok);
+            while let Some(pos) = sentence_break(&sentence_buf) {
+                let s: String = sentence_buf.drain(..pos).collect();
+                let s = s.trim().to_string();
+                if !s.is_empty() {
+                    cb(&s);
+                }
+            }
+        }
     });
+    // Flush any trailing sentence that never hit a terminator.
+    if let Some(cb) = on_sentence.as_mut() {
+        let s = sentence_buf.trim().to_string();
+        if !s.is_empty() {
+            cb(&s);
+        }
+    }
     tracing::warn!("[turn] LLM returned: {:?}", result.as_ref().map(|s| s.chars().take(60).collect::<String>()).map_err(|e| e.to_string()));
     match result {
         Ok(full) => {
@@ -360,23 +405,42 @@ pub fn send(text: &str) {
 
 /// One voice turn: ask the running AI-assistant conversation about `text` (a
 /// transcribed utterance), streaming + persisting exactly like a typed
-/// [`send`], and **return the full reply** so the caller (the voice loop) can
-/// synthesize it with TTS. Blocks until the turn completes (or a 120 s
-/// timeout), the same contract as [`ask_on`].
-pub fn voice_turn(text: &str) -> Result<String, String> {
+/// [`send`]. Each completed **sentence** is sent on the returned channel as
+/// soon as the LLM emits it, so the caller can begin TTS on sentence 1 while
+/// the LLM is still producing later sentences. The channel closes when the
+/// turn ends. The full reply is also returned (after the channel closes) for
+/// persistence.
+pub fn voice_turn_stream(
+    text: &str,
+) -> Result<std::sync::mpsc::Receiver<String>, String> {
     ensure_actor();
     let Some(cmd_tx) = CMD.lock().unwrap().clone() else {
         return Err("AI actor unavailable".to_string());
     };
-    let (tx, rx) = channel::<String>();
+    let (reply_tx, _reply_rx) = channel::<String>();
+    let (sentence_tx, sentence_rx) = channel::<String>();
     cmd_tx
-        .send(Cmd::VoiceTurn {
+        .send(Cmd::VoiceTurnStream {
             text: text.to_string(),
-            reply: tx,
+            reply: reply_tx,
+            sentence_tx,
         })
         .map_err(|e| e.to_string())?;
-    rx.recv_timeout(std::time::Duration::from_secs(120))
-        .map_err(|e| format!("AI voice turn timed out: {e}"))
+    Ok(sentence_rx)
+}
+
+/// The index (byte offset) of the next sentence terminator in `buf`, or
+/// `None` when the buffer does not yet end a sentence. Scans for the first
+/// sentence-final punctuation (CJK or Latin) and returns its index so the
+/// caller can `drain(..=idx)` to detach the finished sentence while keeping
+/// any following text for the next one.
+fn sentence_break(buf: &str) -> Option<usize> {
+    for (i, c) in buf.char_indices() {
+        if matches!(c, '。' | '！' | '？' | '!' | '?' | '；' | ';' | '\n') {
+            return Some(i + c.len_utf8());
+        }
+    }
+    None
 }
 
 /// Rebuild the actor's backend from the currently-selected model. Called after

@@ -109,6 +109,20 @@ impl Audio {
         self.out_ch.get()
     }
 
+    /// Seconds of s16le audio currently pending in the output queue.
+    /// Thread-safe (locks the shared `out_queue`). Returns `0.0` if no output
+    /// stream has been started or the queue is empty. Used by the streaming
+    /// TTS consumer to pace synthesis against the speaker's remaining buffer.
+    pub fn remaining_time(&self) -> f32 {
+        let rate = self.out_rate.get();
+        let ch = self.out_ch.get().max(1) as usize;
+        if rate == 0 {
+            return 0.0;
+        }
+        let n_bytes = self.out_queue.lock().unwrap().len();
+        (n_bytes / (2 * ch)) as f32 / rate as f32
+    }
+
     /// Append an s16le buffer to the speaker queue. Safe to call any time —
     /// even before `start_output`. The buffer is taken by value; the audio
     /// thread consumes it.

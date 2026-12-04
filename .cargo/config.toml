@@ -7,3 +7,19 @@
 # rejects Rust's --version-script / -Bstatic / -z flags).
 [target.aarch64-linux-android]
 linker = "aarch64-linux-android26-clang"
+
+# ── Prebuilt-binary downloads (build scripts) ───────────────────────────────
+# Two native deps pull large prebuilt archives from GitHub during `cargo build`,
+# which times out on networks where GitHub is slow. Route them through the
+# gh-proxy.com mirror instead:
+#   * skia-bindings (Slint's Skia renderer) — reads SKIA_BINARIES_URL, a template
+#     where {tag} and {key} are substituted by its build script.
+#   * sherpa-onnx (voice TTS) — reads SHERPA_ONNX_ARCHIVE_DIR; point it at a
+#     local dir that already holds the release archive, or let it fall back to
+#     the (proxied) default. We point it at the Downloads copy that was staged.
+#
+# These only affect the one-off prebuilt download; once unpacked into the
+# target dir the build never re-fetches them.
+[env]
+SKIA_BINARIES_URL = "https://gh-proxy.com/https://github.com/rust-skia/skia-binaries/releases/download/{tag}/skia-binaries-{key}.tar.gz"
+SHERPA_ONNX_ARCHIVE_DIR = "/Users/liang/Downloads"

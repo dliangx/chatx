@@ -1,13 +1,13 @@
 //! `chatx-voice` — on-device voice I/O for the chatx AI assistant.
 //!
-//! Three Candle-backed engines, each feature-gated so the crate (and the app
-//! that depends on it) can be built with none, some, or all of them:
+//! Three engines, each feature-gated so the crate (and the app that depends on
+//! it) can be built with none, some, or all of them:
 //!
-//! | Role | Feature | Crate            | Model                       |
-//! |------|---------|------------------|-----------------------------|
-//! | STT  | `stt`   | `qwen3-asr`      | Qwen3-ASR (0.6B / 1.7B)     |
-//! | TTS  | `tts`   | `qwen_tts`       | Qwen3-TTS 0.6B / 1.7B       |
-//! | VAD  | `vad`   | `extract-speech` | Silero VAD (1.2 MB, CPU)    |
+//! | Role | Feature | Crate            | Model                                     |
+//! |------|---------|------------------|-------------------------------------------|
+//! | STT  | `stt`   | `qwen3-asr`      | Qwen3-ASR (Candle, Metal/CUDA)            |
+//! | TTS  | `tts`   | `sherpa-onnx`    | Kokoro int8 zh+en (non-autoregressive)    |
+//! | VAD  | `vad`   | `extract-speech` | Silero VAD (1.2 MB, CPU)                  |
 //!
 //! **Local-first**: all inference runs on-device (Metal on Apple Silicon,
 //! CUDA on Linux/Windows, CPU otherwise) so speech never leaves the machine —
@@ -141,12 +141,12 @@ pub trait Vad {
     fn name(&self) -> &str;
 }
 
-/// Best available Candle device for the STT/TTS backends (Candle 0.9):
+/// Best available Candle device for the STT backend (Candle 0.9):
 /// Metal on Apple Silicon, CUDA where built with it, CPU otherwise.
 ///
-/// Shared by both the STT and TTS backends (they both use Candle 0.9, so the
-/// `Device` type is the same). VAD uses its own Candle (0.11) and runs on CPU.
-#[cfg(any(feature = "stt", feature = "tts"))]
+/// The TTS backend no longer uses Candle (it is sherpa-onnx / onnxruntime),
+/// so this is now STT-only. VAD uses its own Candle (0.11) and runs on CPU.
+#[cfg(feature = "stt")]
 pub fn best_device() -> candle_core::Device {
     #[cfg(target_os = "macos")]
     {

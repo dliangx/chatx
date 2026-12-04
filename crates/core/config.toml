@@ -87,16 +87,6 @@ id = "Qwen/Qwen3-ASR-0.6B"
 "vocab.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/vocab.json"
 "merges.txt" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/merges.txt"
 
-[stt.desktop.qwen3-asr-17b]
-id = "Qwen/Qwen3-ASR-1.7B"
-
-[stt.desktop.qwen3-asr-17b.files]
-"config.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-1.7B/resolve/main/config.json"
-"model.safetensors" = "https://hf-mirror.com/Qwen/Qwen3-ASR-1.7B/resolve/main/model.safetensors"
-"tokenizer_config.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-1.7B/resolve/main/tokenizer_config.json"
-"vocab.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-1.7B/resolve/main/vocab.json"
-"merges.txt" = "https://hf-mirror.com/Qwen/Qwen3-ASR-1.7B/resolve/main/merges.txt"
-
 [stt.ios.qwen3-asr-06b]
 id = "Qwen/Qwen3-ASR-0.6B"
 
@@ -143,54 +133,46 @@ id = "onnx-community/silero-vad"
 "model.onnx" = "https://hf-mirror.com/onnx-community/silero-vad/resolve/ddc9a7e80d6758f6fc795a1e8a04b798eb929d3a/onnx/model.onnx"
 
 # ── Voice output (text-to-speech) ────────────────────────────────────────────
-# Qwen3-TTS (Candle/Metal) via adk-audio. The loader (qwen_tts ModelLoader)
-# reads, all from the model directory root:
-#     config.json                       (model config — required)
-#     model.safetensors                 (TTS weights — required)
-#     speech_tokenizer/config.json      (audio-tokenizer config)
-#     speech_tokenizer/model.safetensors (audio tokenizer weights)
-#     vocab.json + merges.txt           (BPE text tokenizer)
-#     tokenizer_config.json             (special tokens — REQUIRED: the qwen_tts
-#                                        BPE fallback reads added_tokens_decoder
-#                                        from here to wire the chat-template and
-#                                        tts_bos/eos/pad tokens; without it the
-#                                        talker conditions on garbage and emits
-#                                        fluent-but-wrong speech)
+# Kokoro multilingual (zh+en) int8 TTS, loaded by the `voice` crate through
+# sherpa-onnx (`OfflineTts` / Kokoro config). All files are read from the
+# model directory root:
+#     model.int8.onnx   (acoustic model, int8-quantized ONNX — required)
+#     voices.bin        (speaker embeddings — required)
+#     tokens.txt        (token vocabulary — required)
+#     lexicon-us-en.txt (English grapheme→phoneme lexicon — required)
+#     lexicon-zh.txt    (Chinese grapheme→phoneme lexicon — required)
 #
-#   Qwen3-TTS-12Hz-0.6B-CustomVoice ~ 1.2 GB (multilingual, natural).
+# Non-autoregressive, single-file (no separate vocoder / g2p frontend), so it
+# is much faster than the previous Qwen3-TTS. Kokoro multi-lang v1_0 ~ 157 MB.
+# `csukuangfj/kokoro-int8-multi-lang-v1_0` (the int8 build; the release
+# tarball only ships the fp32 model.onnx, hence the HF int8 repo).
 
-[tts.desktop.qwen3-tts]
-id = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+[tts.desktop.kokoro-int8]
+id = "csukuangfj/kokoro-int8-multi-lang-v1_0"
 
-[tts.desktop.qwen3-tts.files]
-"config.json" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/config.json"
-"model.safetensors" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/model.safetensors"
-"speech_tokenizer/config.json" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/speech_tokenizer/config.json"
-"speech_tokenizer/model.safetensors" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/speech_tokenizer/model.safetensors"
-"vocab.json" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/vocab.json"
-"merges.txt" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/merges.txt"
-"tokenizer_config.json" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/tokenizer_config.json"
+[tts.desktop.kokoro-int8.files]
+"model.int8.onnx" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/model.int8.onnx"
+"voices.bin" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/voices.bin"
+"tokens.txt" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/tokens.txt"
+"lexicon-us-en.txt" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/lexicon-us-en.txt"
+"lexicon-zh.txt" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/lexicon-zh.txt"
 
-[tts.ios.qwen3-tts]
-id = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+[tts.ios.kokoro-int8]
+id = "csukuangfj/kokoro-int8-multi-lang-v1_0"
 
-[tts.ios.qwen3-tts.files]
-"config.json" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/config.json"
-"model.safetensors" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/model.safetensors"
-"speech_tokenizer/config.json" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/speech_tokenizer/config.json"
-"speech_tokenizer/model.safetensors" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/speech_tokenizer/model.safetensors"
-"vocab.json" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/vocab.json"
-"merges.txt" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/merges.txt"
-"tokenizer_config.json" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/tokenizer_config.json"
+[tts.ios.kokoro-int8.files]
+"model.int8.onnx" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/model.int8.onnx"
+"voices.bin" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/voices.bin"
+"tokens.txt" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/tokens.txt"
+"lexicon-us-en.txt" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/lexicon-us-en.txt"
+"lexicon-zh.txt" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/lexicon-zh.txt"
 
-[tts.android.qwen3-tts]
-id = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+[tts.android.kokoro-int8]
+id = "csukuangfj/kokoro-int8-multi-lang-v1_0"
 
-[tts.android.qwen3-tts.files]
-"config.json" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/config.json"
-"model.safetensors" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/model.safetensors"
-"speech_tokenizer/config.json" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/speech_tokenizer/config.json"
-"speech_tokenizer/model.safetensors" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/speech_tokenizer/model.safetensors"
-"vocab.json" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/vocab.json"
-"merges.txt" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/merges.txt"
-"tokenizer_config.json" = "https://hf-mirror.com/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/resolve/main/tokenizer_config.json"
+[tts.android.kokoro-int8.files]
+"model.int8.onnx" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/model.int8.onnx"
+"voices.bin" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/voices.bin"
+"tokens.txt" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/tokens.txt"
+"lexicon-us-en.txt" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/lexicon-us-en.txt"
+"lexicon-zh.txt" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/lexicon-zh.txt"

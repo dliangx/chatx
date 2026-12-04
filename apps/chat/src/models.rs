@@ -47,7 +47,7 @@ fn url_for(name: &str) -> Option<String> {
 }
 
 /// The kind of downloadable model. LLM is a single `.gguf`; STT is the
-/// Qwen3-ASR weight set; TTS is the Qwen3-TTS weight set; VAD is the Silero
+/// Qwen3-ASR weight set; TTS is the Kokoro int8 weight set; VAD is the Silero
 /// ONNX graph (a single small file, auto-downloaded, no picker row).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[allow(dead_code)] // `Llm` is matched for exhaustiveness; LLM models use the
@@ -1244,8 +1244,8 @@ pub fn selected_stt_dir() -> Option<std::path::PathBuf> {
 }
 
 /// The currently-selected TTS model's cache directory, if a voice is selected
-/// and its files are present. The `voice` crate loads Qwen3-TTS from this dir.
-/// `None` → the loop uses its mock TTS.
+/// and its files are present. The `voice` crate loads Kokoro int8 TTS from
+/// this dir. `None` → the loop uses its mock TTS.
 pub fn selected_tts_dir() -> Option<std::path::PathBuf> {
     selected_voice_dir(Kind::Tts)
 }
