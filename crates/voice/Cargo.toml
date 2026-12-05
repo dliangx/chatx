@@ -10,28 +10,27 @@ name = "voice"
 
 [features]
 default = []
-# Qwen3-ASR speech-to-text — int8 ONNX export via sherpa-onnx (same ONNX
-# runtime as TTS; no Candle).
-stt = ["dep:sherpa-onnx"]
-# Kokoro multilingual (zh+en) int8 text-to-speech via sherpa-onnx.
+stt = ["dep:qwen3-asr"]
 tts = ["dep:sherpa-onnx"]
-# Silero VAD (Candle) — tiny, runs on CPU.
 vad = ["dep:extract-speech"]
 
 [dependencies]
 thiserror.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
+serde_json.workspace = true
 
-# ── STT + TTS backend (shared) ──────────────────────────────────────────────
-# Both the Qwen3-ASR (STT) and Kokoro (TTS) engines are sherpa-onnx / ONNX
-# runtimes, so a single prebuilt sherpa-onnx + onnxruntime link serves both.
-# The `sherpa-onnx` safe Rust wrapper links against prebuilt sherpa-onnx +
-# onnxruntime binaries (downloaded/linked by `sherpa-onnx-sys`'s build script
-# — no C/C++ source build on the host). STT uses the int8 ONNX Qwen3-ASR
-# export; TTS uses the int8 Kokoro model.
+# TTS — Matcha via sherpa-onnx / ONNX runtime.
 sherpa-onnx = { version = "2.0.3", optional = true }
 
-# ── VAD backend ─────────────────────────────────────────────────────────────
-# Silero VAD on Candle (its own candle; VAD is CPU-bound and tiny).
+# VAD — Silero via Candle (tiny, CPU-bound).
 extract-speech = { version = "0.9.1", default-features = false, features = ["candle"], optional = true }
+
+# STT — Qwen3-ASR via Candle (native streaming).
+# macOS: Metal GPU (default feature)
+[target.'cfg(target_os = "macos")'.dependencies]
+qwen3-asr = { version = "0.2.2", optional = true }
+
+# Linux / Windows: CUDA GPU
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+qwen3-asr = { version = "0.2.2", optional = true, default-features = false, features = ["cuda"] }

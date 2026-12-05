@@ -1238,7 +1238,7 @@ pub fn voice_restore_on_launch() {
 
 /// The currently-selected STT model's cache directory, if a model is selected
 /// and its files are present. The `voice` crate loads Qwen3-ASR from this dir.
-/// `None` → the loop uses its mock STT.
+/// `None` → the voice loop fails to start (no STT engine).
 pub fn selected_stt_dir() -> Option<std::path::PathBuf> {
     selected_voice_dir(Kind::Stt)
 }

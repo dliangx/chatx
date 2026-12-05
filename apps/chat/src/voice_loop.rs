@@ -47,9 +47,9 @@ const MIC_BUF_CAP: usize = 30 * 48_000 * 2 * 2;
 const FRAME_SAMPLES: usize = 160; // 10 ms @ 16 kHz
 const START_RMS: f32 = 0.028; // speech start threshold
 const END_RMS: f32 = 0.018; // speech-end (silence) threshold
-const END_SILENCE_FRAMES: usize = 55; // ~550 ms of silence ends an utterance
+const END_SILENCE_FRAMES: usize = 80; // ~800 ms of silence ends an utterance
 const MIN_UTTERANCE_FRAMES: usize = 30; // ~300 ms — ignore blips
-const MAX_UTTERANCE_FRAMES: usize = 2000; // ~20 s — cut long rambles
+const MAX_UTTERANCE_FRAMES: usize = 6000; // ~60 s — cut long rambles
 
 /// The active voice loop's stop flag (`Some` while a loop is running or its
 /// launcher is in flight). `None` = "stopped / safe to open a new mic".
@@ -103,45 +103,21 @@ fn is_muted() -> bool {
     MUTE_UNTIL_MS.load(Ordering::SeqCst) > now_ms()
 }
 
-/// Build the VAD + STT engines for the current model selections, with mock
-/// fallbacks when a model is not downloaded. Called on the loop thread.
-///
-/// TTS is deliberately NOT built here: it is loaded **once, process-wide**, by
-/// the shared synth service ([`synth_stream`]) so the voice-reply path and the
-/// typed-reply path reuse the *same* engine instead of each loading their own
-/// copy.
-fn build_engines() -> (Box<dyn Vad>, Box<dyn Stt>) {
-    // VAD — tiny; auto-downloaded if missing. Falls back to mock on failure.
-    let vad: Box<dyn Vad> = match crate::models::ensure_vad() {
-        Some(dir) => match SileroVad::load(dir.join("model.onnx")) {
-            Ok(v) => Box::new(v),
-            Err(e) => {
-                tracing::warn!("[voice] VAD load failed ({e}); using mock VAD");
-                Box::new(voice::mock::MockVad)
-            }
-        },
-        None => {
-            tracing::warn!("[voice] no VAD model available; using mock VAD");
-            Box::new(voice::mock::MockVad)
-        }
-    };
+/// Build the VAD + STT engines. Returns an error if models are not available.
+fn build_engines() -> Result<(Box<dyn Vad>, Box<dyn Stt>), String> {
+    let vad_dir = crate::models::ensure_vad()
+        .ok_or_else(|| "VAD model not downloaded".to_string())?;
+    let vad: Box<dyn Vad> = SileroVad::load(vad_dir.join("model.onnx"))
+        .map(Box::new)
+        .map_err(|e| format!("VAD load failed: {e}"))?;
 
-    // STT — Qwen3-ASR. Falls back to mock when no model is selected/downloaded.
-    let stt: Box<dyn Stt> = match crate::models::selected_stt_dir() {
-        Some(dir) => match QwenStt::load(&dir) {
-            Ok(s) => Box::new(s),
-            Err(e) => {
-                tracing::warn!("[voice] STT load failed ({e}); using mock STT");
-                Box::new(voice::mock::MockStt)
-            }
-        },
-        None => {
-            tracing::warn!("[voice] no STT model selected; using mock STT");
-            Box::new(voice::mock::MockStt)
-        }
-    };
+    let stt_dir = crate::models::selected_stt_dir()
+        .ok_or_else(|| "STT model not downloaded".to_string())?;
+    let stt: Box<dyn Stt> = QwenStt::load(&stt_dir)
+        .map(Box::new)
+        .map_err(|e| format!("STT load failed: {e}"))?;
 
-    (vad, stt)
+    Ok((vad, stt))
 }
 
 /// Start continuous listening.
@@ -239,7 +215,22 @@ fn launcher_run(
         .spawn(move || {
             // Build engines (VAD auto-download + STT load). TTS is shared
             // process-wide (see [`synth_stream`]).
-            let (mut vad, stt) = build_engines();
+            let (mut vad, stt) = match build_engines() {
+                Ok(e) => e,
+                Err(e) => {
+                    tracing::error!("[voice] engine build failed: {e}");
+                    if let Some(weak) = ui_weak() {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = weak.upgrade() {
+                                ui.global::<crate::AiAssistantState>()
+                                    .set_voice_heard(slint::SharedString::from(format!("⚠ {e}")));
+                            }
+                        });
+                    }
+                    release_active_if(&stop);
+                    return;
+                }
+            };
 
             // Open the mic on THIS thread (cpal streams are thread-confined).
             let mut audio = audio::Audio::new();
@@ -302,6 +293,7 @@ fn run_loop(
     let mut speech: Vec<f32> = Vec::new(); // current utterance (16 kHz mono)
     let mut active = false;
     let mut silence_frames = 0usize;
+    let mut stt_stream: Option<Box<dyn voice::SttStream>> = None;
     // Anti-echo mute window is process-wide (see MUTE_UNTIL_MS) so the
     // typed-reply path (`speak_reply`) can set it too; this loop only reads it.
 
@@ -319,10 +311,8 @@ fn run_loop(
             g.drain(..n).collect::<Vec<u8>>()
         };
         if muted {
-            // Anti-echo window: discard incoming frames AND anything buffered
-            // from before we entered the window, so it can't leak back in as
-            // a fresh utterance once the window ends.
             f32_buf.clear();
+            stt_stream = None;
         } else if !frames.is_empty() {
             let rate = in_rate.load(Ordering::Relaxed);
             let ch = in_ch.load(Ordering::Relaxed);
@@ -338,22 +328,36 @@ fn run_loop(
                 if rms >= START_RMS {
                     active = true;
                     silence_frames = 0;
-                    speech = frame;
+                    speech = vec![];
+                    // Start streaming STT session
+                    stt_stream = stt.init_streaming().ok();
+                    tracing::info!("[voice] STT streaming session started");
                 }
             } else {
                 speech.extend_from_slice(&frame);
+
+                // Feed audio to streaming STT (inference triggers every ~2s internally)
+                if let Some(ref mut s) = stt_stream {
+                    if let Ok(Some(partial)) = s.feed_audio(&frame) {
+                        tracing::debug!("[voice] STT partial: {partial:?}");
+                    }
+                }
+
                 silence_frames = if rms < END_RMS { silence_frames + 1 } else { 0 };
 
                 let n_frames = speech.len() / FRAME_SAMPLES;
                 let done = silence_frames >= END_SILENCE_FRAMES || n_frames >= MAX_UTTERANCE_FRAMES;
                 if done && n_frames >= MIN_UTTERANCE_FRAMES {
                     vad.reset();
-                    // `handle_utterance` blocks through STT + LLM + TTS
-                    // synthesis; it returns once playback has been queued, so
-                    // "now" is the start of the audible window. It checks `stop`
-                    // before each long step so a pressed stop button bails out
-                    // before starting the next (possibly minutes-long) step.
-                    let played = handle_utterance(audio, vad, stt, &speech, stop);
+
+                    // Finalize streaming STT
+                    let text = if let Some(mut s) = stt_stream.take() {
+                        s.finish_streaming().ok()
+                    } else {
+                        None
+                    };
+
+                    let played = handle_utterance(audio, vad, stt, &speech, text, stop);
                     speech.clear();
                     active = false;
                     silence_frames = 0;
@@ -385,6 +389,7 @@ fn handle_utterance(
     vad: &mut dyn Vad,
     stt: &dyn Stt,
     utterance_16k: &[f32],
+    streaming_text: Option<String>,
     stop: &AtomicBool,
 ) -> f32 {
     let cancelled = || {
@@ -396,48 +401,41 @@ fn handle_utterance(
         }
     };
 
-    // Trim the captured region with the VAD (union of its speech segments);
-    // fall back to the whole region if the VAD found nothing.
-    let segs = vad.detect(utterance_16k).unwrap_or_default();
-    let (seg_start, seg_end) = if segs.is_empty() {
-        (0, utterance_16k.len())
-    } else {
-        let start = segs.iter().map(|s| s.start).min().unwrap_or(0);
-        let end = segs
-            .iter()
-            .map(|s| s.end)
-            .max()
-            .unwrap_or(utterance_16k.len());
-        (start, end.min(utterance_16k.len()).max(start))
-    };
-    let region = &utterance_16k[seg_start..seg_end];
-    if region.len() < MIN_UTTERANCE_FRAMES * FRAME_SAMPLES {
-        tracing::debug!(
-            "[voice] utterance too short ({} samples) — skipped",
-            region.len()
-        );
-        return 0.0;
-    }
-    tracing::info!(
-        "[voice] utterance captured: {:.1}s",
-        region.len() as f32 / 16000.0
-    );
-
-    // STT.
     if cancelled() {
         return 0.0;
     }
-    let text = match stt.transcribe(region) {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::warn!("[voice] STT failed: {e}");
+
+    // Use streaming result if available, otherwise fallback to one-shot transcribe.
+    let text = if let Some(t) = streaming_text.filter(|t| !t.trim().is_empty()) {
+        tracing::info!("[voice] using streaming transcript");
+        t
+    } else {
+        // Fallback: VAD-trim and transcribe offline.
+        let segs = vad.detect(utterance_16k).unwrap_or_default();
+        let (seg_start, seg_end) = if segs.is_empty() {
+            (0, utterance_16k.len())
+        } else {
+            let start = segs.iter().map(|s| s.start).min().unwrap_or(0);
+            let end = segs.iter().map(|s| s.end).max().unwrap_or(utterance_16k.len());
+            (start, end.min(utterance_16k.len()).max(start))
+        };
+        let region = &utterance_16k[seg_start..seg_end];
+        if region.len() < MIN_UTTERANCE_FRAMES * FRAME_SAMPLES {
+            tracing::debug!("[voice] utterance too short ({} samples) — skipped", region.len());
             return 0.0;
+        }
+        tracing::info!("[voice] utterance captured: {:.1}s (offline fallback)", region.len() as f32 / 16000.0);
+        match stt.transcribe(region) {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!("[voice] STT failed: {e}");
+                return 0.0;
+            }
         }
     };
     tracing::info!("[voice] transcribed: {text:?}");
 
-    // Flash the transcript in the UI + persist the user turn (the transcript)
-    // to the running conversation, exactly like a typed turn.
+    // Flash the transcript in the UI + persist the user turn
     crate::persist_voice_user_turn(text.clone());
     if let Some(weak) = ui_weak() {
         let t = text.clone();
@@ -448,10 +446,6 @@ fn handle_utterance(
         });
     }
 
-    // LLM + TTS, streamed end-to-end: the LLM pushes each completed sentence
-    // as it generates them; the paced consumer below synthesizes one at a time
-    // (TTS is the slow stage) and feeds the speaker, so sentence 1 is already
-    // playing while the LLM is still producing sentence 2.
     if cancelled() {
         return 0.0;
     }

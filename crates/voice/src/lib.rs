@@ -37,7 +37,6 @@
 
 use thiserror::Error;
 
-pub mod mock;
 #[cfg(feature = "stt")]
 pub mod stt;
 #[cfg(feature = "tts")]
@@ -109,11 +108,26 @@ impl SynthAudio {
 /// `transcribe` takes 16 kHz mono f32 in `[-1, 1]` and returns the text.
 /// Implementations are thread-confined (see the crate docs).
 pub trait Stt {
-    /// Transcribe `samples` (16 kHz mono, linear f32) into text.
+    /// Transcribe `samples` (16 kHz mono, linear f32) into text (one-shot).
     fn transcribe(&self, samples_16k: &[f32]) -> Result<String>;
+
+    /// Create a streaming session. Audio is fed via `feed_audio`; call
+    /// `finish_streaming` to get the final result.
+    fn init_streaming(&self) -> Result<Box<dyn SttStream>>;
 
     /// Human-readable name (for logs / the UI).
     fn name(&self) -> &str;
+}
+
+/// A streaming STT session. Feed audio in 16 kHz mono f32 chunks.
+pub trait SttStream {
+    /// Feed a chunk of 16 kHz mono f32 audio. Returns `Some(text)` when a
+    /// streaming inference step completes (every `chunk_size_sec`), `None`
+    /// otherwise.
+    fn feed_audio(&mut self, samples_16k: &[f32]) -> Result<Option<String>>;
+
+    /// Finalize the session: flush remaining audio and return the final text.
+    fn finish_streaming(&mut self) -> Result<String>;
 }
 
 /// Text-to-speech.

@@ -33,7 +33,7 @@ fn resolve_num_threads() -> i32 {
     let avail = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    (avail.min(8).max(1)) as i32
+    (avail.max(1)) as i32
 }
 
 /// Matcha Chinese/bilingual text-to-speech backend, via sherpa-onnx.

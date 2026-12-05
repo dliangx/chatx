@@ -1,108 +1,58 @@
-//! Qwen3-ASR (sherpa-onnx) speech-to-text backend.
+//! Qwen3-ASR streaming speech-to-text backend (Candle / Metal).
 //!
-//! Enabled with the `stt` feature. Runs the Qwen3-ASR model (0.6B / 1.7B)
-//! fully on-device — no network — so transcribed speech never leaves the
-//! machine.
+//! Uses the `qwen3-asr` crate (Candle-based) for native Rust inference with
+//! Metal (macOS), CUDA (Linux), or CPU fallback. Supports both one-shot
+//! transcription and true streaming (feed_audio / finish_streaming).
 //!
-//! The engine is the **int8-quantized ONNX export** of Qwen3-ASR, loaded
-//! through sherpa-onnx's [`sherpa_onnx::OfflineRecognizer`] with the
-//! `qwen3_asr` model family (the same ONNX runtime the Matcha TTS backend
-//! already uses). This unifies the STT + TTS runtimes and gets us int8
-//! weights for free (the old Candle `qwen3-asr` path loaded bf16 safetensors
-//! and had no quantization knob; on CPU it upcast to fp32).
+//! Model format: safetensors. The model directory must contain:
+//!   * `config.json`
+//!   * `model.safetensors` (or sharded: `model.safetensors.index.json` + shards)
+//!   * `tokenizer.json` — auto-built from `vocab.json` + `merges.txt` +
+//!     `tokenizer_config.json` if not already present.
 //!
-//! Thread-confined-safe: `OfflineRecognizer` is `Send + Sync` (it guards its
-//! C handle), so it can be owned by the voice loop thread and called through
-//! `&self` — no `Mutex` needed here (the C library is thread-safe for
-//! single-object use).
-//!
-//! Input contract: **16 kHz mono f32 in `[-1, 1]`** (see [`crate::to_16k_mono_f32`]).
-//!
-//! ## Model directory layout
-//!
-//! The directory (resolved by the app from its download catalog) must contain
-//! the sherpa-onnx int8 Qwen3-ASR export (e.g. `csukuangfj2/sherpa-onnx-
-//! qwen3-asr-0.6B-int8-2026-03-25`):
-//!   * `conv_frontend.onnx` — mel/conv feature frontend (fp32)
-//!   * `encoder.int8.onnx`  — audio encoder (int8)
-//!   * `decoder.int8.onnx`  — LM decoder (int8)
-//!   * `tokenizer/`         — a **directory** holding `vocab.json`,
-//!     `merges.txt`, `tokenizer_config.json` (the Qwen3 tokenizer; passed as a
-//!     dir, not a single `tokens.txt`)
-//!
-//! Qwen3-ASR is multilingual and auto-detects the language (Chinese / English /
-//! mixed), so no speaker/language selection is required — unlike the TTS path.
+//! Download: `huggingface-cli download Qwen/Qwen3-ASR-0.6B --local-dir <dir>`
 
 use std::path::Path;
+use std::sync::Arc;
 
-use crate::{Error, Result, Stt};
+use crate::{Error, Result, Stt, SttStream};
 
 pub struct QwenStt {
-    recognizer: sherpa_onnx::OfflineRecognizer,
+    engine: Arc<qwen3_asr::AsrInference>,
 }
 
 impl QwenStt {
-    /// Load the sherpa-onnx int8 Qwen3-ASR model from `model_dir` (see the
-    /// module docs for the expected file layout).
     pub fn load(model_dir: impl AsRef<Path>) -> Result<Self> {
         let dir = model_dir.as_ref();
-        let conv_frontend = dir.join("conv_frontend.onnx");
-        let encoder = dir.join("encoder.int8.onnx");
-        let decoder = dir.join("decoder.int8.onnx");
-        let tokenizer = dir.join("tokenizer");
-
         tracing::info!(
-            "[stt] loading Qwen3-ASR (sherpa-onnx int8) from {}",
+            "[stt] loading Qwen3-ASR (qwen3-asr-rs / Candle) from {}",
             dir.display()
         );
 
-        // CPU only, matching the TTS backend: CoreML was unreliable for the TTS
-        // and sherpa-onnx's default ONNX-runtime CPU provider (with
-        // `num_threads` parallelism) is the dependable, portable path across
-        // Windows / macOS / Linux / iOS / Android.
-        let mut cfg = sherpa_onnx::OfflineRecognizerConfig::default();
-        // Default `feat_config` (16 kHz, 80-dim) is correct for this export —
-        // the conv frontend consumes raw 16 kHz waveforms.
-        cfg.model_config.qwen3_asr = sherpa_onnx::OfflineQwen3ASRModelConfig {
-            conv_frontend: Some(conv_frontend.to_string_lossy().into_owned()),
-            encoder: Some(encoder.to_string_lossy().into_owned()),
-            decoder: Some(decoder.to_string_lossy().into_owned()),
-            tokenizer: Some(tokenizer.to_string_lossy().into_owned()),
-            ..Default::default()
-        };
-        // `tokens` is unused by the qwen3_asr family (it reads `tokenizer`);
-        // set an empty string so the C layer sees a valid (non-null) pointer.
-        cfg.model_config.tokens = Some(String::new());
-        cfg.model_config.provider = Some("cpu".to_string());
-        let num_threads = resolve_num_threads();
-        cfg.model_config.num_threads = num_threads;
-        cfg.model_config.debug = false;
+        ensure_tokenizer_json(dir)?;
 
-        let recognizer = sherpa_onnx::OfflineRecognizer::create(&cfg)
-            .ok_or_else(|| Error::Model("Qwen3-ASR (sherpa-onnx) create failed".to_string()))?;
+        let device = qwen3_asr::best_device();
+        let engine = qwen3_asr::AsrInference::load(dir, device)
+            .map_err(|e| Error::Model(format!("Qwen3-ASR load failed: {e}")))?;
 
-        tracing::info!("[stt] Qwen3-ASR ready (provider=cpu, num_threads={num_threads})");
-        Ok(Self { recognizer })
+        tracing::info!("[stt] Qwen3-ASR ready (Candle)");
+        Ok(Self { engine: Arc::new(engine) })
     }
 
-    /// Transcribe 16 kHz mono f32 audio into text.
     pub fn transcribe(&self, samples_16k: &[f32]) -> Result<String> {
         if samples_16k.is_empty() {
             return Err(Error::Empty);
         }
-        let stream = self.recognizer.create_stream();
-        stream.accept_waveform(16_000, samples_16k);
-        self.recognizer.decode(&stream);
-        let result = stream
-            .get_result()
-            .ok_or_else(|| Error::Inference("no Qwen3-ASR result".to_string()))?;
+        let result = self
+            .engine
+            .transcribe_samples(samples_16k, qwen3_asr::TranscribeOptions::default())
+            .map_err(|e| Error::Inference(e.to_string()))?;
         let text = result.text.trim().to_string();
         if text.is_empty() {
             tracing::warn!(
-                "[stt] empty transcript (len={} samples, {:.2}s) lang={:?}",
+                "[stt] empty transcript ({} samples, {:.2}s)",
                 samples_16k.len(),
-                samples_16k.len() as f32 / 16000.0,
-                result.lang
+                samples_16k.len() as f32 / 16000.0
             );
             return Err(Error::Empty);
         }
@@ -115,16 +65,163 @@ impl Stt for QwenStt {
         self.transcribe(samples_16k)
     }
 
+    fn init_streaming(&self) -> Result<Box<dyn SttStream>> {
+        let state = self
+            .engine
+            .init_streaming(qwen3_asr::StreamingOptions::default());
+        Ok(Box::new(QwenSttStream {
+            engine: Arc::clone(&self.engine),
+            state,
+        }))
+    }
+
     fn name(&self) -> &str {
-        "Qwen3-ASR (sherpa-onnx int8)"
+        "Qwen3-ASR (Candle)"
     }
 }
 
-/// Intra-op thread count for the onnxruntime session — same policy as the TTS
-/// backend (parallelize across cores, capped, never below 1).
-fn resolve_num_threads() -> i32 {
-    let avail = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
-    (avail.min(8).max(1)) as i32
+struct QwenSttStream {
+    engine: Arc<qwen3_asr::AsrInference>,
+    state: qwen3_asr::StreamingState,
+}
+
+impl SttStream for QwenSttStream {
+    fn feed_audio(&mut self, samples_16k: &[f32]) -> Result<Option<String>> {
+        match self
+            .engine
+            .feed_audio(&mut self.state, samples_16k)
+            .map_err(|e| Error::Inference(e.to_string()))?
+        {
+            Some(result) => Ok(Some(result.text)),
+            None => Ok(None),
+        }
+    }
+
+    fn finish_streaming(&mut self) -> Result<String> {
+        let result = self
+            .engine
+            .finish_streaming(&mut self.state)
+            .map_err(|e| Error::Inference(e.to_string()))?;
+        let text = result.text.trim().to_string();
+        if text.is_empty() {
+            return Err(Error::Empty);
+        }
+        Ok(text)
+    }
+}
+
+/// If `tokenizer.json` is missing but `vocab.json`, `merges.txt`, and
+/// `tokenizer_config.json` are present, build `tokenizer.json` from them.
+fn ensure_tokenizer_json(dir: &Path) -> Result<()> {
+    let tok_json = dir.join("tokenizer.json");
+    if tok_json.exists() {
+        return Ok(());
+    }
+
+    let vocab_path = dir.join("vocab.json");
+    let merges_path = dir.join("merges.txt");
+    let tok_cfg_path = dir.join("tokenizer_config.json");
+
+    if !(vocab_path.exists() && merges_path.exists() && tok_cfg_path.exists()) {
+        return Err(Error::Model(format!(
+            "tokenizer.json not found in {} and no vocab.json/merges.txt to build it from",
+            dir.display()
+        )));
+    }
+
+    tracing::info!("[stt] building tokenizer.json from vocab.json + merges.txt");
+
+    let vocab = std::fs::read_to_string(&vocab_path)
+        .map_err(|e| Error::Model(format!("read vocab.json: {e}")))?;
+    let merges = std::fs::read_to_string(&merges_path)
+        .map_err(|e| Error::Model(format!("read merges.txt: {e}")))?;
+    let tok_config = std::fs::read_to_string(&tok_cfg_path)
+        .map_err(|e| Error::Model(format!("read tokenizer_config.json: {e}")))?;
+
+    let vocab_val: serde_json::Value =
+        serde_json::from_str(&vocab).map_err(|e| Error::Model(format!("parse vocab.json: {e}")))?;
+    let merges_vec: Vec<&str> = merges
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .collect();
+
+    let tok_cfg: serde_json::Value =
+        serde_json::from_str(&tok_config).map_err(|e| Error::Model(format!("parse tokenizer_config: {e}")))?;
+
+    let mut added_tokens: Vec<serde_json::Value> = Vec::new();
+    if let Some(decoder_map) = tok_cfg["added_tokens_decoder"].as_object() {
+        let mut entries: Vec<(u64, &serde_json::Value)> = decoder_map
+            .iter()
+            .filter_map(|(k, v)| k.parse::<u64>().ok().map(|id| (id, v)))
+            .collect();
+        entries.sort_by_key(|(id, _)| *id);
+        for (id, v) in &entries {
+            added_tokens.push(serde_json::json!({
+                "id": id,
+                "content": v["content"],
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": v["special"]
+            }));
+        }
+    }
+
+    let tokenizer_json = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": added_tokens,
+        "normalizer": {"type": "NFC"},
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [
+                {
+                    "type": "Split",
+                    "pattern": {"Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},
+                    "behavior": "Isolated",
+                    "invert": false
+                },
+                {
+                    "type": "ByteLevel",
+                    "add_prefix_space": false,
+                    "trim_offsets": false,
+                    "use_regex": false
+                }
+            ]
+        },
+        "post_processor": {
+            "type": "ByteLevel",
+            "add_prefix_space": false,
+            "trim_offsets": false,
+            "use_regex": false
+        },
+        "decoder": {
+            "type": "ByteLevel",
+            "add_prefix_space": false,
+            "trim_offsets": false,
+            "use_regex": false
+        },
+        "model": {
+            "type": "BPE",
+            "dropout": null,
+            "unk_token": null,
+            "continuing_subword_prefix": "",
+            "end_of_word_suffix": "",
+            "fuse_unk": false,
+            "byte_fallback": false,
+            "ignore_merges": false,
+            "vocab": vocab_val,
+            "merges": merges_vec
+        }
+    });
+
+    let bytes = serde_json::to_vec(&tokenizer_json)
+        .map_err(|e| Error::Model(format!("serialize tokenizer.json: {e}")))?;
+    std::fs::write(&tok_json, &bytes)
+        .map_err(|e| Error::Model(format!("write tokenizer.json: {e}")))?;
+
+    tracing::info!("[stt] tokenizer.json built successfully");
+    Ok(())
 }
