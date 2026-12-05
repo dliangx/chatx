@@ -528,6 +528,14 @@ fn play_paced(
     };
 
     'outer: loop {
+        // Speaker/TTS toggle turned off mid-reply: stop reading aloud and
+        // silence the speaker. This does NOT tear down the mic/loop (that's the
+        // mic button's job) — STT keeps listening for the next turn.
+        if !crate::tts_proc::tts_enabled() {
+            audio.stop_output();
+            break 'outer;
+        }
+
         let done = top_up(sentence_rx, &mut pending);
         if done {
             llm_done = true;

@@ -1247,10 +1247,14 @@ pub fn run_app() {
         });
         ui.global::<AiAssistantState>().on_tts_finish({
             move || {
-                // Stop the live voice loop (sets its cancelled flag so
-                // `play_paced` bails and flushes the speaker), stop the typed-
-                // reply player, and finally drop the engines.
-                voice_loop::stop();
+                // Speaker toggle = stop *reading aloud* only. It must NOT stop
+                // the mic / live voice loop (that's the mic button's job) — so
+                // we do NOT call `voice_loop::stop()` here. Instead:
+                //   * `request_stop` silences the typed-reply player;
+                //   * `tts_proc::tts_stop` clears `tts_enabled`, which the live
+                //     loop's `play_paced` now checks to stop reading (leaving
+                //     the mic running);
+                //   * `tts_stop` also drops the engines.
                 record::request_stop();
                 tts_proc::tts_stop();
             }
