@@ -218,6 +218,13 @@ thread_local! {
 
 static PLAYING: AtomicBool = AtomicBool::new(false);
 
+/// Set while a "stop" was requested for the AI's spoken reply. The `speak_reply`
+/// thread (which plays on its *own* thread-local speaker stream, so the UI
+/// thread's `stop_playback` can't reach it) checks this between sentences and
+/// while draining, then silences itself — so a pressed stop button is silent
+/// immediately instead of waiting for the reply to play out.
+static SPEAK_STOP: AtomicBool = AtomicBool::new(false);
+
 pub fn voice_dir() -> std::path::PathBuf {
     let dir = chatx_core::identity::DeviceIdentity::home_dir().join("voice");
     let _ = std::fs::create_dir_all(&dir);
@@ -306,6 +313,31 @@ pub fn stop_playback() {
             a.stop_output();
         }
     });
+}
+
+/// Request a stop for the AI's spoken reply, from *any* thread (the UI button).
+///
+/// The `speak_reply` player runs on its **own** thread-local speaker stream, so
+/// the UI thread's `stop_playback()` can't reach it. Setting this flag lets that
+/// thread notice the stop on its next loop/drain check and silence itself — so a
+/// pressed stop button is silent immediately rather than waiting for the reply
+/// to finish. (The `stop_playback()` here also covers the chat-bubble path,
+/// which *does* play on the UI thread.)
+pub fn request_stop() {
+    SPEAK_STOP.store(true, Ordering::SeqCst);
+    stop_playback();
+}
+
+/// True while a stop has been requested for the current `speak_reply`. The
+/// player checks this between sentences and while draining, then silences its
+/// own speaker and bails.
+pub fn speak_stop_requested() -> bool {
+    SPEAK_STOP.load(Ordering::Relaxed)
+}
+
+/// Clear a stale stop so a *new* `speak_reply` isn't killed instantly.
+pub fn clear_speak_stop() {
+    SPEAK_STOP.store(false, Ordering::SeqCst);
 }
 
 pub fn is_playing() -> bool {

@@ -627,6 +627,13 @@ fn play_paced(
         synthed += 1;
     }
 
+    // Stopped by the user (mic button) mid-reply: silence the speaker now
+    // instead of letting already-queued sentences drain — that drain is the
+    // "stop button lags" tail. Only flush if we actually bailed early.
+    if cancelled() {
+        audio.stop_output();
+    }
+
     tracing::info!(
         "[voice] TTS reply done: {:.1}s over {} sentence(s)",
         total_played,
@@ -801,6 +808,8 @@ pub fn speak_reply(text: &str) {
     if sentences.is_empty() {
         return;
     }
+    // A stale "stop" from a previous reply must not kill this one instantly.
+    crate::record::clear_speak_stop();
     // Deafen the mic generously for the whole operation (length-proportional),
     // and re-extend it after every sentence is queued (below) so a long reply
     // never re-exposes the mic mid-playback.
@@ -811,6 +820,12 @@ pub fn speak_reply(text: &str) {
         .spawn(move || {
             let mut played = 0usize;
             for sent in &sentences {
+                // A "stop" was pressed: silence what's playing (our own
+                // thread-local stream) and drop the rest of the reply.
+                if crate::record::speak_stop_requested() {
+                    crate::record::stop_playback();
+                    break;
+                }
                 match synth_one(sent) {
                     Ok(a) => {
                         let s16le = voice::f32_to_s16le(&a.samples);
@@ -845,6 +860,12 @@ pub fn speak_reply(text: &str) {
             let deadline = std::time::Instant::now()
                 + std::time::Duration::from_secs(5 * 60);
             loop {
+                // Stop requested: silence immediately instead of waiting out
+                // the queue (which could be minutes).
+                if crate::record::speak_stop_requested() {
+                    crate::record::stop_playback();
+                    break;
+                }
                 let rem = crate::record::remaining_ms();
                 if rem == 0 || std::time::Instant::now() >= deadline {
                     break;

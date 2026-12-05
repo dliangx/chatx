@@ -1203,7 +1203,14 @@ pub fn run_app() {
             move || voice_loop::start()
         });
         ui.global::<AiAssistantState>().on_voice_finish({
-            move || voice_loop::stop()
+            move || {
+                voice_loop::stop();
+                // Immediately silence the AI's spoken reply (the live voice-loop
+                // flushes its own stream; the typed-reply player notices this
+                // flag on its next check). Without this, the reply keeps
+                // playing for as long as it was already queued.
+                record::request_stop();
+            }
         });
         // ── TTS server process (volume icon: start / stop the separate process) ──
         // `tts_start` blocks up to ~5 s waiting for the server's socket, so it
@@ -1239,7 +1246,14 @@ pub fn run_app() {
             }
         });
         ui.global::<AiAssistantState>().on_tts_finish({
-            move || tts_proc::tts_stop()
+            move || {
+                // Stop the live voice loop (sets its cancelled flag so
+                // `play_paced` bails and flushes the speaker), stop the typed-
+                // reply player, and finally drop the engines.
+                voice_loop::stop();
+                record::request_stop();
+                tts_proc::tts_stop();
+            }
         });
         // Give the voice loop (a non-UI thread) a weak UI handle to surface the
         // transcribed text + persist the user (transcript) turn.
@@ -2651,7 +2665,7 @@ pub fn run_app() {
     {
         let weak = weak.clone();
         ui.global::<ChatSession>().on_stop_play(move || {
-            record::stop_playback();
+            record::request_stop();
             if let Some(ui) = weak.upgrade() {
                 ui.global::<ChatSession>().set_playing_idx(-1);
             }
