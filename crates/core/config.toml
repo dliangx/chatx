@@ -143,67 +143,64 @@ id = "onnx-community/silero-vad"
 
 # ── Voice output (text-to-speech) ────────────────────────────────────────────
 # Matcha (sherpa-onnx), non-autoregressive, ~25× faster than the Kokoro model
-# it replaced. The model dir name is kept as "kokoro-int8" for backward
-# compatibility with already-downloaded files (the Matcha sub-dirs live inside
-# it).
+# it replaced. One bilingual model reads Chinese AND English (two lexicons).
 #
-#   Matcha (under `matcha/` or `matcha_zh_en/` inside the model dir):
-#     model-steps-3.onnx    (acoustic model — required)
-#     vocos-{16,22}khz-univ.onnx  (Vocos vocoder — required)
-#     lexicon.txt, tokens.txt
-#     phone.fst, date.fst, number.fst  (or `*-zh.fst` variants)
-#     dict/                   (jieba — optional, for baker-zh)
+#   Matcha **bilingual zh-en** (reads Chinese AND English), under
+#   `matcha_zh_en/` inside the model dir, plus a shared English lexicon at the
+#   model-dir root:
+#     matcha_zh_en/model-steps-3.onnx   (acoustic model — required)
+#     matcha_zh_en/vocos-16khz-univ.onnx (Vocos vocoder @ 16 kHz — required)
+#     matcha_zh_en/lexicon.txt          (Chinese pinyin lexicon — required)
+#     matcha_zh_en/tokens.txt
+#     matcha_zh_en/{phone,date,number}-zh.fst
+#     lexicon-en-us.txt                 (English `word || phones` lexicon —
+#                                       required for English; the loader joins
+#                                       it to the Chinese one via comma)
 
-[tts.desktop.kokoro-int8]
-id = "csukuangfj/kokoro-int8-multi-lang-v1_0"
+[tts.desktop.matcha-zh-en]
+id = "csukuangfj/matcha-icefall-zh-en"
 
-[tts.desktop.kokoro-int8.files]
-"matcha/model-steps-3.onnx" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/model-steps-3.onnx"
-"matcha/vocos-22khz-univ.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos-22khz-univ.onnx"
-"matcha/lexicon.txt" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/lexicon.txt"
-"matcha/tokens.txt" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/tokens.txt"
-"matcha/phone.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/phone.fst"
-"matcha/date.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/date.fst"
-"matcha/number.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/number.fst"
-"matcha/dict/pos_dict" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/pos_dict"
-"matcha/dict/hmm_model.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/hmm_model.utf8"
-"matcha/dict/idf.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/idf.utf8"
-"matcha/dict/jieba.dict.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/jieba.dict.utf8"
-"matcha/dict/stop_words.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/stop_words.utf8"
-"matcha/dict/user.dict.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/user.dict.utf8"
+[tts.desktop.matcha-zh-en.files]
+"matcha_zh_en/model-steps-3.onnx" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-en/resolve/main/model-steps-3.onnx"
+"matcha_zh_en/vocos-16khz-univ.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos-16khz-univ.onnx"
+"matcha_zh_en/lexicon.txt" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-en/resolve/main/lexicon.txt"
+"matcha_zh_en/tokens.txt" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-en/resolve/main/tokens.txt"
+"matcha_zh_en/phone-zh.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-en/resolve/main/phone-zh.fst"
+"matcha_zh_en/date-zh.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-en/resolve/main/date-zh.fst"
+"matcha_zh_en/number-zh.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-en/resolve/main/number-zh.fst"
+"lexicon-en-us.txt" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/lexicon-en-us.txt"
+"matcha_en/model-steps-3.onnx" = "https://hf-mirror.com/csukuangfj/matcha-icefall-en_US-ljspeech/resolve/main/model-steps-3.onnx"
+"matcha_en/tokens.txt" = "https://hf-mirror.com/csukuangfj/matcha-icefall-en_US-ljspeech/resolve/main/tokens.txt"
+"matcha_en/vocos-22khz-univ.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos-22khz-univ.onnx"
 
-[tts.ios.kokoro-int8]
-id = "csukuangfj/kokoro-int8-multi-lang-v1_0"
+[tts.ios.matcha-zh-en]
+id = "csukuangfj/matcha-icefall-zh-en"
 
-[tts.ios.kokoro-int8.files]
-"matcha/model-steps-3.onnx" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/model-steps-3.onnx"
-"matcha/vocos-22khz-univ.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos-22khz-univ.onnx"
-"matcha/lexicon.txt" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/lexicon.txt"
-"matcha/tokens.txt" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/tokens.txt"
-"matcha/phone.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/phone.fst"
-"matcha/date.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/date.fst"
-"matcha/number.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/number.fst"
-"matcha/dict/pos_dict" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/pos_dict"
-"matcha/dict/hmm_model.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/hmm_model.utf8"
-"matcha/dict/idf.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/idf.utf8"
-"matcha/dict/jieba.dict.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/jieba.dict.utf8"
-"matcha/dict/stop_words.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/stop_words.utf8"
-"matcha/dict/user.dict.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/user.dict.utf8"
+[tts.ios.matcha-zh-en.files]
+"matcha_zh_en/model-steps-3.onnx" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-en/resolve/main/model-steps-3.onnx"
+"matcha_zh_en/vocos-16khz-univ.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos-16khz-univ.onnx"
+"matcha_zh_en/lexicon.txt" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-en/resolve/main/lexicon.txt"
+"matcha_zh_en/tokens.txt" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-en/resolve/main/tokens.txt"
+"matcha_zh_en/phone-zh.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-en/resolve/main/phone-zh.fst"
+"matcha_zh_en/date-zh.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-en/resolve/main/date-zh.fst"
+"matcha_zh_en/number-zh.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-en/resolve/main/number-zh.fst"
+"lexicon-en-us.txt" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/lexicon-en-us.txt"
+"matcha_en/model-steps-3.onnx" = "https://hf-mirror.com/csukuangfj/matcha-icefall-en_US-ljspeech/resolve/main/model-steps-3.onnx"
+"matcha_en/tokens.txt" = "https://hf-mirror.com/csukuangfj/matcha-icefall-en_US-ljspeech/resolve/main/tokens.txt"
+"matcha_en/vocos-22khz-univ.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos-22khz-univ.onnx"
 
-[tts.android.kokoro-int8]
-id = "csukuangfj/kokoro-int8-multi-lang-v1_0"
+[tts.android.matcha-zh-en]
+id = "csukuangfj/matcha-icefall-zh-en"
 
-[tts.android.kokoro-int8.files]
-"matcha/model-steps-3.onnx" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/model-steps-3.onnx"
-"matcha/vocos-22khz-univ.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos-22khz-univ.onnx"
-"matcha/lexicon.txt" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/lexicon.txt"
-"matcha/tokens.txt" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/tokens.txt"
-"matcha/phone.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/phone.fst"
-"matcha/date.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/date.fst"
-"matcha/number.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/number.fst"
-"matcha/dict/pos_dict" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/pos_dict"
-"matcha/dict/hmm_model.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/hmm_model.utf8"
-"matcha/dict/idf.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/idf.utf8"
-"matcha/dict/jieba.dict.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/jieba.dict.utf8"
-"matcha/dict/stop_words.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/stop_words.utf8"
-"matcha/dict/user.dict.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/user.dict.utf8"
+[tts.android.matcha-zh-en.files]
+"matcha_zh_en/model-steps-3.onnx" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-en/resolve/main/model-steps-3.onnx"
+"matcha_zh_en/vocos-16khz-univ.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos-16khz-univ.onnx"
+"matcha_zh_en/lexicon.txt" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-en/resolve/main/lexicon.txt"
+"matcha_zh_en/tokens.txt" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-en/resolve/main/tokens.txt"
+"matcha_zh_en/phone-zh.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-en/resolve/main/phone-zh.fst"
+"matcha_zh_en/date-zh.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-en/resolve/main/date-zh.fst"
+"matcha_zh_en/number-zh.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-en/resolve/main/number-zh.fst"
+"lexicon-en-us.txt" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/lexicon-en-us.txt"
+"matcha_en/model-steps-3.onnx" = "https://hf-mirror.com/csukuangfj/matcha-icefall-en_US-ljspeech/resolve/main/model-steps-3.onnx"
+"matcha_en/tokens.txt" = "https://hf-mirror.com/csukuangfj/matcha-icefall-en_US-ljspeech/resolve/main/tokens.txt"
+"matcha_en/vocos-22khz-univ.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos-22khz-univ.onnx"

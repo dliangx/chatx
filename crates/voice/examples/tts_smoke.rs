@@ -11,7 +11,7 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-            PathBuf::from(home).join(".cache/adk-audio/models/csukuangfj--kokoro-int8-multi-lang-v1_0/matcha_zh_en")
+            PathBuf::from(home).join(".cache/adk-audio/models/csukuangfj--matcha-icefall-zh-en/matcha_zh_en")
         });
     eprintln!("== Matcha dir: {}", dir.display());
 

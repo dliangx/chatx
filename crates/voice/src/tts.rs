@@ -90,12 +90,42 @@ impl MatchaTts {
         let has_dict = has("dict");
         let dict_dir = if has_dict { Some(f("dict")) } else { None };
 
+        // Collect every lexicon that exists, in the model dir and its parent
+        // (the app keeps the shared English lexicon one level up). v2.0.3's
+        // `InitLexicon` splits the `lexicon` field on ',' and loads each file,
+        // so passing a comma-joined list loads Chinese (space-format pinyin →
+        // `lexicon_str_`) and English (`word || IPA phones` → `lexicon_`) into
+        // one model; `TokenizeFromLexiconStr` then serves CJK from the pinyin
+        // map and English words from the IPA map.
+        let mut lexicons: Vec<String> = Vec::new();
+        let add_lex = |out: &mut Vec<String>, d: &Path| {
+            for name in ["lexicon.txt", "lexicon-en-us.txt"] {
+                let p = d.join(name);
+                let s = p.to_string_lossy().into_owned();
+                if p.exists() && !out.iter().any(|x| x == &s) {
+                    out.push(s);
+                }
+            }
+        };
+        add_lex(&mut lexicons, dir);
+        if let Some(parent) = dir.parent() {
+            add_lex(&mut lexicons, parent);
+        }
+        let lexicon = if lexicons.is_empty() {
+            return Err(Error::Model(format!(
+                "no lexicon.txt (or lexicon-en-us.txt) found in {} or its parent",
+                dir.display()
+            )));
+        } else {
+            lexicons.join(",")
+        };
+
         let cfg = sherpa_onnx::OfflineTtsConfig {
             model: sherpa_onnx::OfflineTtsModelConfig {
                 matcha: sherpa_onnx::OfflineTtsMatchaModelConfig {
                     acoustic_model: Some(f("model-steps-3.onnx")),
                     vocoder: Some(vocoder.clone()),
-                    lexicon: Some(f("lexicon.txt")),
+                    lexicon: Some(lexicon.clone()),
                     tokens: Some(f("tokens.txt")),
                     dict_dir,
                     noise_scale: 0.667,
@@ -111,10 +141,11 @@ impl MatchaTts {
         };
 
         tracing::info!(
-            "[tts] loading Matcha TTS from {} (vocoder={}, {} rule FST, dict={})",
+            "[tts] loading Matcha TTS from {} (vocoder={}, {} rule FST, {} lexicon, dict={})",
             dir.display(),
             vocoder,
             rule_fsts.len(),
+            lexicons.len(),
             if has_dict { "jieba" } else { "none" }
         );
         let tts = sherpa_onnx::OfflineTts::create(&cfg)
