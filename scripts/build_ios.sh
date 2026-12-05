@@ -154,7 +154,13 @@ EOF
   exit 1
 fi
 
-# 3. Build via xcodebuild, reusing the same CARGO_TARGET_DIR so M1's cached
+# 3. Prefetch the sherpa-onnx iOS archive (one xcframework serves device +
+#    simulator). Must be present in SHERPA_ONNX_ARCHIVE_DIR before cargo runs,
+#    or sherpa-onnx-sys's build.rs aborts the whole build.
+. "$ROOT/scripts/lib/sherpa_prefetch.sh"
+sherpa_prefetch ios aarch64
+
+# 4. Build via xcodebuild, reusing the same CARGO_TARGET_DIR so M1's cached
 #    skia/slint/winit artifacts apply (no 30-min rebuild on every invocation).
 #    This is the critical link that makes M4e iteration fast.
 BUILD_SETTINGS=(CARGO_TARGET_DIR="${ROOT}/target")

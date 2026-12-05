@@ -44,7 +44,13 @@ AAPT2="$BT/aapt2"
 ZIPALIGN="$BT/zipalign"
 APKSIGNER="$BT/apksigner"
 
-
+# ── 1b. Pre-fetch the sherpa-onnx Android prebuilt archive ───────────────────
+# chatx-voice links sherpa-onnx-sys; its build.rs requires the Android archive
+# in SHERPA_ONNX_ARCHIVE_DIR and errors if it's missing (no fallback download).
+# Fetch it up-front via the gh-proxy mirror, using parallel byte-slice
+# downloads (see scripts/lib/sherpa_prefetch.sh). No-op when already present.
+. "$ROOT/scripts/lib/sherpa_prefetch.sh"
+sherpa_prefetch android aarch64 || exit 1
 
 echo "──────── chatx Android packaging ($MODE) ────────"
 

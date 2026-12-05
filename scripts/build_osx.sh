@@ -68,6 +68,11 @@ if [ "$CLEAN" -eq 1 ]; then
   rm -rf "$ROOT/target/$TARGET"
 fi
 
+# ── 1b. prefetch sherpa-onnx (voice STT/TTS) static lib for this arch ──────
+OSX_ARCH="${TARGET%%-*}"
+. "$ROOT/scripts/lib/sherpa_prefetch.sh"
+sherpa_prefetch macos "$OSX_ARCH" || exit 1
+
 # ── 2. cargo build ──────────────────────────────────────────────────────────
 if [ -n "$RELEASE" ]; then
   echo "==> cargo build -p chatx --target $TARGET --release"

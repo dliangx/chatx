@@ -110,6 +110,97 @@ if ($Clean) {
     if (Test-Path $td) { Remove-Item -Recurse -Force $td }
 }
 
+# ── prefetch sherpa-onnx (voice STT/TTS) prebuilt archive ─────────────────────
+# chatx-voice links sherpa-onnx-sys; its build.rs requires the matching prebuilt
+# archive in SHERPA_ONNX_ARCHIVE_DIR and ERRORS if it is missing (no fallback
+# download). Fetch it up-front via the gh-proxy mirror, in parallel byte-slices
+# (same strategy as the in-app model downloader in apps/chat/src/models.rs).
+# Idempotent: skipped when the archive is already present.
+$SherpaVer = $null
+$LockPath = Join-Path $Root "Cargo.lock"
+if (Test-Path $LockPath) {
+    $LockLines = Get-Content $LockPath
+    for ($i = 0; $i -lt $LockLines.Count; $i++) {
+        if ($LockLines[$i] -match '^name = "sherpa-onnx-sys"') {
+            if (($i + 1) -lt $LockLines.Count -and $LockLines[$i + 1] -match '^version = "([^"]+)"') {
+                $SherpaVer = $Matches[1]
+            }
+            break
+        }
+    }
+}
+if (-not $SherpaVer) { $SherpaVer = "2.0.3" }
+$SherpaDir = $null
+$CfgPath = Join-Path $Root ".cargo\config.toml"
+if (Test-Path $CfgPath) {
+    $CfgMatch = Select-String -Path $CfgPath -Pattern 'SHERPA_ONNX_ARCHIVE_DIR\s*=\s*"(.*)"'
+    if ($CfgMatch -and $CfgMatch.Matches.Count -gt 0) { $SherpaDir = $CfgMatch.Matches[0].Groups[1].Value }
+}
+if (-not $SherpaDir) { $SherpaDir = Join-Path $HOME "Downloads" }
+$SherpaName = "sherpa-onnx-v$SherpaVer-win-x64-static-MT-Release-lib.tar.bz2"
+$SherpaUrl  = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/v$SherpaVer/$SherpaName"
+$SherpaPath = Join-Path $SherpaDir $SherpaName
+if (Test-Path $SherpaPath) {
+    Ok "sherpa-onnx archive present: $SherpaPath"
+} else {
+    New-Item -ItemType Directory -Force -Path $SherpaDir | Out-Null
+    Say "downloading $SherpaName (8-way parallel, via gh-proxy) -> $SherpaDir"
+    $Total = $null
+    try {
+        $Head = curl.exe -sIL --max-time 30 $SherpaUrl 2>$null
+        $Cl = $Head | Select-String -Pattern '(?i)^(content-length):\s*(\d+)' | Select-Object -First 1
+        if ($Cl -and $Cl.Matches.Count -gt 0) { $Total = [int64]$Cl.Matches[0].Groups[2].Value }
+    } catch { $Total = $null }
+    if (-not $Total) {
+        Say "(HEAD failed; single-stream fallback)"
+        curl.exe -fL --retry 3 --retry-delay 2 -o $SherpaPath $SherpaUrl
+        if ($LASTEXITCODE -ne 0) { Remove-Item $SherpaPath -ErrorAction SilentlyContinue; Err "sherpa-onnx archive download failed: $SherpaName" }
+    } else {
+        $NSlices = 8
+        $Chunk = [math]::Ceiling([double]$Total / $NSlices)
+        $Work = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Force -Path $Work | Out-Null
+        $Jobs = @()
+        for ($i = 0; $i -lt $NSlices; $i++) {
+            $Start = [int64]$i * $Chunk
+            $End = [int64]($i + 1) * $Chunk - 1
+            if ($End -ge $Total) { $End = $Total - 1 }
+            $Jobs += Start-Job -ScriptBlock {
+                param($u, $s, $e, $out)
+                for ($a = 1; $a -le 5; $a++) {
+                    if (curl.exe -fsSL -r "$s-$e" -o $out $u) { return 0 }
+                    Start-Sleep -Seconds ($a * 2)
+                }
+                return 1
+            } -ArgumentList $SherpaUrl, $Start, $End, (Join-Path $Work "slice_$i")
+        }
+        $AllOk = $true
+        foreach ($J in $Jobs) {
+            $R = ($J | Wait-Job | Receive-Job)
+            if ($R -ne 0) { $AllOk = $false }
+        }
+        Remove-Job $Jobs -Force -ErrorAction SilentlyContinue
+        if (-not $AllOk) {
+            Remove-Item $Work -Recurse -Force -ErrorAction SilentlyContinue
+            Err "sherpa-onnx parallel download failed (a slice failed after 5 tries)"
+        }
+        $Stream = [System.IO.File]::Create($SherpaPath)
+        for ($i = 0; $i -lt $NSlices; $i++) {
+            $Slice = Join-Path $Work "slice_$i"
+            $Bytes = [System.IO.File]::ReadAllBytes($Slice)
+            $Stream.Write($Bytes, 0, $Bytes.Length)
+        }
+        $Stream.Close()
+        $Got = (Get-Item $SherpaPath).Length
+        Remove-Item $Work -Recurse -Force -ErrorAction SilentlyContinue
+        if ($Got -ne $Total) {
+            Remove-Item $SherpaPath -ErrorAction SilentlyContinue
+            Err ("size mismatch: got " + $Got + ", want " + $Total)
+        }
+    }
+    Ok ("{0}  ({1} MB)" -f $SherpaPath, [math]::Round((Get-Item $SherpaPath).Length / 1MB, 1))
+}
+
 # ── cargo build ────────────────────────────────────────────────────────────────
 if ($Release) {
     Say "cargo build -p chatx --target $Target --release"

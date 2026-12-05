@@ -24,7 +24,12 @@ pub struct ModelEntry {
 /// user-editable, so we constrain it: models are multi-gigabyte binaries that
 /// later run on-device, and an arbitrary host is a man-in-the-middle /
 /// supply-chain vector. Restrict to the Ollama registry over TLS.
-const ALLOWED_MODEL_HOSTS: &[&str] = &["registry.ollama.ai", "hf-mirror.com", "huggingface.co", "gh-proxy.com"];
+const ALLOWED_MODEL_HOSTS: &[&str] = &[
+    "registry.ollama.ai",
+    "hf-mirror.com",
+    "huggingface.co",
+    "gh-proxy.com",
+];
 
 /// True when `url` is a well-formed, allowed model download URL:
 ///   * `https` only
@@ -149,8 +154,10 @@ pub struct VoiceModel {
 /// loader reads them from the same place — so a model downloaded by the app is
 /// seen as "already cached" and never re-fetched from HuggingFace.
 pub fn adk_audio_cache_dir() -> PathBuf {
-    let home = std::env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("."));
-    home.join(".cache").join("adk-audio").join("models")
+    let home = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    home.join(".chatx").join("default").join("models")
 }
 
 /// The on-disk cache directory for one voice model, derived from its
@@ -314,10 +321,8 @@ id = "onnx-community/whisper-small"
     fn model_dir_matches_adk_audio_slug() {
         // adk-audio caches at $HOME/.cache/adk-audio/models/<org>--<repo>.
         let dir = adk_audio_model_dir("onnx-community/whisper-small");
-        let expected = PathBuf::from(
-            std::env::var("HOME").unwrap_or_else(|_| ".".into()),
-        )
-        .join(".cache/adk-audio/models/onnx-community--whisper-small");
+        let expected = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
+            .join(".cache/adk-audio/models/onnx-community--whisper-small");
         assert_eq!(dir, expected);
     }
 }

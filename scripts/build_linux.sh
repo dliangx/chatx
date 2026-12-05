@@ -150,6 +150,13 @@ if [ "$CLEAN" -eq 1 ]; then
   rm -rf "$ROOT/target/$TARGET"
 fi
 
+# ── prefetch sherpa-onnx (voice STT/TTS) for this target ────────────────────
+# chatx-voice links sherpa-onnx-sys, whose build.rs needs the matching static
+# lib in SHERPA_ONNX_ARCHIVE_DIR; it aborts the build if it's missing.
+LINUX_ARCH="${TARGET%%-*}"
+. "$ROOT/scripts/lib/sherpa_prefetch.sh"
+sherpa_prefetch linux "$LINUX_ARCH" || exit 1
+
 # ── build ───────────────────────────────────────────────────────────────────
 if [ -n "$RELEASE" ]; then
   echo "==> cargo build -p chatx --target $TARGET --release"
