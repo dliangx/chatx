@@ -84,13 +84,18 @@ sherpa_archive_name() {
 # pipefail`. Returns non-zero (and the caller should abort) on failure.
 sherpa_prefetch() {
   local target_os="$1" target_arch="$2"
-  local ver dir name url path total
+  local ver dir name url path total root
+  # Resolve the repo root from this file's own location (scripts/lib/..) so the
+  # lookups below are absolute — callers may have `cd`'d elsewhere (e.g. the
+  # iOS script moves into apps/platform/ios before building).
+  root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." 2>/dev/null && pwd)"
+  root="${root:-$(pwd)}"
   # Cargo.lock has a single sherpa-onnx-sys entry, so no `head` needed (which
   # can SIGPIPE a producer under `set -o pipefail`).
-  ver="$(grep -A1 '^name = "sherpa-onnx-sys"' Cargo.lock 2>/dev/null \
+  ver="$(grep -A1 '^name = "sherpa-onnx-sys"' "$root/Cargo.lock" 2>/dev/null \
       | grep '^version' | sed -E 's/.*"(.*)".*/\1/')"
   ver="${ver:-2.0.3}"
-  dir="$(grep -E '^[[:space:]]*SHERPA_ONNX_ARCHIVE_DIR' .cargo/config.toml 2>/dev/null \
+  dir="$(grep -E '^[[:space:]]*SHERPA_ONNX_ARCHIVE_DIR' "$root/.cargo/config.toml" 2>/dev/null \
       | sed -E 's/.*"(.*)".*/\1/' | tail -n1)"
   dir="${dir:-$HOME/Downloads}"
   name="$(sherpa_archive_name "$target_os" "$target_arch" "$ver")" || {
