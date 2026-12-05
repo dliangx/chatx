@@ -2895,8 +2895,7 @@ pub fn run_app() {
     ui.run().expect("window run failed");
 
     ai::shutdown();
-    // Kill the separate TTS server process (if still running) so no orphan
-    // Kokoro engine lingers after the app exits.
+    // Drop the shared TTS engine so no orphan engine lingers after the app exits.
     tts_proc::tts_stop();
 }
 

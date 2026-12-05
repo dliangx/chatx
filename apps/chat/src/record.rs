@@ -312,6 +312,22 @@ pub fn is_playing() -> bool {
     PLAYING.load(Ordering::Relaxed)
 }
 
+/// Milliseconds of audio still queued for playback on *this* thread's speaker
+/// stream (`0` when the queue has drained or no stream is active). Read from the
+/// thread-local [`P_AUDIO`] that [`play`] writes to, so it must be called from
+/// the same thread that queued the audio. Used by `speak_reply` to wait for the
+/// tail of a reply to actually finish playing instead of guessing with a sleep
+/// (which used to under-sleep and truncate the reply).
+pub fn remaining_ms() -> u64 {
+    P_AUDIO.with(|cell| {
+        let slot = cell.borrow();
+        match slot.as_ref() {
+            Some(a) => (a.remaining_time() * 1000.0) as u64,
+            None => 0,
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

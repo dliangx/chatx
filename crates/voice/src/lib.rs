@@ -6,7 +6,7 @@
 //! | Role | Feature | Crate            | Model                                        |
 //! |------|---------|------------------|----------------------------------------------|
 //! | STT  | `stt`   | `sherpa-onnx`    | Qwen3-ASR int8 (ONNX)                        |
-//! | TTS  | `tts`   | `sherpa-onnx`    | Kokoro int8 zh+en (non-autoregressive)       |
+//! | TTS  | `tts`   | `sherpa-onnx`    | Matcha (non-autoregressive)                  |
 //! | VAD  | `vad`   | `extract-speech` | Silero VAD (1.2 MB, CPU)                     |
 //!
 //! **Local-first**: all inference runs on-device so speech never leaves the

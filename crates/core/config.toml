@@ -142,46 +142,68 @@ id = "onnx-community/silero-vad"
 "model.onnx" = "https://hf-mirror.com/onnx-community/silero-vad/resolve/ddc9a7e80d6758f6fc795a1e8a04b798eb929d3a/onnx/model.onnx"
 
 # ── Voice output (text-to-speech) ────────────────────────────────────────────
-# Kokoro multilingual (zh+en) int8 TTS, loaded by the `voice` crate through
-# sherpa-onnx (`OfflineTts` / Kokoro config). All files are read from the
-# model directory root:
-#     model.int8.onnx   (acoustic model, int8-quantized ONNX — required)
-#     voices.bin        (speaker embeddings — required)
-#     tokens.txt        (token vocabulary — required)
-#     lexicon-us-en.txt (English grapheme→phoneme lexicon — required)
-#     lexicon-zh.txt    (Chinese grapheme→phoneme lexicon — required)
+# Matcha (sherpa-onnx), non-autoregressive, ~25× faster than the Kokoro model
+# it replaced. The model dir name is kept as "kokoro-int8" for backward
+# compatibility with already-downloaded files (the Matcha sub-dirs live inside
+# it).
 #
-# Non-autoregressive, single-file (no separate vocoder / g2p frontend), so it
-# is much faster than the previous Qwen3-TTS. Kokoro multi-lang v1_0 ~ 157 MB.
-# `csukuangfj/kokoro-int8-multi-lang-v1_0` (the int8 build; the release
-# tarball only ships the fp32 model.onnx, hence the HF int8 repo).
+#   Matcha (under `matcha/` or `matcha_zh_en/` inside the model dir):
+#     model-steps-3.onnx    (acoustic model — required)
+#     vocos-{16,22}khz-univ.onnx  (Vocos vocoder — required)
+#     lexicon.txt, tokens.txt
+#     phone.fst, date.fst, number.fst  (or `*-zh.fst` variants)
+#     dict/                   (jieba — optional, for baker-zh)
 
 [tts.desktop.kokoro-int8]
 id = "csukuangfj/kokoro-int8-multi-lang-v1_0"
 
 [tts.desktop.kokoro-int8.files]
-"model.int8.onnx" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/model.int8.onnx"
-"voices.bin" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/voices.bin"
-"tokens.txt" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/tokens.txt"
-"lexicon-us-en.txt" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/lexicon-us-en.txt"
-"lexicon-zh.txt" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/lexicon-zh.txt"
+"matcha/model-steps-3.onnx" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/model-steps-3.onnx"
+"matcha/vocos-22khz-univ.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos-22khz-univ.onnx"
+"matcha/lexicon.txt" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/lexicon.txt"
+"matcha/tokens.txt" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/tokens.txt"
+"matcha/phone.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/phone.fst"
+"matcha/date.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/date.fst"
+"matcha/number.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/number.fst"
+"matcha/dict/pos_dict" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/pos_dict"
+"matcha/dict/hmm_model.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/hmm_model.utf8"
+"matcha/dict/idf.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/idf.utf8"
+"matcha/dict/jieba.dict.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/jieba.dict.utf8"
+"matcha/dict/stop_words.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/stop_words.utf8"
+"matcha/dict/user.dict.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/user.dict.utf8"
 
 [tts.ios.kokoro-int8]
 id = "csukuangfj/kokoro-int8-multi-lang-v1_0"
 
 [tts.ios.kokoro-int8.files]
-"model.int8.onnx" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/model.int8.onnx"
-"voices.bin" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/voices.bin"
-"tokens.txt" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/tokens.txt"
-"lexicon-us-en.txt" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/lexicon-us-en.txt"
-"lexicon-zh.txt" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/lexicon-zh.txt"
+"matcha/model-steps-3.onnx" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/model-steps-3.onnx"
+"matcha/vocos-22khz-univ.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos-22khz-univ.onnx"
+"matcha/lexicon.txt" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/lexicon.txt"
+"matcha/tokens.txt" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/tokens.txt"
+"matcha/phone.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/phone.fst"
+"matcha/date.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/date.fst"
+"matcha/number.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/number.fst"
+"matcha/dict/pos_dict" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/pos_dict"
+"matcha/dict/hmm_model.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/hmm_model.utf8"
+"matcha/dict/idf.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/idf.utf8"
+"matcha/dict/jieba.dict.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/jieba.dict.utf8"
+"matcha/dict/stop_words.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/stop_words.utf8"
+"matcha/dict/user.dict.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/user.dict.utf8"
 
 [tts.android.kokoro-int8]
 id = "csukuangfj/kokoro-int8-multi-lang-v1_0"
 
 [tts.android.kokoro-int8.files]
-"model.int8.onnx" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/model.int8.onnx"
-"voices.bin" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/voices.bin"
-"tokens.txt" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/tokens.txt"
-"lexicon-us-en.txt" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/lexicon-us-en.txt"
-"lexicon-zh.txt" = "https://hf-mirror.com/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/lexicon-zh.txt"
+"matcha/model-steps-3.onnx" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/model-steps-3.onnx"
+"matcha/vocos-22khz-univ.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos-22khz-univ.onnx"
+"matcha/lexicon.txt" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/lexicon.txt"
+"matcha/tokens.txt" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/tokens.txt"
+"matcha/phone.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/phone.fst"
+"matcha/date.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/date.fst"
+"matcha/number.fst" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/number.fst"
+"matcha/dict/pos_dict" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/pos_dict"
+"matcha/dict/hmm_model.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/hmm_model.utf8"
+"matcha/dict/idf.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/idf.utf8"
+"matcha/dict/jieba.dict.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/jieba.dict.utf8"
+"matcha/dict/stop_words.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/stop_words.utf8"
+"matcha/dict/user.dict.utf8" = "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/dict/user.dict.utf8"

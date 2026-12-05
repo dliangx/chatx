@@ -1,39 +1,23 @@
-//! Kokoro multilingual (zh+en) int8 text-to-speech backend, via sherpa-onnx.
+//! Matcha text-to-speech backend (sherpa-onnx).
 //!
-//! Enabled with the `tts` feature. Loads a **Kokoro int8** model (a single
-//! VITS-family acoustic model, no separate vocoder or g2p frontend — text in,
-//! waveform out) and synthesizes non-autoregressively, which is far faster
-//! than the previous autoregressive Qwen3-TTS.
+//! Enabled with the `tts` feature. Matcha is a **non-autoregressive** two-stage
+//! TTS: an acoustic model produces a mel spectrogram, then a Vocos vocoder
+//! renders the waveform. This is ~25× faster than the autoregressive Kokoro
+//! model it replaced.
 //!
 //! `sherpa-onnx` links against prebuilt sherpa-onnx / onnxruntime binaries, so
-//! no C/C++ source build is needed on the host. The engine is `Send + Sync`;
-//! the voice app still owns a single instance on a dedicated thread.
+//! no C/C++ source build is needed. The engine is `Send + Sync`.
 //!
-//! Input: arbitrary text (Chinese, English, or mixed — the bundled lexicons
-//! handle both in one call). Output: linear f32 audio at the engine's sample
-//! rate (Kokoro ships 24 kHz).
+//! Two known single-speaker builds (both female):
+//!   * **baker-zh** (`matcha-icefall-zh-baker`) — 22.05 kHz, jieba `dict/`
+//!   * **zh-en** (`matcha-icefall-zh-en`) — 16 kHz, lexicon-only front-end
 //!
-//! The model directory (resolved by the app from its download catalog) must
-//! contain:
-//!   `model.int8.onnx`, `voices.bin`, `tokens.txt`,
-//!   `lexicon-us-en.txt`, `lexicon-zh.txt`.
-//!
-//! Speaker selection: the voice is chosen from the app's language setting —
-//! a Chinese code routes to a Mandarin voice (`zm_yunjian`, sid 49), otherwise
-//! an English voice (`af_alloy`, sid 0). See [`KokoroTts::with_language`].
+//! The loader auto-detects the layout (vocoder rate, FST names, dict presence).
 
 use std::path::Path;
 
 use crate::{Error, Result, SynthAudio, Tts};
 
-/// Kokoro multi-lang ships 54 voices; `sid` is a 0-based index into
-/// `voices.bin` in file order. The voice set is a mix of English (af_/am_/
-/// bf_/bm_/ef_/em_/ff_/if_) and Chinese (zf_/zm_) voices. We pick a
-/// language-appropriate speaker:
-///   * sid 0  = `af_alloy` (American English, female)
-///   * sid 49 = `zm_yunjian` (Mandarin Chinese, male)
-const SID_ENGLISH: i32 = 0;
-const SID_CHINESE: i32 = 49;
 /// Synthesis speed multiplier (1.0 = natural pace).
 const DEFAULT_SPEED: f32 = 1.0;
 
@@ -44,24 +28,7 @@ fn ignore_progress(_samples: &[f32], _progress: f32) -> bool {
     true
 }
 
-/// Map a language code to the matching speaker index. Any Chinese code
-/// (`"zh"`, `"zh_CN"`, `"zh-CN"`, `"zh-cn"`) selects the Mandarin voice;
-/// everything else (including an empty / unknown code) falls back to English,
-/// matching the app's "no language → English" convention.
-fn speaker_for_lang(lang: &str) -> i32 {
-    let l = lang.trim().to_ascii_lowercase();
-    if l == "zh" || l == "zh_cn" || l == "zh-cn" || l.starts_with("zh") {
-        SID_CHINESE
-    } else {
-        SID_ENGLISH
-    }
-}
-
-/// Intra-op thread count for the onnxruntime session. Kokoro is a
-/// non-autoregressive VITS model, so a single sentence's forward pass benefits
-/// from parallelizing its ops across cores. Use all available parallelism but
-/// cap it (diminishing returns past a handful of threads, and we don't want to
-/// oversubscribe a many-core box); never go below 1.
+/// Intra-op thread count for the onnxruntime session.
 fn resolve_num_threads() -> i32 {
     let avail = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -69,104 +36,125 @@ fn resolve_num_threads() -> i32 {
     (avail.min(8).max(1)) as i32
 }
 
-pub struct KokoroTts {
+/// Matcha Chinese/bilingual text-to-speech backend, via sherpa-onnx.
+///
+/// `model_dir` must contain:
+///   `model-steps-3.onnx`   (acoustic model — required)
+///   `vocos-16khz-univ.onnx` or `vocos-22khz-univ.onnx` (vocoder — required)
+///   `lexicon.txt`, `tokens.txt`
+///   `phone.fst`, `date.fst`, `number.fst` (or `*-zh.fst` variants)
+///   `dict/` (jieba — optional, for baker-zh)
+pub struct MatchaTts {
     tts: sherpa_onnx::OfflineTts,
-    /// The speaker index, derived from the language code at construction time
-    /// (see [`KokoroTts::with_language`]).
-    sid: i32,
 }
 
-impl KokoroTts {
-    /// Load the Kokoro int8 model from `model_dir` for a specific language
-    /// code (`"zh"` / `"zh_CN"` / `"en"` / …). A Chinese code selects the
-    /// Mandarin voice; anything else (including an empty / unknown code)
-    /// selects English. The speaker is fixed for the engine's lifetime.
-    pub fn with_language(model_dir: impl AsRef<Path>, lang: &str) -> Result<Self> {
-        let sid = speaker_for_lang(lang);
+impl MatchaTts {
+    /// Load a Matcha model from `model_dir`, auto-detecting the layout
+    /// (baker-zh vs zh-en) by which files exist on disk.
+    pub fn load(model_dir: impl AsRef<Path>) -> Result<Self> {
         let dir = model_dir.as_ref();
-        let model = dir.join("model.int8.onnx");
-        let voices = dir.join("voices.bin");
-        let tokens = dir.join("tokens.txt");
-        // Two lexicons (English + Chinese) joined with a comma, exactly as the
-        // sherpa-onnx `kokoro_tts_zh_en_lexicon` reference does.
-        let lexicon = format!(
-            "{},{}",
-            dir.join("lexicon-us-en.txt").display(),
-            dir.join("lexicon-zh.txt").display()
-        );
+        let has = |p: &str| dir.join(p).exists();
+        let f = |p: &str| dir.join(p).to_string_lossy().into_owned();
 
-        tracing::info!(
-            "[tts] loading Kokoro int8 TTS from {} (lang={lang}, sid={sid})",
-            dir.display()
-        );
-        let kokoro_cfg = sherpa_onnx::OfflineTtsKokoroModelConfig {
-            model: Some(model.to_string_lossy().into_owned()),
-            voices: Some(voices.to_string_lossy().into_owned()),
-            tokens: Some(tokens.to_string_lossy().into_owned()),
-            lexicon: Some(lexicon),
-            ..Default::default()
-        };
-        let num_threads = resolve_num_threads();
+        if !has("model-steps-3.onnx") {
+            return Err(Error::Model(format!(
+                "Matcha acoustic model not found in {}",
+                dir.display()
+            )));
+        }
 
-        // CPU only. CoreML (the Apple GPU/ANE EP) was tried first but is
-        // UNRELIABLE for Kokoro: it is faster on some short sentences but
-        // slower on others, can fail outright mid-sentence ("Kokoro generate
-        // failed"), and produced pathological runtimes on long input (126 s for
-        // one ~60-char reply vs. ~15 s on CPU). It offers no dependable win, so
-        // stay on CPU and instead parallelize across cores via `num_threads`.
+        let vocoder = ["vocos-16khz-univ.onnx", "vocos-22khz-univ.onnx"]
+            .iter()
+            .find(|v| has(v))
+            .map(|v| f(v))
+            .ok_or_else(|| {
+                Error::Model(format!(
+                    "no Vocos vocoder in {}",
+                    dir.display()
+                ))
+            })?;
+
+        let mut rule_fsts: Vec<String> = Vec::new();
+        for (ph, da, nu) in [
+            ("phone.fst", "date.fst", "number.fst"),
+            ("phone-zh.fst", "date-zh.fst", "number-zh.fst"),
+        ] {
+            if has(ph) && has(da) && has(nu) {
+                rule_fsts.push(f(ph));
+                rule_fsts.push(f(da));
+                rule_fsts.push(f(nu));
+                break;
+            }
+        }
+
+        let has_dict = has("dict");
+        let dict_dir = if has_dict { Some(f("dict")) } else { None };
+
         let cfg = sherpa_onnx::OfflineTtsConfig {
             model: sherpa_onnx::OfflineTtsModelConfig {
-                kokoro: kokoro_cfg,
-                num_threads,
+                matcha: sherpa_onnx::OfflineTtsMatchaModelConfig {
+                    acoustic_model: Some(f("model-steps-3.onnx")),
+                    vocoder: Some(vocoder.clone()),
+                    lexicon: Some(f("lexicon.txt")),
+                    tokens: Some(f("tokens.txt")),
+                    dict_dir,
+                    noise_scale: 0.667,
+                    length_scale: 1.0,
+                    ..Default::default()
+                },
+                num_threads: resolve_num_threads(),
                 debug: false,
-                provider: Some("cpu".to_string()),
                 ..Default::default()
             },
+            rule_fsts: (!rule_fsts.is_empty()).then(|| rule_fsts.join(",")),
             ..Default::default()
         };
-        let tts = sherpa_onnx::OfflineTts::create(&cfg)
-            .ok_or_else(|| Error::Model("Kokoro TTS create failed (cpu)".to_string()))?;
 
         tracing::info!(
-            "[tts] Kokoro TTS ready (provider=cpu, num_threads={num_threads}): {} Hz, {} speakers",
+            "[tts] loading Matcha TTS from {} (vocoder={}, {} rule FST, dict={})",
+            dir.display(),
+            vocoder,
+            rule_fsts.len(),
+            if has_dict { "jieba" } else { "none" }
+        );
+        let tts = sherpa_onnx::OfflineTts::create(&cfg)
+            .ok_or_else(|| Error::Model("Matcha TTS create failed".to_string()))?;
+        tracing::info!(
+            "[tts] Matcha TTS ready: {} Hz, {} speaker(s)",
             tts.sample_rate(),
             tts.num_speakers()
         );
-        Ok(Self { tts, sid })
+        Ok(Self { tts })
     }
 
-    /// Synthesize `text` into linear f32 audio at the engine's sample rate.
-    /// The speaker is the one fixed at construction (see
-    /// [`KokoroTts::with_language`]).
     pub fn synth(&self, text: &str) -> Result<SynthAudio> {
         let cfg = sherpa_onnx::GenerationConfig {
-            sid: self.sid,
+            sid: 0,
             speed: DEFAULT_SPEED,
             ..Default::default()
         };
         let audio = self
             .tts
             .generate_with_config(text, &cfg, Some(ignore_progress))
-            .ok_or_else(|| Error::Inference("Kokoro generate failed".to_string()))?;
+            .ok_or_else(|| Error::Inference("Matcha generate failed".to_string()))?;
 
         let samples = audio.samples().to_vec();
         if samples.is_empty() {
             return Err(Error::Empty);
         }
-        let rate = (audio.sample_rate().max(1)) as u32;
         Ok(SynthAudio {
             samples,
-            sample_rate: rate,
+            sample_rate: (audio.sample_rate().max(1)) as u32,
         })
     }
 }
 
-impl Tts for KokoroTts {
+impl Tts for MatchaTts {
     fn synthesize(&self, text: &str) -> Result<SynthAudio> {
         self.synth(text)
     }
 
     fn name(&self) -> &str {
-        "Kokoro-int8 (sherpa-onnx)"
+        "Matcha (sherpa-onnx)"
     }
 }

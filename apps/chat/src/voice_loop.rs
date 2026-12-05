@@ -12,7 +12,7 @@
 //! 5. runs a normal assistant turn with the AI actor ([`crate::ai::voice_turn`])
 //!    — streamed to the UI + persisted, exactly like a typed turn — and gets
 //!    the reply;
-//! 6. synthesizes the reply with Kokoro int8 TTS ([`voice::tts::KokoroTts`])
+//! 6. synthesizes the reply with Matcha TTS ([`voice::tts::MatchaTts`])
 //!    and plays it on the speaker.
 //!
 //! Every engine has a mock fallback: with no STT/TTS/VAD model downloaded the
@@ -635,11 +635,11 @@ fn play_paced(
     total_played
 }
 
-/// Reduce LLM markdown/emoji to something Kokoro's g2p frontend can handle.
+/// Reduce LLM markdown/emoji to something the TTS g2p frontend can handle.
 ///
 /// Without this, sentences containing `**bold**`, emoji (👏😊), code fences,
 /// `[links](url)`, or `\n\n` paragraph breaks crash synthesis with
-/// "Kokoro generate failed" — and because `play_paced` bails on the first
+/// "generate failed" — and because `play_paced` bails on the first
 /// failure, the *entire* rest of the reply is lost (the "only the first
 /// sentence plays" bug). We keep only characters that are actually speech-able
 /// (letters/digits — which includes CJK ideographs — plus a small punctuation
@@ -809,21 +809,18 @@ pub fn speak_reply(text: &str) {
     std::thread::Builder::new()
         .name("chatx-tts-typed-reply".into())
         .spawn(move || {
-            let start = std::time::Instant::now();
-            let mut total_ms: u64 = 0;
             let mut played = 0usize;
             for sent in &sentences {
                 match synth_one(sent) {
                     Ok(a) => {
                         let s16le = voice::f32_to_s16le(&a.samples);
                         match crate::record::play(s16le, a.sample_rate, 1) {
-                            Ok(ms) => {
-                                total_ms += ms;
+                            Ok(_) => {
                                 played += 1;
                                 // Keep the mic deafened while this sentence —
                                 // and the tail still queued after it — is
                                 // audible, plus a margin for any further synth.
-                                mute_for(ms.saturating_add(4_000));
+                                mute_for(crate::record::remaining_ms().saturating_add(4_000));
                             }
                             Err(e) => {
                                 tracing::warn!("[voice] speak_reply: playback failed ({e})");
@@ -838,18 +835,26 @@ pub fn speak_reply(text: &str) {
                 }
             }
 
-            // Keep the thread (and its thread-local audio stream) alive until
-            // the queued audio has actually finished playing, so we don't drop
-            // it mid-sentence. `total_ms` is the sum of every clip we queued;
-            // some of it is already playing, so only sleep the remainder.
-            let total = std::time::Duration::from_millis(total_ms);
-            let elapsed = start.elapsed();
-            if elapsed < total {
-                std::thread::sleep(total - elapsed);
+            // Keep this thread (and its thread-local speaker stream) alive until
+            // the queued audio has *actually* drained — otherwise ending the
+            // thread drops the stream and cuts off the tail of the reply. Waiting
+            // on the real queue length (rather than a synth-time-vs-play-time
+            // guess) is what fixes the "reply stops early" bug when synthesis is
+            // slower than real time. Cap the wait so a stuck audio device can't
+            // wedge us forever.
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_secs(5 * 60);
+            loop {
+                let rem = crate::record::remaining_ms();
+                if rem == 0 || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(
+                    rem.min(100).max(1),
+                ));
             }
             tracing::info!(
-                "[voice] speak_reply: typed-reply TTS done ({:.1}s over {} sentence(s), {} played)",
-                total.as_secs_f32(),
+                "[voice] speak_reply: typed-reply TTS done over {} sentence(s), {} played",
                 sentences.len(),
                 played
             );

@@ -6,7 +6,7 @@
 //!
 //! The engine is the **int8-quantized ONNX export** of Qwen3-ASR, loaded
 //! through sherpa-onnx's [`sherpa_onnx::OfflineRecognizer`] with the
-//! `qwen3_asr` model family (the same ONNX runtime the Kokoro TTS backend
+//! `qwen3_asr` model family (the same ONNX runtime the Matcha TTS backend
 //! already uses). This unifies the STT + TTS runtimes and gets us int8
 //! weights for free (the old Candle `qwen3-asr` path loaded bf16 safetensors
 //! and had no quantization knob; on CPU it upcast to fp32).
@@ -56,7 +56,7 @@ impl QwenStt {
             dir.display()
         );
 
-        // CPU only, matching the TTS backend: CoreML was unreliable for Kokoro
+        // CPU only, matching the TTS backend: CoreML was unreliable for the TTS
         // and sherpa-onnx's default ONNX-runtime CPU provider (with
         // `num_threads` parallelism) is the dependable, portable path across
         // Windows / macOS / Linux / iOS / Android.
