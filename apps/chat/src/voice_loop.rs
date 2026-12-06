@@ -366,8 +366,15 @@ fn launcher_run(
     let l_ch = in_ch.clone();
     let l_stop = stop.clone();
 
+    // Give the loop thread a generous stack. It runs the STT finalize
+    // (qwen3-asr streaming) and the CAM++ speaker embedding over the whole
+    // utterance on this thread; ML inference needs far more than macOS's default
+    // 512 KiB, and a long utterance (e.g. >10 s) aborts with "stack overflow"
+    // otherwise. 8 MiB is plenty and negligible for a dedicated thread.
+    const VOICE_LOOP_STACK: usize = 8 * 1024 * 1024;
     let handle = std::thread::Builder::new()
         .name("chatx-voice-loop".into())
+        .stack_size(VOICE_LOOP_STACK)
         .spawn(move || {
             // Build engines (VAD auto-download + STT load). TTS is shared
             // process-wide (see [`synth_stream`]). Speaker is optional.
@@ -1298,8 +1305,13 @@ pub fn enroll_owner() {
         return;
     }
 
+    // CAM++ embedding inference runs on this thread; give it a real stack
+    // (same reason as the loop thread — see VOICE_LOOP_STACK) so macOS's
+    // 512 KiB default doesn't overflow on the (small) enrollment clip.
+    const ENROLL_STACK: usize = 8 * 1024 * 1024;
     std::thread::Builder::new()
         .name("chatx-speak-enroll".into())
+        .stack_size(ENROLL_STACK)
         .spawn(move || {
             push_ui_voice_busy(true);
             push_ui_status(enroll_msg(
