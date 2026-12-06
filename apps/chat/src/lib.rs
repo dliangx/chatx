@@ -1413,6 +1413,10 @@ pub fn run_app() {
             let n = name.to_string();
             models::tts_pause(&n);
         });
+        // ── Speaker enrollment (音色录入) ─────────────────────────────────────
+        ui.global::<AiAssistantState>().on_enroll_voice(|| {
+            voice_loop::enroll_owner();
+        });
     }
 
     // ── X mini-apps (wasm sandbox; plugins under x/, host in crates/wasmhost) ──

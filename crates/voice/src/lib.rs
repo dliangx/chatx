@@ -43,6 +43,8 @@ pub mod stt;
 pub mod tts;
 #[cfg(feature = "vad")]
 pub mod vad;
+#[cfg(feature = "speaker")]
+pub mod speaker;
 
 /// Errors surfaced by the voice engines.
 #[derive(Debug, Error)]
@@ -147,6 +149,22 @@ pub trait Tts {
 pub trait Vad {
     /// Detect speech in `samples_16k`; returns the `[start, end)` sample spans.
     fn detect(&mut self, samples_16k: &[f32]) -> Result<Vec<Segment>>;
+
+    /// Per-frame speech probability for live endpointing.
+    ///
+    /// `frame_512` is one 32 ms frame — exactly **512 samples** @ 16 kHz — fed
+    /// in arrival order, and the return value is the model's speech
+    /// probability in `[0, 1]` for that frame. Used by the voice loop to
+    /// distinguish *quiet speech* (still talking) from *real silence*, which a
+    /// pure energy/RMS threshold cannot do. Returns `None` when the backend has
+    /// no live scorer (falls back to energy-only endpointing).
+    ///
+    /// The engine holds recurrent state across calls; call [`Vad::reset`]
+    /// before starting a fresh utterance.
+    fn frame_probability(&mut self, frame_512: &[f32]) -> Option<f32> {
+        let _ = frame_512;
+        None
+    }
 
     /// Clear the engine's state (call before a new audio stream).
     fn reset(&mut self);

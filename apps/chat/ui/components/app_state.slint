@@ -400,4 +400,13 @@ export global AiAssistantState {
     callback tts-start();
     /// TTS icon tapped while on: Rust kills the TTS server process.
     callback tts-finish();
+
+    // ── Speaker enrollment  ────────────────────────────────────────
+    /// True while the user is enrolling their voice (taps the "Enroll voice"
+    /// button in the model picker). While true the button is disabled and the
+    /// status line shows the progress.
+    in-out property <bool> enroll-busy: false;
+    /// Tap the "Enroll voice" button: Rust captures ~4 s of mic audio and
+    /// enrolls it as the owner (download ECAPA model if needed).
+    callback enroll-voice();
 }

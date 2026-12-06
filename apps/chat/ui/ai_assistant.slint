@@ -559,7 +559,8 @@ export component AiAssistantView inherits Rectangle {
                         (AiAssistantState.models.length + AiAssistantState.stt-models.length + AiAssistantState.tts-models.length) * 56px
                         + (AiAssistantState.models.length > 0 ? 32px : 0px)
                         + (AiAssistantState.stt-models.length > 0 ? 32px : 0px)
-                        + (AiAssistantState.tts-models.length > 0 ? 32px : 0px);
+                        + (AiAssistantState.tts-models.length > 0 ? 32px : 0px)
+                        + 96px;
                     interactive: self.content-height > self.height;
 
                     VerticalLayout {
@@ -890,6 +891,77 @@ export component AiAssistantView inherits Rectangle {
                                             AiAssistantState.tts-download(row.name);
                                         }
                                     }
+                                }
+                            }
+                        }
+
+                        // ── Speaker verification (音色门禁) ─────────────────────
+                        Text {
+                            width: 100%;
+                            height: 32px;
+                            x: 0px;
+                            text: @tr("Voice gate (owner enrollment)");
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: Theme.fg-muted;
+                            vertical-alignment: center;
+                        }
+                        Rectangle {
+                            width: 100%;
+                            height: 80px;
+
+                            VerticalLayout {
+                                x: 0;
+                                width: parent.width - 116px;
+                                spacing: 2px;
+                                padding-top: 8px;
+                                padding-bottom: 4px;
+
+                                Text {
+                                    width: 100%;
+                                    height: 24px;
+                                    text: @tr("Enroll my voice");
+                                    font-size: 14px;
+                                    color: Theme.fg;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    width: 100%;
+                                    height: 22px;
+                                    font-size: 11px;
+                                    color: Theme.fg-muted;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                    text: (AppState.lang == "zh_CN" || AppState.lang == "zh")
+                                        ? "点「Enroll」后朗读：今天天气不错，我们出去走走吧，顺便买点水果回来。"
+                                        : "Tap Enroll, then read aloud: The weather is nice today, let's go for a walk and pick up some fruit on the way.";
+                                }
+                            }
+
+                            Rectangle {
+                                x: parent.width - 116px;
+                                y: 26px;
+                                width: 100px;
+                                height: 28px;
+                                border-radius: 14px;
+                                background: AiAssistantState.enroll-busy ? Theme.surface-2 : Theme.brand;
+                                opacity: AiAssistantState.enroll-busy ? 0.6 : 1.0;
+                                clip: true;
+                                Text {
+                                    width: 100%;
+                                    height: 100%;
+                                    font-size: 12px;
+                                    color: Theme.fg-on-accent;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    text: AiAssistantState.enroll-busy ? @tr("Recording…") : @tr("Enroll");
+                                }
+                                TouchArea {
+                                    width: 100%;
+                                    height: 100%;
+                                    enabled: !AiAssistantState.enroll-busy;
+                                    clicked => { AiAssistantState.enroll-voice(); }
                                 }
                             }
                         }

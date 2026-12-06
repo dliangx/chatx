@@ -33,6 +33,7 @@ use slint::ComponentHandle;
 
 use voice::stt::QwenStt;
 use voice::vad::SileroVad;
+use voice::speaker::SpeakerVerifier;
 use voice::{Stt, SynthAudio, Vad};
 
 /// Mic frames captured by the cpal callback (s16le), drained by the loop.
@@ -66,10 +67,18 @@ const NOISE_START_MIN: f32 = 0.022; // absolute floor for the start gate
 // and breaths do NOT register as silence — that over-aggressive gate is what
 // fragments a continuous sentence into pieces. A real pause then has to
 // persist for END_SILENCE_FRAMES before the turn closes.
-const NOISE_END_MULT: f32 = 1.4; // end gate = floor × this (only true quiet counts)
-const NOISE_END_MIN: f32 = 0.01; // keep the end gate above true digital silence
-const NOISE_END_MAX: f32 = 0.05; // keep the end gate below real speech
-const END_SILENCE_FRAMES: usize = 65; // ~65 ms of sustained silence ends an utterance
+const NOISE_END_MULT: f32 = 1.2; // end gate = floor × this (fallback: low, speech dips aren't silence)
+const NOISE_END_MIN: f32 = 0.008; // keep the end gate above true digital silence
+const NOISE_END_MAX: f32 = 0.04; // keep the end gate below real speech
+// Live endpointing uses the Silero VAD's per-frame speech probability (see
+// `vad.frame_probability`) — a frame counts as "still speaking" when its
+// probability ≥ this. Measured on real audio: speech scores ~0.83–1.00 (even
+// soft sentence tails) and room noise/silence ≤~0.06, so 0.5 (the library
+// default) splits the two cleanly. Lower (0.3–0.4) if it ends too early, raise
+// (0.6–0.7) if it trails too long. Energy is only a fallback when the VAD is
+// unavailable (see the `speaking` check in `run_loop`).
+const VAD_SPEECH_THRESHOLD: f32 = 0.5;
+const END_SILENCE_FRAMES: usize = 70; // ~700 ms of sustained non-speech ends an utterance
 const MIN_UTTERANCE_FRAMES: usize = 30; // ~300 ms — ignore blips
 const MAX_UTTERANCE_FRAMES: usize = 6000; // ~60 s — cut long rambles
 
@@ -186,8 +195,12 @@ fn is_muted() -> bool {
     MUTE_UNTIL_MS.load(Ordering::SeqCst) > now_ms()
 }
 
-/// Build the VAD + STT engines. Returns an error if models are not available.
-fn build_engines() -> Result<(Box<dyn Vad>, Box<dyn Stt>), String> {
+/// Build the VAD + STT engines and (best-effort) the speaker verifier.
+/// Returns an error if the hard prerequisites (VAD/STT) are unavailable. The
+/// speaker verifier is optional: it is `None` when the ECAPA model is not
+/// present on disk and cannot be downloaded (the loop then falls back to the
+/// pure-energy barge-in + time-based mute, exactly as before speaker).
+fn build_engines() -> Result<(Box<dyn Vad>, Box<dyn Stt>, Option<Arc<SpeakerVerifier>>), String> {
     let vad_dir =
         crate::models::ensure_vad().ok_or_else(|| "VAD model not downloaded".to_string())?;
     let vad: Box<dyn Vad> = SileroVad::load(vad_dir.join("model.onnx"))
@@ -200,7 +213,67 @@ fn build_engines() -> Result<(Box<dyn Vad>, Box<dyn Stt>), String> {
         .map(Box::new)
         .map_err(|e| format!("STT load failed: {e}"))?;
 
-    Ok((vad, stt))
+    // Speaker verification is optional: best-effort. `ensure_speaker` downloads
+    // the ECAPA ONNX on first use; a failure here (no network / no config) just
+    // leaves the gate off. We deliberately do NOT hard-fail the loop on it.
+    let speaker = match crate::models::ensure_speaker() {
+        Some(dir) => {
+            // The single ECAPA ONNX file lives directly in the model dir: prefer
+            // the canonical name, else the only .onnx present.
+            let mut candidates: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok().map(|de| de.path()))
+                .filter(|p| p.extension().map(|x| x == "onnx").unwrap_or(false))
+                .collect();
+            candidates.sort_by(|a, b| {
+                let pref = |p: &std::path::Path| {
+                    if p.file_name().map(|n| n.to_string_lossy().contains("campplus")).unwrap_or(false) {
+                        0
+                    } else {
+                        1
+                    }
+                };
+                pref(a).cmp(&pref(b))
+            });
+            let path = candidates.into_iter().next();
+            match path {
+                Some(p) => match SpeakerVerifier::load(&p) {
+                    Ok(sv) => {
+                        tracing::info!(
+                            "[voice] speaker verification ready ({}-dim, threshold={})",
+                            sv.dim(),
+                            voice::speaker::OWNER_THRESHOLD
+                        );
+                        // Restore a previously-enrolled owner embedding, if any.
+                        if let Some(emb) = load_owner_embedding() {
+                            sv.restore_owner(emb);
+                            tracing::info!("[voice] restored enrolled owner embedding");
+                        }
+                        Some(Arc::new(sv))
+                    }
+                    Err(e) => {
+                        tracing::warn!("[voice] speaker load failed (gate off): {e}");
+                        None
+                    }
+                },
+                None => {
+                    tracing::warn!(
+                        "[voice] no ECAPA .onnx in {} — speaker gate off",
+                        dir.display()
+                    );
+                    None
+                }
+            }
+        }
+        None => {
+            tracing::info!("[voice] speaker model unavailable — gate off");
+            None
+        }
+    };
+
+    Ok((vad, stt, speaker))
 }
 
 /// Start continuous listening.
@@ -297,8 +370,8 @@ fn launcher_run(
         .name("chatx-voice-loop".into())
         .spawn(move || {
             // Build engines (VAD auto-download + STT load). TTS is shared
-            // process-wide (see [`synth_stream`]).
-            let (mut vad, stt) = match build_engines() {
+            // process-wide (see [`synth_stream`]). Speaker is optional.
+            let (mut vad, stt, speaker) = match build_engines() {
                 Ok(e) => e,
                 Err(e) => {
                     tracing::error!("[voice] engine build failed: {e}");
@@ -328,7 +401,7 @@ fn launcher_run(
                 audio.in_channels()
             );
             run_loop(
-                &mut audio, &mut *vad, &*stt, &l_mic, &l_rate, &l_ch, &l_stop,
+                &mut audio, &mut *vad, &*stt, speaker, &l_mic, &l_rate, &l_ch, &l_stop,
             );
 
             // Tear down on exit (same thread that opened the streams).
@@ -367,6 +440,7 @@ fn run_loop(
     audio: &mut audio::Audio,
     vad: &mut dyn Vad,
     stt: &dyn Stt,
+    speaker: Option<Arc<SpeakerVerifier>>,
     mic: &MicBuf,
     in_rate: &AtomicU32,
     in_ch: &AtomicU32,
@@ -376,25 +450,24 @@ fn run_loop(
     let mut speech: Vec<f32> = Vec::new(); // current utterance (16 kHz mono)
     let mut active = false;
     let mut silence_frames = 0usize;
+    // Accumulator that feeds the Silero VAD in its native 512-sample (32 ms @
+    // 16 kHz) frames for live speech probability (endpointing). Separate from
+    // `speech` (the captured utterance) so VAD chunking is independent of the
+    // 10 ms endpointing window.
+    let mut vad_512_buf: Vec<f32> = Vec::new();
+    // Latest Silero speech probability seen for the current 512-sample frame.
+    let mut last_vad_prob: Option<f32> = None;
     let mut stt_stream: Option<Box<dyn voice::SttStream>> = None;
     // Running noise-floor estimate → start/end thresholds (see NoiseFloor).
     let mut floor = NoiseFloor::new();
-    // Log the floor + thresholds once per second so they're visible in the log.
-    let mut floor_log = std::time::Instant::now();
-    let mut log_floor = |floor: &NoiseFloor| {
-        if floor_log.elapsed() < std::time::Duration::from_secs(1) {
-            return;
-        }
-        floor_log = std::time::Instant::now();
-        tracing::info!(
-            "[voice] noise floor={:.4}  start>{:.4}  end<{:.4}",
-            floor.floor,
-            floor.start,
-            floor.end
-        );
-    };
     // Anti-echo mute window is process-wide (see MUTE_UNTIL_MS) so the
     // typed-reply path (`speak_reply`) can set it too; this loop only reads it.
+
+    // Register the speaker verifier (if any) so `enroll_owner` can hot-update
+    // it with a freshly-enrolled owner without restarting the loop.
+    if let Some(sv) = speaker.as_ref() {
+        register_live_speaker(sv);
+    }
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -427,11 +500,13 @@ fn run_loop(
                 // Idle (not mid-utterance): feed this frame into the low-
                 // envelope noise floor and recompute the adaptive thresholds.
                 floor.update(rms);
-                log_floor(&floor);
                 if rms >= floor.start {
                     active = true;
                     silence_frames = 0;
                     speech = vec![];
+                    vad_512_buf.clear();
+                    last_vad_prob = None;
+                    vad.reset(); // fresh recurrent state for this utterance
                     // Start streaming STT session
                     stt_stream = stt.init_streaming().ok();
                     tracing::info!(
@@ -458,55 +533,121 @@ fn run_loop(
 
                 // In speech: the floor must NOT be updated with this frame,
                 // otherwise speech energy would contaminate the noise estimate
-                // (the "only on silence frames" rule). Silence ends the
-                // utterance once it drops below the adaptive end threshold.
-                silence_frames = if rms < floor.end {
-                    silence_frames + 1
-                } else {
-                    0
+                // (the "only on silence frames" rule).
+                //
+                // Endpointing signal: prefer the Silero VAD's per-frame speech
+                // probability — it tells *quiet speech* (a soft sentence tail)
+                // apart from *real silence*, which a pure RMS threshold cannot.
+                // Feed the VAD in its native 512-sample (32 ms) frames.
+                vad_512_buf.extend_from_slice(&frame);
+                while vad_512_buf.len() >= 512 {
+                    let chunk: Vec<f32> = vad_512_buf.drain(..512).collect();
+                    last_vad_prob = vad.frame_probability(&chunk);
+                }
+
+                // "Still speaking?" — trust the Silero VAD when it's alive.
+                // Measured on real audio: speech scores ~0.83–1.00 (even soft
+                // sentence tails) while room noise/silence scores ≤~0.06 — a wide
+                // gap a 0.5 threshold splits cleanly. It is also immune to the
+                // room's ambient RMS, which sat right at `floor.end` and kept
+                // resetting the silence counter (the reason the utterance would
+                // not end and had to be stopped by hand). Energy is used ONLY as
+                // a fallback for the (rare) case the VAD stream is unavailable.
+                let speaking = match last_vad_prob {
+                    Some(p) => p >= VAD_SPEECH_THRESHOLD,
+                    None => rms >= floor.end,
                 };
 
-                let n_frames = speech.len() / FRAME_SAMPLES;
-                let done = silence_frames >= END_SILENCE_FRAMES || n_frames >= MAX_UTTERANCE_FRAMES;
-                if done && n_frames >= MIN_UTTERANCE_FRAMES {
-                    vad.reset();
+                // Diagnostics: surface exactly WHY frames are/isn't counted as
+                // speech (was "ends at a fixed ~700ms" a black box — this tells
+                // us whether the VAD stream is alive and what it's scoring).
+                let nf = speech.len() / FRAME_SAMPLES;
+                if nf % 25 == 0 && nf > 0 {
+                    tracing::info!(
+                        "[voice] endpoint t={}ms rms={:.4} vad={:?} floor.end={:.4} speaking={} silence={}/{}",
+                        nf * 10,
+                        rms,
+                        last_vad_prob.map(|p| format!("{p:.2}")),
+                        floor.end,
+                        speaking,
+                        silence_frames,
+                        END_SILENCE_FRAMES
+                    );
+                }
 
-                    // Finalize streaming STT
-                    let text = if let Some(mut s) = stt_stream.take() {
-                        s.finish_streaming().ok()
-                    } else {
-                        None
-                    };
+                // Sustained non-speech ends the utterance. Count consecutive
+                // non-speaking frames; any real speech resets the countdown.
+                // (VAD probabilities are already hysteresis-tolerant, so a
+                // single breath won't reset the way a raw energy blip used to.)
+                silence_frames = if speaking { 0 } else { silence_frames + 1 };
 
-                    let (played, barged) =
-                        handle_utterance(audio, vad, stt, &speech, text, stop, mic);
-                    speech.clear();
-                    active = false;
-                    silence_frames = 0;
-                    if played > 0.0 {
-                        if barged {
-                            // Barge-in: `play_paced` already waited for the
-                            // speaker to finish its tail, and the user is
-                            // mid-sentence on the NEW utterance — keep the mic
-                            // open so the next words aren't lost.
-                            tracing::info!("[voice] barge-in — skipping anti-echo mute");
+                    let n_frames = speech.len() / FRAME_SAMPLES;
+                    let done = silence_frames >= END_SILENCE_FRAMES || n_frames >= MAX_UTTERANCE_FRAMES;
+                    if done && n_frames >= MIN_UTTERANCE_FRAMES {
+                        vad.reset();
+
+                        // Finalize streaming STT
+                        let text = if let Some(mut s) = stt_stream.take() {
+                            s.finish_streaming().ok()
                         } else {
-                            // Mute only for the audio the speaker has NOT yet
-                            // played (the queued tail), not the whole reply.
-                            // `remaining_time()` decays in real time as the
-                            // speaker drains, so the mute window and the
-                            // remaining playback expire together — the mic
-                            // reopens the instant the AI goes quiet, instead of
-                            // eating the start of the user's next utterance.
-                            let rem_ms = (audio.remaining_time() * 1000.0).round() as u64 + 300;
-                            mute_for(rem_ms);
-                            tracing::info!(
-                                "[voice] muting mic for {:.2}s (anti-echo, until speaker drains)",
-                                rem_ms as f32 / 1000.0
-                            );
+                            None
+                        };
+
+                        // Owner gate: is this the owner's voice? (best-effort;
+                        // `None` speaker or too-short audio → `false`, i.e. the
+                        // legacy pure-energy path.) This is what lets the owner
+                        // barge in mid-reply AND skip the anti-echo mute (no
+                        // "swallowed first word").
+                        let is_owner = speaker
+                            .as_deref()
+                            .is_some_and(|sv| sv.is_owner(&speech));
+                        if let Some(sv) = speaker.as_deref() {
+                            if sv.has_owner() {
+                                if let Ok(Some(s)) = sv.score(&speech) {
+                                    tracing::info!(
+                                        "[voice] utterance: owner-score={s:.3} (threshold={})",
+                                        voice::speaker::OWNER_THRESHOLD
+                                    );
+                                }
+                            } else {
+                                tracing::info!("[voice] utterance: no owner enrolled — gate off");
+                            }
+                        }
+
+                        let (played, barged) =
+                            handle_utterance(audio, vad, stt, &speech, text, speaker.clone(), in_rate, in_ch, stop, mic);
+                        speech.clear();
+                        active = false;
+                        silence_frames = 0;
+                        vad_512_buf.clear();
+                        last_vad_prob = None;
+                        if played > 0.0 {
+                            if barged {
+                                // Barge-in: `play_paced` already waited for the
+                                // speaker to finish its tail, and the user is
+                                // mid-sentence on the NEW utterance — keep the mic
+                                // open so the next words aren't lost.
+                                tracing::info!("[voice] barge-in — skipping anti-echo mute");
+                            } else if is_owner {
+                                // This was the OWNER's voice (verified). We are
+                                // confident the mic captured them, not the AI's
+                                // echo, so keep the mic open for whatever they say
+                                // next — this is the fix for the "swallowed
+                                // first word" mute bug.
+                                tracing::info!("[voice] owner verified — skipping anti-echo mute");
+                            } else {
+                                // Not the owner (or speaker gate off): the mic
+                                // may well be picking up the AI's own echo, so
+                                // mute until the speaker has drained.
+                                let rem_ms = (audio.remaining_time() * 1000.0).round() as u64 + 300;
+                                mute_for(rem_ms);
+                                tracing::info!(
+                                    "[voice] muting mic for {:.2}s (anti-echo, until speaker drains)",
+                                    rem_ms as f32 / 1000.0
+                                );
+                            }
                         }
                     }
-                }
             }
         }
 
@@ -531,6 +672,9 @@ fn handle_utterance(
     stt: &dyn Stt,
     utterance_16k: &[f32],
     streaming_text: Option<String>,
+    speaker: Option<Arc<SpeakerVerifier>>,
+    in_rate: &AtomicU32,
+    in_ch: &AtomicU32,
     stop: &AtomicBool,
     mic: &MicBuf,
 ) -> (f32, bool) {
@@ -610,7 +754,7 @@ fn handle_utterance(
             return (0.0, false);
         }
     };
-    play_paced(audio, &sentence_rx, &cancelled, mic)
+    play_paced(audio, &sentence_rx, speaker, in_rate, in_ch, &cancelled, mic)
 }
 
 /// Paced streaming playback: consume the LLM's sentence stream, synthesize
@@ -632,6 +776,9 @@ fn handle_utterance(
 fn play_paced(
     audio: &mut audio::Audio,
     sentence_rx: &std::sync::mpsc::Receiver<String>,
+    speaker: Option<Arc<SpeakerVerifier>>,
+    in_rate: &AtomicU32,
+    in_ch: &AtomicU32,
     cancelled: &impl Fn() -> bool,
     mic: &MicBuf,
 ) -> (f32, bool) {
@@ -696,13 +843,38 @@ fn play_paced(
 
         // Barge-in check, every iteration (not just while waiting on the LLM):
         // the user may start a new sentence at any point between two of the
-        // assistant's sentences. We only trust the mic while the speaker is
-        // (nearly) idle — no AEC, so while the speaker is loud we can't tell
-        // the user's voice from the AI's echo. `remaining_time()` is the
-        // speaker's queued-audio seconds, so `< 0.4` means "not sounding".
-        // When the mic is loud we do a short *sustained* confirmation (a cough
-        // or keyboard click won't stay loud for this long) before interrupting.
-        if audio.remaining_time() < 0.4 && mic_recent_rms(mic, 2 * 48_000) > BARGE_IN_RMS {
+        // assistant's sentences.
+        //
+        // Two paths, in priority order:
+        //   (a) Owner path — speaker verification is on AND the LIVE mic sample
+        //       is the owner's voice. The owner can interrupt at any time, even
+        //       while the speaker is still loud. (The owner's voiceprint is
+        //       different from the AI's, so the speaker's echo doesn't confuse
+        //       us — this is exactly what the gate buys us.)
+        //   (b) Legacy path — no speaker gate (or the sample is not the
+        //       owner). Fall back to the original rule: only barge in while
+        //       the speaker is nearly idle, with a sustained-loudness
+        //       confirmation (a cough or keyboard click won't stay loud for
+        //       this long).
+        if speaker
+            .as_deref()
+            .is_some_and(|sv| sv.has_owner() && live_mic_is_owner(sv, in_rate, in_ch, mic))
+        {
+            tracing::info!("[voice] barge-in (owner verified live) — interrupting reply");
+            barged = true;
+            crate::ai::cancel_turn();
+            break 'outer;
+        }
+        // When the speaker gate is ON and the live sample is not the owner,
+        // we deliberately do NOT barge in (we don't want the AI's own echo, or
+        // another voice, to interrupt). Only the legacy path below then runs.
+        let gate_on = speaker
+            .as_deref()
+            .is_some_and(|sv| sv.has_owner());
+        if !gate_on
+            && audio.remaining_time() < 0.4
+            && mic_recent_rms(mic, 2 * 48_000) > BARGE_IN_RMS
+        {
             let mut sustained = true;
             for _ in 0..BARGE_IN_SAMPLES {
                 std::thread::sleep(std::time::Duration::from_millis(BARGE_IN_SAMPLE_MS));
@@ -712,7 +884,7 @@ fn play_paced(
                 }
             }
             if sustained {
-                tracing::info!("[voice] barge-in detected — interrupting reply");
+                tracing::info!("[voice] barge-in (legacy loudness) — interrupting reply");
                 barged = true;
                 crate::ai::cancel_turn();
                 break 'outer;
@@ -973,6 +1145,318 @@ fn rms(frame: &[f32]) -> f32 {
     let sum: f32 = frame.iter().map(|s| s * s).sum();
     (sum / frame.len() as f32).sqrt()
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Speaker enrollment (音色录入)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// How long to capture for enrollment (seconds). The ECAPA extractor needs
+/// ~2 s of audio to produce a stable embedding, so we capture 4 s and slice
+/// the middle 2 s to avoid the click at start/stop.
+const ENROLL_CAPTURE_SECS: u64 = 4;
+
+/// The on-disk path for the enrolled owner embedding (flat f32).
+fn owner_emb_path() -> std::path::PathBuf {
+    let base = chatx_core::identity::DeviceIdentity::home_dir();
+    let p = crate::profile().trim().to_lowercase();
+    let dir = if p.is_empty() { base } else { base.join(p) };
+    dir.join("speaker").join("owner.bin")
+}
+
+/// Persist the owner embedding (flat f32).
+fn save_owner_embedding(sv: &SpeakerVerifier) {
+    if let Some(emb) = sv.owner_embedding() {
+        let mut bytes = Vec::with_capacity(emb.len() * 4);
+        for v in &emb {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        if let Some(parent) = owner_emb_path().parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(owner_emb_path(), bytes);
+        tracing::info!("[voice] owner embedding saved to {}", owner_emb_path().display());
+    }
+}
+
+/// Load the persisted owner embedding (flat f32).
+fn load_owner_embedding() -> Option<Vec<f32>> {
+    let bytes = std::fs::read(owner_emb_path()).ok()?;
+    if bytes.len() % 4 != 0 || bytes.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4);
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        out.push(f32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]));
+        i += 4;
+    }
+    Some(out)
+}
+
+/// Pick the right enrollment message based on the app's language
+/// (`zh_CN` / `zh` → Chinese, everything else → English).
+fn enroll_msg(zh: &str, en: &str) -> String {
+    let lang = crate::trans::get_lang();
+    if lang == "zh_CN" || lang == "zh" {
+        zh.to_string()
+    } else {
+        en.to_string()
+    }
+}
+
+/// Push a one-line status message to the AI-assistant UI.
+fn push_ui_status(msg: impl AsRef<str> + Send) {
+    if let Some(weak) = ui_weak() {
+        let s = slint::SharedString::from(msg.as_ref());
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<crate::AiAssistantState>().set_voice_heard(s);
+            }
+        });
+    }
+}
+
+/// Push the enroll-busy state to the UI (disables the enroll button while
+/// enrollment is in flight).
+fn push_ui_voice_busy(busy: bool) {
+    if let Some(weak) = ui_weak() {
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<crate::AiAssistantState>().set_enroll_busy(busy);
+            }
+        });
+    }
+}
+
+/// Capture ~[`ENROLL_CAPTURE_SECS`] of live mic audio from the *global* input
+/// sink (the same sink the voice loop uses, if running; otherwise a
+/// thread-local cpal stream).
+///
+/// Returns `(s16le, rate, ch)` or `None` on failure.
+fn capture_enroll_audio() -> Option<(Vec<u8>, u32, u32)> {
+    use std::sync::atomic::{AtomicBool, Ordering as Ord};
+    use std::sync::Arc as Arc2;
+
+    let buf: Arc2<std::sync::Mutex<Vec<u8>>> = Arc2::new(std::sync::Mutex::new(Vec::new()));
+    let rate = Arc2::new(std::sync::atomic::AtomicU32::new(0));
+    let ch = Arc2::new(std::sync::atomic::AtomicU32::new(0));
+    let stop = Arc2::new(AtomicBool::new(false));
+    let capture_secs = ENROLL_CAPTURE_SECS;
+
+    let buf_clone = buf.clone();
+    let r2 = rate.clone();
+    let c2 = ch.clone();
+    let s2 = stop.clone();
+    audio::set_input_sink(move |bytes: &[u8], rt: u32, c: u32| {
+        r2.store(rt, Ord::Relaxed);
+        c2.store(c, Ord::Relaxed);
+        let mut g = buf_clone.lock().unwrap();
+        g.extend_from_slice(bytes);
+        if s2.load(Ord::Relaxed) {
+            // cap: stop growing once we're well past the capture window
+            let cap = (capture_secs as usize) * 48_000 * 2 * 2;
+            while g.len() > cap {
+                g.drain(..1024);
+            }
+        }
+    });
+
+    let audio_inst = audio::Audio::new();
+    if audio_inst.start_input().is_err() {
+        audio::clear_input_sink();
+        return None;
+    }
+
+    // Wait for the full capture window.
+    std::thread::sleep(std::time::Duration::from_secs(capture_secs));
+    audio_inst.stop_input();
+    audio::clear_input_sink();
+
+    let data = buf.lock().unwrap().clone();
+    let rt = rate.load(Ord::Relaxed);
+    let c = ch.load(Ord::Relaxed);
+    if data.len() < 2 * rt.max(1) as usize * 2 {
+        return None;
+    }
+    Some((data, rt, c))
+}
+
+/// The public enrollment entry point (called from the UI callback on the
+/// event-loop thread). Spawns a background thread that:
+///   1. pushes "recording…" to the UI,
+///   2. captures [`ENROLL_CAPTURE_SECS`] of mic audio,
+///   3. loads the speaker model (downloading if needed),
+///   4. enrolls + persists the owner embedding,
+///   5. pushes "✓ enrolled" or the error to the UI.
+///
+/// **Idempotent + safe to call from the UI thread** (non-blocking).
+pub fn enroll_owner() {
+    // Guard: don't start a second enrollment while one is running.
+    static ENROLLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ENROLLING.compare_exchange(false, true, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst).is_err() {
+        tracing::info!("[voice] enrollment already in flight — ignoring");
+        return;
+    }
+
+    std::thread::Builder::new()
+        .name("chatx-speak-enroll".into())
+        .spawn(move || {
+            push_ui_voice_busy(true);
+            push_ui_status(enroll_msg(
+                "🎙 正在录音…请读：「今天天气不错，我们出去走走吧，顺便买点水果回来。」",
+                "🎙 Recording… please read: “The weather is nice today, let’s go for a walk and pick up some fruit on the way.”",
+            ));
+
+            // 1. Capture mic.
+            let captured = capture_enroll_audio();
+            let Some((s16le, rt, c)) = captured else {
+                push_ui_status(enroll_msg("⚠ 录音失败，请检查麦克风", "⚠ Recording failed, check your microphone"));
+                push_ui_voice_busy(false);
+                return;
+            };
+            tracing::info!(
+                "[voice] enrollment captured {:.1}s @ {} Hz / {} ch",
+                s16le.len() as f64 / (rt.max(1) as f64 * c.max(1) as f64 * 2.0),
+                rt, c
+            );
+
+            // 2. Convert to 16 kHz mono f32 and pick the SPEECH window.
+            //
+            // The old code took the *last* 2 s of the 4 s capture, which is
+            // silence whenever the user finishes their sentence before the
+            // capture ends — so the "owner" embedding was enrolled from
+            // background noise, and the owner's real voice scored ~0.12 (well
+            // under the 0.5 gate). Instead, scan the capture in 2 s windows and
+            // keep the one with the highest mean RMS (i.e. the actual speech).
+            let f32_full = voice::to_16k_mono_f32(&s16le, rt, c);
+            let win = 2 * 16_000; // 2 s — the extractor's minimum for an embedding
+            if f32_full.len() < win {
+                push_ui_status(enroll_msg("⚠ 录音太短，请多说几句", "⚠ Too short, please speak a bit more"));
+                push_ui_voice_busy(false);
+                return;
+            }
+            // Slide a 2 s window (100 ms steps) and pick the loudest one —
+            // highest mean squared energy is a robust proxy for "speech here".
+            let step = 1600; // 100 ms
+            let mut best_start = 0usize;
+            let mut best_energy = -1.0f64;
+            let mut start = 0usize;
+            while start + win <= f32_full.len() {
+                let slice = &f32_full[start..start + win];
+                let energy = slice.iter().map(|s| *s as f64 * *s as f64).sum::<f64>() / win as f64;
+                if energy > best_energy {
+                    best_energy = energy;
+                    best_start = start;
+                }
+                start += step;
+            }
+            let speech = &f32_full[best_start..best_start + win];
+            tracing::info!(
+                "[voice] enrollment using loudest {:.0}s window (energy={:.5})",
+                win as f64 / 16000.0,
+                best_energy
+            );
+
+            // 3. Load the speaker model (download if needed).
+            push_ui_status(enroll_msg("⏳ 加载/下载说话人模型…", "⏳ Loading / downloading speaker model…"));
+            let Some(dir) = crate::models::ensure_speaker() else {
+                push_ui_status(enroll_msg("⚠ 说话人模型下载失败", "⚠ Speaker model download failed"));
+                push_ui_voice_busy(false);
+                return;
+            };
+            let Some(path) = std::fs::read_dir(&dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok().map(|de| de.path()))
+                .find(|p| p.extension().map(|x| x == "onnx").unwrap_or(false))
+            else {
+                push_ui_status(enroll_msg("⚠ 说话人模型文件缺失", "⚠ Speaker model file missing"));
+                push_ui_voice_busy(false);
+                return;
+            };
+            let sv = match SpeakerVerifier::load(&path) {
+                Ok(v) => v,
+                Err(e) => {
+                    push_ui_status(format!("⚠ {}: {e}", enroll_msg("模型加载失败", "model load failed")));
+                    push_ui_voice_busy(false);
+                    return;
+                }
+            };
+
+            // 4. Enroll + persist.
+            match sv.enroll(speech) {
+                Ok(true) => {
+                    save_owner_embedding(&sv);
+                    // Also update the running loop's verifier (if any) so the
+                    // new embedding takes effect immediately without restarting.
+                    if let Some(slot) = LIVE_SPEAKER.get() {
+                        if let Some(live) = slot.lock().unwrap().as_ref() {
+                            live.restore_owner(sv.owner_embedding().unwrap_or_default());
+                            tracing::info!("[voice] live speaker verifier updated");
+                        }
+                    }
+                    push_ui_status(enroll_msg(
+                        "✓ 说话人已录入，现在可以打断 AI 了",
+                        "✓ Voice enrolled — you can now interrupt the AI",
+                    ));
+                    tracing::info!("[voice] enrollment complete (dim={})", sv.dim());
+                }
+                Ok(false) => {
+                    push_ui_status(enroll_msg("⚠ 录音太短，请多说几句再试", "⚠ Too short, please speak a bit more and retry"));
+                }
+                Err(e) => {
+                    push_ui_status(format!("⚠ {}: {e}", enroll_msg("录入失败", "enrollment failed")));
+                }
+            }
+            push_ui_voice_busy(false);
+        })
+        .expect("spawn enrollment thread");
+}
+
+/// The running voice-loop's speaker verifier (if any), so enrollment can
+/// update it live without restarting the loop.
+static LIVE_SPEAKER: std::sync::OnceLock<std::sync::Mutex<Option<Arc<SpeakerVerifier>>>> =
+    std::sync::OnceLock::new();
+
+/// Register the live speaker verifier (called by `run_loop` on startup).
+fn register_live_speaker(sv: &Arc<SpeakerVerifier>) {
+    let slot = LIVE_SPEAKER.get_or_init(|| std::sync::Mutex::new(None));
+    *slot.lock().unwrap() = Some(Arc::clone(sv));
+}
+
+/// Check whether the LIVE mic sample (last ~1.5 s of the shared buffer) is the
+/// owner. Returns `true` only when the speaker gate is on, enough audio is
+/// available, AND the cosine similarity clears the threshold.
+fn live_mic_is_owner(
+    sv: &SpeakerVerifier,
+    in_rate: &AtomicU32,
+    in_ch: &AtomicU32,
+    mic: &MicBuf,
+) -> bool {
+    let rate = in_rate.load(Ordering::Relaxed);
+    let ch = in_ch.load(Ordering::Relaxed).max(1);
+    // Want ~1.5 s of the most recent mic data.
+    let want_bytes = (1_500 * rate as u64 * ch as u64 * 2).min(4 * 48_000 * 2 * 2) as usize;
+    let recent: Vec<u8> = {
+        let g = mic.lock().unwrap();
+        let len = g.len();
+        if len < 2 * ch as usize * 16_000 / 2 {
+            return false; // not even ~0.5 s available
+        }
+        let start = (len - want_bytes).max(0);
+        g[start..].to_vec()
+    };
+    let f32 = voice::to_16k_mono_f32(&recent, rate, ch);
+    // Slice the middle 2 s (avoid the tail that's still being written).
+    let need = 2 * 16_000;
+    if f32.len() < need {
+        return false;
+    }
+    let seg = &f32[(f32.len() - need)..];
+    sv.is_owner(seg)
+}
+
 
 /// Split `text` into sentences for TTS, breaking on sentence-final
 /// punctuation (CJK or Latin). A reply is synthesized one sentence at a time

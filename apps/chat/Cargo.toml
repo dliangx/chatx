@@ -29,7 +29,7 @@ media = { path = "../../crates/media" }
 # On-device voice I/O for the AI assistant: STT (Qwen3-ASR, Candle), TTS
 # (Kokoro int8, sherpa-onnx), VAD (Silero) — local-first. Feature-gated so the
 # heavy backends only build when the voice features are on.
-voice = { path = "../../crates/voice", package = "chatx-voice", features = ["stt", "tts", "vad"] }
+voice = { path = "../../crates/voice", package = "chatx-voice", features = ["stt", "tts", "vad", "speaker"] }
 cpal = "0.16"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

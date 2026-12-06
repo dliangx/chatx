@@ -128,6 +128,33 @@ id = "onnx-community/silero-vad"
 [vad.android.silero-v5.files]
 "model.onnx" = "https://hf-mirror.com/onnx-community/silero-vad/resolve/ddc9a7e80d6758f6fc795a1e8a04b798eb929d3a/onnx/model.onnx"
 
+# ── Speaker verification (owner voice gate) ──────────────────────────────────
+# CAM++ (3D-Speaker) speaker-embedding model, via sherpa-onnx. ~28 MB ONNX;
+# produces a 192-dim voiceprint used to tell the OWNER's voice apart from the
+# AI's echo, enabling owner barge-in and skipping the anti-echo mute for
+# genuine owner speech. Auto-downloaded on first enrollment (no picker row).
+#
+#   File: 3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx (single file).
+#   Input: 16 kHz mono f32; ~2 s of audio needed per embedding.
+
+[speaker.desktop.campplus]
+id = "3D-Speaker/campplus"
+
+[speaker.desktop.campplus.files]
+"3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+
+[speaker.ios.campplus]
+id = "3D-Speaker/campplus"
+
+[speaker.ios.campplus.files]
+"3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+
+[speaker.android.campplus]
+id = "3D-Speaker/campplus"
+
+[speaker.android.campplus.files]
+"3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+
 # ── Voice output (text-to-speech) ────────────────────────────────────────────
 # Matcha (sherpa-onnx), non-autoregressive, ~25× faster than the Kokoro model
 # it replaced. One bilingual model reads Chinese AND English (two lexicons).

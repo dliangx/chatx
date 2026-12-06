@@ -13,6 +13,7 @@ default = []
 stt = ["dep:qwen3-asr"]
 tts = ["dep:sherpa-onnx"]
 vad = ["dep:extract-speech"]
+speaker = ["dep:sherpa-onnx"]
 
 [dependencies]
 thiserror.workspace = true

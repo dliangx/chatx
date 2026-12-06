@@ -48,7 +48,9 @@ fn url_for(name: &str) -> Option<String> {
 
 /// The kind of downloadable model. LLM is a single `.gguf`; STT is the
 /// Qwen3-ASR weight set; TTS is the Matcha weight set; VAD is the Silero
-/// ONNX graph (a single small file, auto-downloaded, no picker row).
+/// ONNX graph (a single small file, auto-downloaded, no picker row);
+/// Speaker is the ECAPA speaker-embedding ONNX (a single file, auto-downloaded
+/// on first enrollment, no picker row).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[allow(dead_code)] // `Llm` is matched for exhaustiveness; LLM models use the
 // dedicated (older) download path and never construct `Kind::Llm`.
@@ -57,6 +59,7 @@ enum Kind {
     Stt,
     Tts,
     Vad,
+    Speaker,
 }
 
 impl Kind {
@@ -66,6 +69,7 @@ impl Kind {
             Kind::Stt => "stt",
             Kind::Tts => "tts",
             Kind::Vad => "vad",
+            Kind::Speaker => "speaker",
         }
     }
 
@@ -862,12 +866,14 @@ struct VoiceManager {
     stt: VoiceState,
     tts: VoiceState,
     vad: VoiceState,
+    speaker: VoiceState,
 }
 
 static VOICE: LazyLock<Mutex<VoiceManager>> = LazyLock::new(|| Mutex::new(VoiceManager {
     stt: VoiceState::new(),
     tts: VoiceState::new(),
     vad: VoiceState::new(),
+    speaker: VoiceState::new(),
 }));
 
 fn voice_state(s: &mut VoiceManager, kind: Kind) -> &mut VoiceState {
@@ -875,6 +881,7 @@ fn voice_state(s: &mut VoiceManager, kind: Kind) -> &mut VoiceState {
         Kind::Stt => &mut s.stt,
         Kind::Tts => &mut s.tts,
         Kind::Vad => &mut s.vad,
+        Kind::Speaker => &mut s.speaker,
         Kind::Llm => unreachable!("LLM models are not voice models"),
     }
 }
@@ -975,6 +982,9 @@ fn voice_register(kind: Kind, name: &str) {
         // VAD is loaded directly by the `voice` crate from the directory; no
         // `chatx_agent` registration needed (the loop reads the dir itself).
         Kind::Vad => {}
+        // Speaker (ECAPA) is likewise loaded directly by the `voice` crate;
+        // the owner embedding is persisted separately by the voice loop.
+        Kind::Speaker => {}
         Kind::Llm => {}
     }
 }
@@ -1294,9 +1304,43 @@ pub fn ensure_vad() -> Option<std::path::PathBuf> {
     Some(dir)
 }
 
-/// Synchronous, resumable download of one VAD file (Range-resumable, a few
-/// bounded retries). Deliberately simple — VAD models are tiny, so the
-/// concurrent-slice machinery the LLM path uses is overkill.
+/// The ECAPA speaker-embedding model's cache directory, if present (all files
+/// on disk). `None` when not configured or not fully downloaded.
+pub fn speaker_dir() -> Option<std::path::PathBuf> {
+    let m = voice_catalog(Kind::Speaker).into_iter().next()?;
+    let dir = voice_model_dir(&m.model_id);
+    if m.files.is_empty() || !m.files.iter().all(|f| voice_file_path(&m.model_id, &f.path).exists()) {
+        return None;
+    }
+    Some(dir)
+}
+
+/// Ensure the speaker-verification (ECAPA) model is present and return its
+/// directory, downloading it synchronously if needed.
+///
+/// Like VAD, the speaker model is a single ~17 MB ONNX file and a soft
+/// prerequisite for the owner-voice gate, so it is downloaded **synchronously**
+/// here (on the enrollment thread, not the UI) when first enrolling. Reuses the
+/// same cache directory the catalog would, so a later manual download is a
+/// no-op. Returns the directory on success, or `None` on download failure (the
+/// voice loop then falls back to the no-speaker / pure-energy path).
+pub fn ensure_speaker() -> Option<std::path::PathBuf> {
+    let m = voice_catalog(Kind::Speaker).into_iter().next()?;
+    let dir = voice_model_dir(&m.model_id);
+    let _ = std::fs::create_dir_all(&dir);
+    for f in &m.files {
+        let dst = voice_file_path(&m.model_id, &f.path);
+        if dst.exists() {
+            continue;
+        }
+        if vad_download_file(&m.model_id, f).is_err() {
+            tracing::warn!("[speaker] download of {} failed — speaker gate disabled", f.path);
+            return None;
+        }
+    }
+    Some(dir)
+}
+
 fn vad_download_file(model_id: &str, f: &chatx_core::config::VoiceFile) -> Result<(), String> {
     let part = voice_part_path(model_id, &f.path);
     let dst = voice_file_path(model_id, &f.path);
