@@ -36,7 +36,9 @@ impl QwenStt {
             .map_err(|e| Error::Model(format!("Qwen3-ASR load failed: {e}")))?;
 
         tracing::info!("[stt] Qwen3-ASR ready (Candle)");
-        Ok(Self { engine: Arc::new(engine) })
+        Ok(Self {
+            engine: Arc::new(engine),
+        })
     }
 
     pub fn transcribe(&self, samples_16k: &[f32]) -> Result<String> {
@@ -68,7 +70,7 @@ impl Stt for QwenStt {
     fn init_streaming(&self) -> Result<Box<dyn SttStream>> {
         let state = self
             .engine
-            .init_streaming(qwen3_asr::StreamingOptions::default());
+            .init_streaming(qwen3_asr::StreamingOptions::default().with_chunk_size_sec(1.0));
         Ok(Box::new(QwenSttStream {
             engine: Arc::clone(&self.engine),
             state,
@@ -145,8 +147,8 @@ fn ensure_tokenizer_json(dir: &Path) -> Result<()> {
         .filter(|l| !l.starts_with('#') && !l.is_empty())
         .collect();
 
-    let tok_cfg: serde_json::Value =
-        serde_json::from_str(&tok_config).map_err(|e| Error::Model(format!("parse tokenizer_config: {e}")))?;
+    let tok_cfg: serde_json::Value = serde_json::from_str(&tok_config)
+        .map_err(|e| Error::Model(format!("parse tokenizer_config: {e}")))?;
 
     let mut added_tokens: Vec<serde_json::Value> = Vec::new();
     if let Some(decoder_map) = tok_cfg["added_tokens_decoder"].as_object() {

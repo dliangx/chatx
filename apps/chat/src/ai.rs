@@ -38,6 +38,13 @@ enum UiEvent {
     Err(String),
     /// Generation finished (success).
     Done,
+    /// A *partial* ASR transcript (voice loop, still speaking): update the
+    /// current user row in place as it grows, so it streams in like the
+    /// assistant's reply instead of appearing all at once at the end.
+    UserText(String),
+    /// The final ASR transcript (voice loop, utterance complete): set the user
+    /// row's text and mark it no longer pending.
+    UserFinal(String),
 }
 
 /// Commands the actor understands.
@@ -120,6 +127,13 @@ pub fn set_done_hook(f: impl Fn(String) + Send + 'static) {
 /// When set, the next completed assistant turn (a typed [`send`] while voice
 /// mode is on) is read out aloud via TTS. `pump` clears it after firing.
 static SPEAK_NEXT: AtomicBool = AtomicBool::new(false);
+
+/// The index of the user row currently being streamed in by the voice loop's
+/// ASR partials (`None` when no ASR row is in flight). Set on the first
+/// [`UiEvent::UserText`], cleared on [`UiEvent::UserFinal`]. Lets the voice
+/// transcript stream into the conversation exactly like the assistant's reply
+/// instead of appearing as one block at the end.
+static ASR_ROW: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
 
 /// Arm the "speak the next typed reply" flag (see [`SPEAK_NEXT`]).
 pub fn arm_speak_next() {
@@ -300,7 +314,8 @@ fn actor_loop(cmd_rx: Receiver<Cmd>) {
             }
             Cmd::Send(text) => {
                 let mut on_sentence = None;
-                let _ = run_turn(&mut backend, &mut conv, &text, &mut on_sentence);
+                // Typed path: `run_turn` emits the user row itself.
+                let _ = run_turn(&mut backend, &mut conv, &text, &mut on_sentence, true);
             }
             Cmd::VoiceTurnStream {
                 text,
@@ -310,7 +325,10 @@ fn actor_loop(cmd_rx: Receiver<Cmd>) {
                 let mut on_sentence = Some(Box::new(move |s: &str| {
                     let _ = sentence_tx.send(s.to_string());
                 }) as Box<dyn FnMut(&str)>);
-                let out = run_turn(&mut backend, &mut conv, &text, &mut on_sentence);
+                // Voice path: the voice loop owns the user row (it streams the
+                // ASR partials in via UiEvent::UserText/UserFinal), so `run_turn`
+                // must NOT also emit a user row or it would appear twice.
+                let out = run_turn(&mut backend, &mut conv, &text, &mut on_sentence, false);
                 let _ = reply.send(out);
             }
         }
@@ -326,6 +344,7 @@ fn run_turn(
     conv: &mut chatx_agent::Conversation,
     text: &str,
     on_sentence: &mut Option<Box<dyn FnMut(&str)>>,
+    emit_user_row: bool,
 ) -> String {
     tracing::warn!("[turn] got text: {:?}", text.chars().take(60).collect::<String>());
     let tx = OUT_TX.lock().unwrap().clone();
@@ -336,11 +355,16 @@ fn run_turn(
     let ui_text = text.to_string();
     conv.user(text);
 
-    let _ = tx.send(UiEvent::Row(AiMessageRow {
-        side: 0,
-        pending: false,
-        text: SharedString::from(ui_text),
-    }));
+    // The user row is emitted here for the *typed* path. On the *voice* path
+    // the caller owns it (the voice loop streams the ASR partials in via
+    // UiEvent::UserText / UserFinal), so we skip it to avoid a duplicate row.
+    if emit_user_row {
+        let _ = tx.send(UiEvent::Row(AiMessageRow {
+            side: 0,
+            pending: false,
+            text: SharedString::from(ui_text),
+        }));
+    }
     let _ = tx.send(UiEvent::Row(AiMessageRow {
         side: 1,
         pending: true,
@@ -427,6 +451,33 @@ pub fn voice_turn_stream(
         })
         .map_err(|e| e.to_string())?;
     Ok(sentence_rx)
+}
+
+/// Stream a *partial* ASR transcript into the conversation (voice loop, still
+/// speaking). Updates the user row in place as the text grows — the same
+/// streaming behaviour the assistant's reply gets. No-op before the actor is up.
+pub fn push_asr_partial(text: String) {
+    ensure_actor();
+    if let Some(tx) = OUT_TX.lock().unwrap().clone() {
+        let _ = tx.send(UiEvent::UserText(text));
+    }
+}
+
+/// Finalize the streamed ASR transcript (utterance complete). Sets the user
+/// row's final text and clears its pending state.
+pub fn push_asr_final(text: String) {
+    ensure_actor();
+    if let Some(tx) = OUT_TX.lock().unwrap().clone() {
+        let _ = tx.send(UiEvent::UserFinal(text));
+    }
+}
+
+/// Ask the actor to stop the in-flight LLM generation (barge-in). The backend
+/// stops decoding between tokens; `run_turn` then finalizes the (partial)
+/// reply and emits `Done`, after which the caller can safely start the next
+/// turn. No-op if no generation is running.
+pub fn cancel_turn() {
+    chatx_agent::cancel_generation();
 }
 
 /// The index (byte offset) of the next sentence terminator in `buf`, or
@@ -538,6 +589,8 @@ pub fn pump(weak: slint::Weak<MainWindow>) {
             match ev {
                 UiEvent::Row(row) => push_row(&a, row),
                 UiEvent::Text(tok) => append_token(&a, tok),
+                UiEvent::UserText(partial) => set_user_row(&a, partial, false),
+                UiEvent::UserFinal(final_text) => set_user_row(&a, final_text, true),
                 UiEvent::Err(msg) => {
                     a.set_error(SharedString::from(msg));
                     finalize(&a);
@@ -597,6 +650,47 @@ fn append_token(a: &AiAssistantState, tok: String) {
     let last = rows.last_mut().unwrap();
     last.text = format!("{}{}", last.text, tok).into();
     a.set_messages(slint::ModelRc::new(slint::VecModel::from(rows)));
+}
+
+/// Update (or create, on first call) the voice transcript's user row in place,
+/// so the ASR result streams in like the assistant's reply. `partial` is the
+/// running transcript so far; `final_text` marks the end (clears pending).
+fn set_user_row(a: &AiAssistantState, text: String, final_text: bool) {
+    use slint::Model as _;
+    // Create the user row on the first ASR event of a turn.
+    let idx = {
+        let mut slot = ASR_ROW.lock().unwrap();
+        match *slot {
+            Some(i) => i,
+            None => {
+                let i = a.get_messages().row_count();
+                let mut rows: Vec<AiMessageRow> = (0..i)
+                    .map(|j| a.get_messages().row_data(j).unwrap_or_default())
+                    .collect();
+                rows.push(AiMessageRow {
+                    side: 0,
+                    pending: true,
+                    text: SharedString::new(),
+                });
+                a.set_messages(slint::ModelRc::new(slint::VecModel::from(rows)));
+                *slot = Some(i);
+                i
+            }
+        }
+    };
+    let mut rows: Vec<AiMessageRow> = (0..a.get_messages().row_count())
+        .map(|i| a.get_messages().row_data(i).unwrap_or_default())
+        .collect();
+    if let Some(row) = rows.get_mut(idx) {
+        row.text = text.into();
+        if final_text {
+            row.pending = false;
+        }
+    }
+    a.set_messages(slint::ModelRc::new(slint::VecModel::from(rows)));
+    if final_text {
+        *ASR_ROW.lock().unwrap() = None;
+    }
 }
 
 fn finalize(a: &AiAssistantState) {

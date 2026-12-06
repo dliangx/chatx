@@ -256,8 +256,16 @@ impl LlamaBackend {
         let mut decoder = encoding_rs::UTF_8.new_decoder();
         let mut out = String::new();
 
+        // Auto-clear the cancellation flag at the start of a new generation so
+        // a stale cancel from a prior turn doesn't immediately abort this one.
+        crate::begin_generation();
+
         let mut n_cur = batch.n_tokens();
         for _ in 0..self.max_tokens {
+            // Check for a cancellation request (e.g. barge-in interrupt).
+            if crate::is_cancelled() {
+                break;
+            }
             let token = sampler.sample(&ctx, batch.n_tokens() - 1);
             sampler.accept(token);
             if self.model.vocab().is_eog(token) {

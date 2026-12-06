@@ -31,9 +31,37 @@ pub mod conversation;
 #[cfg(feature = "llama")]
 pub mod llama;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use thiserror::Error;
 
 pub use conversation::{Conversation, Message, Role};
+
+/// Set to `true` to cancel an in-flight [`Llm::generate`] call. Backends check
+/// this between tokens and stop decoding early (the partial text generated so
+/// far is still returned, so the caller can use or discard it as needed).
+///
+/// Call [`cancel_generation`] before starting the *next* turn; the flag is
+/// auto-cleared at the start of every `generate`.
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/// Request the currently-running `generate` to stop as soon as the backend
+/// notices (between tokens). No-op if no generation is in flight.
+pub fn cancel_generation() {
+    CANCELLED.store(true, Ordering::SeqCst);
+}
+
+/// True while a cancellation has been requested for the current generation.
+pub fn is_cancelled() -> bool {
+    CANCELLED.load(Ordering::SeqCst)
+}
+
+/// Clear the cancellation flag. Backends call this at the start of every
+/// `generate` so a stale cancel from a prior turn does not immediately abort
+/// the next one.
+pub fn begin_generation() {
+    CANCELLED.store(false, Ordering::SeqCst);
+}
 
 /// Errors surfaced by the agent runtime.
 #[derive(Debug, Error)]

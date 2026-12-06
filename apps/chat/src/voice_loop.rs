@@ -42,14 +42,97 @@ type MicBuf = Arc<Mutex<Vec<u8>>>;
 /// loop cannot grow it unbounded.
 const MIC_BUF_CAP: usize = 30 * 48_000 * 2 * 2;
 
-// Energy endpointing tuning (16 kHz). Speech RMS is typically 0.02–0.3;
-// noise/silence is < 0.01.
+// Energy endpointing tuning (16 kHz). Instead of fixed absolute thresholds
+// (which misfire on TV/music/noise and drop quiet speech), the start/end
+// thresholds are derived from a running *noise floor* estimate (below), the
+// way fast-vad / minutes' Rust VADs do it: `threshold = noise_floor × k`.
 const FRAME_SAMPLES: usize = 160; // 10 ms @ 16 kHz
-const START_RMS: f32 = 0.028; // speech start threshold
-const END_RMS: f32 = 0.018; // speech-end (silence) threshold
-const END_SILENCE_FRAMES: usize = 80; // ~800 ms of silence ends an utterance
+// Noise-floor estimation. The floor is the 60th percentile of the last
+// NOISE_WINDOW idle (non-utterance) frames — a robust "background level" that
+// ignores both loud speech/transient outliers and the single quietest frame.
+// (A fast-attack mean rises into speech; a min-envelope collapses to near-
+// silence; a percentile sits solidly in the background cluster — the approach
+// WebRTC/VAD use.)
+const NOISE_WINDOW: usize = 100; // ~1 s of idle frames to estimate from
+const NOISE_MIN_SAMPLES: usize = 20; // use init floor until we have this many
+const NOISE_PCT: usize = 60; // 60th percentile = background level
+const NOISE_FLOOR_INIT: f32 = 0.01; // floor before the buffer fills
+const NOISE_FLOOR_MIN: f32 = 0.003; // clamp on the estimated floor itself
+const NOISE_FLOOR_MAX: f32 = 0.03; // clamp on the estimated floor itself
+const NOISE_START_MULT: f32 = 3.0; // speech start when rms > floor × this
+const NOISE_START_MIN: f32 = 0.022; // absolute floor for the start gate
+// Silence gate for ending an utterance: a frame counts as silence when
+// `rms < end`. Keep this LOW (just above background) so ordinary speech dips
+// and breaths do NOT register as silence — that over-aggressive gate is what
+// fragments a continuous sentence into pieces. A real pause then has to
+// persist for END_SILENCE_FRAMES before the turn closes.
+const NOISE_END_MULT: f32 = 1.4; // end gate = floor × this (only true quiet counts)
+const NOISE_END_MIN: f32 = 0.01; // keep the end gate above true digital silence
+const NOISE_END_MAX: f32 = 0.05; // keep the end gate below real speech
+const END_SILENCE_FRAMES: usize = 65; // ~65 ms of sustained silence ends an utterance
 const MIN_UTTERANCE_FRAMES: usize = 30; // ~300 ms — ignore blips
 const MAX_UTTERANCE_FRAMES: usize = 6000; // ~60 s — cut long rambles
+
+// Barge-in (user interrupts the assistant). Only checked while the speaker is
+// idle — without AEC we can't trust the mic while the speaker is loud. When the
+// mic reads over BARGE_IN_RMS we confirm it's *sustained* speech (a cough or
+// keyboard click won't stay loud for BARGE_IN_SAMPLES × BARGE_IN_SAMPLE_MS ≈
+// 180 ms) before we actually interrupt.
+const BARGE_IN_RMS: f32 = 0.05; // mic RMS must exceed this to count as speech
+const BARGE_IN_SAMPLES: usize = 6; // consecutive loud samples to confirm
+const BARGE_IN_SAMPLE_MS: u64 = 30; // spacing between confirmation samples
+
+/// Running noise-floor estimate (60th percentile of recent idle frames) plus
+/// the start/end thresholds derived from it. Fed only by idle (non-utterance)
+/// frames — the "update only on silence frames" rule fast-vad / minutes' Rust
+/// VADs use — so speech itself can never contaminate the background level.
+struct NoiseFloor {
+    buf: VecDeque<f32>,
+    cap: usize,
+    floor: f32,
+    start: f32,
+    end: f32,
+}
+
+impl NoiseFloor {
+    fn new() -> Self {
+        let floor = NOISE_FLOOR_INIT;
+        Self {
+            buf: VecDeque::new(),
+            cap: NOISE_WINDOW,
+            floor,
+            start: (floor * NOISE_START_MULT).max(NOISE_START_MIN),
+            end: (floor * NOISE_END_MULT).clamp(NOISE_END_MIN, NOISE_END_MAX),
+        }
+    }
+
+    /// Feed one idle (non-utterance) frame's RMS and recompute the start/end
+    /// thresholds from the (possibly updated) floor.
+    fn update(&mut self, rms: f32) {
+        self.buf.push_back(rms);
+        if self.buf.len() > self.cap {
+            self.buf.pop_front();
+        }
+        if self.buf.len() < NOISE_MIN_SAMPLES {
+            return; // not enough samples yet — keep the initial floor
+        }
+        let mut arr: Vec<f32> = self.buf.iter().copied().collect();
+        let floor = percentile(&mut arr, NOISE_PCT).clamp(NOISE_FLOOR_MIN, NOISE_FLOOR_MAX);
+        self.floor = floor;
+        self.end = (floor * NOISE_END_MULT).clamp(NOISE_END_MIN, NOISE_END_MAX);
+        self.start = (floor * NOISE_START_MULT).max(NOISE_START_MIN);
+    }
+}
+
+/// `pct`th (0..=100) percentile of `samples` (sorted in place first).
+fn percentile(samples: &mut [f32], pct: usize) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    samples.sort_by(f32::total_cmp);
+    let rank = (pct.min(100) * (samples.len() - 1)) / 100;
+    samples[rank]
+}
 
 /// The active voice loop's stop flag (`Some` while a loop is running or its
 /// launcher is in flight). `None` = "stopped / safe to open a new mic".
@@ -105,14 +188,14 @@ fn is_muted() -> bool {
 
 /// Build the VAD + STT engines. Returns an error if models are not available.
 fn build_engines() -> Result<(Box<dyn Vad>, Box<dyn Stt>), String> {
-    let vad_dir = crate::models::ensure_vad()
-        .ok_or_else(|| "VAD model not downloaded".to_string())?;
+    let vad_dir =
+        crate::models::ensure_vad().ok_or_else(|| "VAD model not downloaded".to_string())?;
     let vad: Box<dyn Vad> = SileroVad::load(vad_dir.join("model.onnx"))
         .map(Box::new)
         .map_err(|e| format!("VAD load failed: {e}"))?;
 
-    let stt_dir = crate::models::selected_stt_dir()
-        .ok_or_else(|| "STT model not downloaded".to_string())?;
+    let stt_dir =
+        crate::models::selected_stt_dir().ok_or_else(|| "STT model not downloaded".to_string())?;
     let stt: Box<dyn Stt> = QwenStt::load(&stt_dir)
         .map(Box::new)
         .map_err(|e| format!("STT load failed: {e}"))?;
@@ -294,6 +377,22 @@ fn run_loop(
     let mut active = false;
     let mut silence_frames = 0usize;
     let mut stt_stream: Option<Box<dyn voice::SttStream>> = None;
+    // Running noise-floor estimate → start/end thresholds (see NoiseFloor).
+    let mut floor = NoiseFloor::new();
+    // Log the floor + thresholds once per second so they're visible in the log.
+    let mut floor_log = std::time::Instant::now();
+    let mut log_floor = |floor: &NoiseFloor| {
+        if floor_log.elapsed() < std::time::Duration::from_secs(1) {
+            return;
+        }
+        floor_log = std::time::Instant::now();
+        tracing::info!(
+            "[voice] noise floor={:.4}  start>{:.4}  end<{:.4}",
+            floor.floor,
+            floor.start,
+            floor.end
+        );
+    };
     // Anti-echo mute window is process-wide (see MUTE_UNTIL_MS) so the
     // typed-reply path (`speak_reply`) can set it too; this loop only reads it.
 
@@ -325,25 +424,47 @@ fn run_loop(
             let rms = rms(&frame);
 
             if !active {
-                if rms >= START_RMS {
+                // Idle (not mid-utterance): feed this frame into the low-
+                // envelope noise floor and recompute the adaptive thresholds.
+                floor.update(rms);
+                log_floor(&floor);
+                if rms >= floor.start {
                     active = true;
                     silence_frames = 0;
                     speech = vec![];
                     // Start streaming STT session
                     stt_stream = stt.init_streaming().ok();
-                    tracing::info!("[voice] STT streaming session started");
+                    tracing::info!(
+                        "[voice] STT streaming session started (rms={:.4} > start={:.4}, floor={:.4})",
+                        rms,
+                        floor.start,
+                        floor.floor
+                    );
                 }
             } else {
                 speech.extend_from_slice(&frame);
 
-                // Feed audio to streaming STT (inference triggers every ~2s internally)
+                // Feed audio to streaming STT (inference triggers every ~1s internally).
+                // Push partial results to UI for real-time display.
                 if let Some(ref mut s) = stt_stream {
                     if let Ok(Some(partial)) = s.feed_audio(&frame) {
-                        tracing::debug!("[voice] STT partial: {partial:?}");
+                        tracing::info!("[voice] STT partial: {partial:?}");
+                        // Stream the running transcript into the conversation as
+                        // it grows — the same streaming the assistant's reply
+                        // gets — instead of flashing it only at the end.
+                        crate::ai::push_asr_partial(partial);
                     }
                 }
 
-                silence_frames = if rms < END_RMS { silence_frames + 1 } else { 0 };
+                // In speech: the floor must NOT be updated with this frame,
+                // otherwise speech energy would contaminate the noise estimate
+                // (the "only on silence frames" rule). Silence ends the
+                // utterance once it drops below the adaptive end threshold.
+                silence_frames = if rms < floor.end {
+                    silence_frames + 1
+                } else {
+                    0
+                };
 
                 let n_frames = speech.len() / FRAME_SAMPLES;
                 let done = silence_frames >= END_SILENCE_FRAMES || n_frames >= MAX_UTTERANCE_FRAMES;
@@ -357,13 +478,33 @@ fn run_loop(
                         None
                     };
 
-                    let played = handle_utterance(audio, vad, stt, &speech, text, stop);
+                    let (played, barged) =
+                        handle_utterance(audio, vad, stt, &speech, text, stop, mic);
                     speech.clear();
                     active = false;
                     silence_frames = 0;
                     if played > 0.0 {
-                        mute_for((played * 1000.0) as u64);
-                        tracing::info!("[voice] muting mic for {:.1}s (anti-echo)", played);
+                        if barged {
+                            // Barge-in: `play_paced` already waited for the
+                            // speaker to finish its tail, and the user is
+                            // mid-sentence on the NEW utterance — keep the mic
+                            // open so the next words aren't lost.
+                            tracing::info!("[voice] barge-in — skipping anti-echo mute");
+                        } else {
+                            // Mute only for the audio the speaker has NOT yet
+                            // played (the queued tail), not the whole reply.
+                            // `remaining_time()` decays in real time as the
+                            // speaker drains, so the mute window and the
+                            // remaining playback expire together — the mic
+                            // reopens the instant the AI goes quiet, instead of
+                            // eating the start of the user's next utterance.
+                            let rem_ms = (audio.remaining_time() * 1000.0).round() as u64 + 300;
+                            mute_for(rem_ms);
+                            tracing::info!(
+                                "[voice] muting mic for {:.2}s (anti-echo, until speaker drains)",
+                                rem_ms as f32 / 1000.0
+                            );
+                        }
                     }
                 }
             }
@@ -391,7 +532,8 @@ fn handle_utterance(
     utterance_16k: &[f32],
     streaming_text: Option<String>,
     stop: &AtomicBool,
-) -> f32 {
+    mic: &MicBuf,
+) -> (f32, bool) {
     let cancelled = || {
         if stop.load(Ordering::Relaxed) {
             tracing::info!("[voice] stop requested — skipping remaining steps");
@@ -402,7 +544,7 @@ fn handle_utterance(
     };
 
     if cancelled() {
-        return 0.0;
+        return (0.0, false);
     }
 
     // Use streaming result if available, otherwise fallback to one-shot transcribe.
@@ -410,53 +552,65 @@ fn handle_utterance(
         tracing::info!("[voice] using streaming transcript");
         t
     } else {
-        // Fallback: VAD-trim and transcribe offline.
-        let segs = vad.detect(utterance_16k).unwrap_or_default();
+        // Fallback: VAD-trim and transcribe offline. Log a VAD failure instead
+        // of silently swallowing it (the old `unwrap_or_default` hid any real
+        // error, so a broken model looked identical to "no speech detected").
+        let segs = match vad.detect(utterance_16k) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("[voice] VAD detect failed — using full region: {e}");
+                Vec::new()
+            }
+        };
         let (seg_start, seg_end) = if segs.is_empty() {
             (0, utterance_16k.len())
         } else {
             let start = segs.iter().map(|s| s.start).min().unwrap_or(0);
-            let end = segs.iter().map(|s| s.end).max().unwrap_or(utterance_16k.len());
+            let end = segs
+                .iter()
+                .map(|s| s.end)
+                .max()
+                .unwrap_or(utterance_16k.len());
             (start, end.min(utterance_16k.len()).max(start))
         };
         let region = &utterance_16k[seg_start..seg_end];
         if region.len() < MIN_UTTERANCE_FRAMES * FRAME_SAMPLES {
-            tracing::debug!("[voice] utterance too short ({} samples) — skipped", region.len());
-            return 0.0;
+            tracing::debug!(
+                "[voice] utterance too short ({} samples) — skipped",
+                region.len()
+            );
+            return (0.0, false);
         }
-        tracing::info!("[voice] utterance captured: {:.1}s (offline fallback)", region.len() as f32 / 16000.0);
+        tracing::info!(
+            "[voice] utterance captured: {:.1}s (offline fallback)",
+            region.len() as f32 / 16000.0
+        );
         match stt.transcribe(region) {
             Ok(t) => t,
             Err(e) => {
                 tracing::warn!("[voice] STT failed: {e}");
-                return 0.0;
+                return (0.0, false);
             }
         }
     };
     tracing::info!("[voice] transcribed: {text:?}");
 
-    // Flash the transcript in the UI + persist the user turn
+    // Finalize the streamed user row (create it if no partials ever came in,
+    // e.g. the offline path) and persist the user turn.
+    crate::ai::push_asr_final(text.clone());
     crate::persist_voice_user_turn(text.clone());
-    if let Some(weak) = ui_weak() {
-        let t = text.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            let Some(ui) = weak.upgrade() else { return };
-            ui.global::<crate::AiAssistantState>()
-                .set_voice_heard(slint::SharedString::from(t));
-        });
-    }
 
     if cancelled() {
-        return 0.0;
+        return (0.0, false);
     }
     let sentence_rx = match crate::ai::voice_turn_stream(&text) {
         Ok(rx) => rx,
         Err(e) => {
             tracing::warn!("[voice] LLM turn failed: {e}");
-            return 0.0;
+            return (0.0, false);
         }
     };
-    play_paced(audio, &sentence_rx, &cancelled)
+    play_paced(audio, &sentence_rx, &cancelled, mic)
 }
 
 /// Paced streaming playback: consume the LLM's sentence stream, synthesize
@@ -479,21 +633,31 @@ fn play_paced(
     audio: &mut audio::Audio,
     sentence_rx: &std::sync::mpsc::Receiver<String>,
     cancelled: &impl Fn() -> bool,
-) -> f32 {
+    mic: &MicBuf,
+) -> (f32, bool) {
+    // Returns (played_seconds, barged_in). `barged_in` tells the caller to skip
+    // the anti-echo mute so the mic stays open for the user's new utterance.
     use std::sync::mpsc::TryRecvError;
 
-    // TTS off (icon greyed) — text-only mode: don't synthesize/play anything.
+    // TTS off (icon greyed) — text-only mode: no synthesis/playback, so there's
+    // nothing to barge into and no speaker to worry about. We MUST drain the
+    // sentence channel until the actor disconnects (LLM done) so the full reply
+    // is rendered and its Row/Text/Done events land on the shared OUT channel
+    // before the voice loop starts the next utterance's ASR (otherwise they
+    // interleave and scramble the UI).
     if !crate::tts_proc::tts_enabled() {
-        return 0.0;
+        while sentence_rx.recv().is_ok() {}
+        return (0.0, false);
     }
 
     let (out_rate, out_ch) = match audio.start_output() {
         Ok(rc) => rc,
         Err(e) => {
             tracing::warn!("[voice] start_output failed: {e}");
-            return 0.0;
+            return (0.0, false);
         }
     };
+    let mut barged = false;
 
     let mut pending: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     let mut llm_done = false;
@@ -530,6 +694,31 @@ fn play_paced(
             break 'outer;
         }
 
+        // Barge-in check, every iteration (not just while waiting on the LLM):
+        // the user may start a new sentence at any point between two of the
+        // assistant's sentences. We only trust the mic while the speaker is
+        // (nearly) idle — no AEC, so while the speaker is loud we can't tell
+        // the user's voice from the AI's echo. `remaining_time()` is the
+        // speaker's queued-audio seconds, so `< 0.4` means "not sounding".
+        // When the mic is loud we do a short *sustained* confirmation (a cough
+        // or keyboard click won't stay loud for this long) before interrupting.
+        if audio.remaining_time() < 0.4 && mic_recent_rms(mic, 2 * 48_000) > BARGE_IN_RMS {
+            let mut sustained = true;
+            for _ in 0..BARGE_IN_SAMPLES {
+                std::thread::sleep(std::time::Duration::from_millis(BARGE_IN_SAMPLE_MS));
+                if mic_recent_rms(mic, 2 * 48_000) <= BARGE_IN_RMS {
+                    sustained = false;
+                    break;
+                }
+            }
+            if sustained {
+                tracing::info!("[voice] barge-in detected — interrupting reply");
+                barged = true;
+                crate::ai::cancel_turn();
+                break 'outer;
+            }
+        }
+
         let done = top_up(sentence_rx, &mut pending);
         if done {
             llm_done = true;
@@ -539,15 +728,18 @@ fn play_paced(
             if llm_done {
                 break 'outer;
             }
-            // No sentence ready yet — block until the LLM emits the next one.
-            match sentence_rx.recv_timeout(std::time::Duration::from_secs(120)) {
-                Ok(s) => {
+            // No sentence ready yet — wait for the LLM to emit the next one.
+            // Poll in short (~30 ms) slices so the top-of-loop barge-in check
+            // keeps running; a 120 s timeout guards against a hung LLM.
+            let wait_start = std::time::Instant::now();
+            loop {
+                if let Ok(s) = sentence_rx.recv_timeout(std::time::Duration::from_millis(30)) {
                     let s = s.trim().to_string();
                     if !s.is_empty() {
                         pending.push_back(s);
+                        break;
                     }
-                }
-                Err(_) => {
+                } else if wait_start.elapsed() > std::time::Duration::from_secs(120) {
                     break 'outer;
                 }
             }
@@ -631,17 +823,31 @@ fn play_paced(
 
     // Stopped by the user (mic button) mid-reply: silence the speaker now
     // instead of letting already-queued sentences drain — that drain is the
-    // "stop button lags" tail. Only flush if we actually bailed early.
+    // "stop button lags" tail.
     if cancelled() {
         audio.stop_output();
+    } else if barged {
+        // Barge-in "natural tail": let the already-queued audio finish playing
+        // (a human-like wrap-up) BEFORE handing back to the mic. Without this,
+        // run_loop would start capturing/ASR-ing the new utterance while the old
+        // TTS is still sounding, and (no AEC) that leftover echo would bleed
+        // into the new transcript. Wait for the speaker to drain, capped so a
+        // stuck device can't wedge us.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while audio.remaining_time() > 0.05 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        audio.stop_output();
+        tracing::info!("[voice] barge-in tail finished; mic released for new utterance");
     }
 
     tracing::info!(
-        "[voice] TTS reply done: {:.1}s over {} sentence(s)",
+        "[voice] TTS reply done: {:.1}s over {} sentence(s){}",
         total_played,
-        synthed
+        synthed,
+        if barged { " [barge-in]" } else { "" }
     );
-    total_played
+    (total_played, barged)
 }
 
 /// Reduce LLM markdown/emoji to something the TTS g2p frontend can handle.
@@ -733,6 +939,30 @@ fn synth_one(text: &str) -> Result<SynthAudio, String> {
         return Err("sentence had no speech-able text".to_string());
     }
     crate::tts_proc::tts_synth(&text).map_err(|e| format!("TTS synth failed: {e}"))
+}
+
+/// Peek the mic buffer (without draining) and compute a rough RMS over the
+/// most recent `n_bytes` of s16le data. Used for barge-in detection while
+/// `play_paced` is blocking on the LLM — the mic is the only way to know
+/// "the user started talking again" while the speaker is idle.
+fn mic_recent_rms(mic: &MicBuf, n_bytes: usize) -> f32 {
+    let g = mic.lock().unwrap();
+    let len = g.len();
+    if len < 2 {
+        return 0.0;
+    }
+    let start = (len - n_bytes).max(0);
+    let recent = &g[start..];
+    let n = recent.len() / 2;
+    if n == 0 {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0f64;
+    for i in 0..n {
+        let v = i16::from_le_bytes([recent[i * 2], recent[i * 2 + 1]]);
+        sum_sq += (v as f64) * (v as f64);
+    }
+    (sum_sq / n as f64).sqrt() as f32 / 32768.0
 }
 
 /// RMS energy of a 16 kHz mono frame (f32 in [-1, 1]).
@@ -859,8 +1089,7 @@ pub fn speak_reply(text: &str) {
             // guess) is what fixes the "reply stops early" bug when synthesis is
             // slower than real time. Cap the wait so a stuck audio device can't
             // wedge us forever.
-            let deadline = std::time::Instant::now()
-                + std::time::Duration::from_secs(5 * 60);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5 * 60);
             loop {
                 // Stop requested: silence immediately instead of waiting out
                 // the queue (which could be minutes).
@@ -872,9 +1101,7 @@ pub fn speak_reply(text: &str) {
                 if rem == 0 || std::time::Instant::now() >= deadline {
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(
-                    rem.min(100).max(1),
-                ));
+                std::thread::sleep(std::time::Duration::from_millis(rem.min(100).max(1)));
             }
             tracing::info!(
                 "[voice] speak_reply: typed-reply TTS done over {} sentence(s), {} played",
