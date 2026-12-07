@@ -28,10 +28,15 @@ sherpa-onnx = { version = "2.0.3", optional = true }
 extract-speech = { version = "0.9.1", default-features = false, features = ["candle"], optional = true }
 
 # STT — Qwen3-ASR via Candle (native streaming).
-# macOS: Metal GPU (default feature)
-[target.'cfg(target_os = "macos")'.dependencies]
+# macOS / iOS: Metal GPU (default feature)
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 qwen3-asr = { version = "0.2.2", optional = true }
 
 # Linux / Windows: CUDA GPU
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 qwen3-asr = { version = "0.2.2", optional = true, default-features = false, features = ["cuda"] }
+
+# Android: Candle CPU (no Metal/CUDA). `default-features = false` drops the
+# macOS `metal` feature so `best_device()` falls back to `Device::Cpu`.
+[target.'cfg(target_os = "android")'.dependencies]
+qwen3-asr = { version = "0.2.2", optional = true, default-features = false }
