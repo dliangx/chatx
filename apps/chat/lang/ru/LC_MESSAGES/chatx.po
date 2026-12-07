@@ -459,3 +459,15 @@ msgstr "Выбрать"
 
 msgid "Retry"
 msgstr "Повторить"
+
+msgid "Voice gate (owner enrollment)"
+msgstr "Голосовой шлюз (регистрация владельца)"
+
+msgid "Enroll my voice"
+msgstr "Зарегистрировать мой голос"
+
+msgid "Recording…"
+msgstr "Запись…"
+
+msgid "Enroll"
+msgstr "Зарегистрировать"

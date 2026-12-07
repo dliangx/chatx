@@ -459,3 +459,15 @@ msgstr "选择"
 
 msgid "Retry"
 msgstr "重试"
+
+msgid "Voice gate (owner enrollment)"
+msgstr "声纹门禁（主人注册）"
+
+msgid "Enroll my voice"
+msgstr "录入我的声纹"
+
+msgid "Recording…"
+msgstr "录制中…"
+
+msgid "Enroll"
+msgstr "录入"

@@ -1230,13 +1230,27 @@ fn enroll_msg(zh: &str, en: &str) -> String {
     }
 }
 
-/// Push a one-line status message to the AI-assistant UI.
+/// Push a one-line status message to the AI-assistant UI (the enrollment
+/// status line under the Enroll button). Classifies the message into a
+/// `kind` (progress / success / error) so the view can color it without
+/// doing string matching (Slint has no `.contains`).
 fn push_ui_status(msg: impl AsRef<str> + Send) {
+    let m = msg.as_ref();
+    let kind = if m.starts_with('✓') {
+        "success"
+    } else if m.starts_with('⚠') {
+        "error"
+    } else {
+        "progress"
+    };
     if let Some(weak) = ui_weak() {
-        let s = slint::SharedString::from(msg.as_ref());
+        let s = slint::SharedString::from(m);
+        let k = slint::SharedString::from(kind);
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = weak.upgrade() {
-                ui.global::<crate::AiAssistantState>().set_voice_heard(s);
+                let st = ui.global::<crate::AiAssistantState>();
+                st.set_enroll_status(s);
+                st.set_enroll_status_kind(k);
             }
         });
     }

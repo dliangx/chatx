@@ -459,3 +459,15 @@ msgstr "Auswählen"
 
 msgid "Retry"
 msgstr "Erneut versuchen"
+
+msgid "Voice gate (owner enrollment)"
+msgstr "Stimmenschloss (Halter-Registrierung)"
+
+msgid "Enroll my voice"
+msgstr "Meine Stimme registrieren"
+
+msgid "Recording…"
+msgstr "Aufnahme…"
+
+msgid "Enroll"
+msgstr "Registrieren"

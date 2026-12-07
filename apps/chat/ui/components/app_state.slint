@@ -406,6 +406,14 @@ export global AiAssistantState {
     /// button in the model picker). While true the button is disabled and the
     /// status line shows the progress.
     in-out property <bool> enroll-busy: false;
+    /// Last enrollment status line ("" = idle). Rust pushes progress here:
+    /// "🎙 正在录音…", "✓ 说话人已录入…", "⚠ 录入失败…" etc. The view shows
+    /// it under the Enroll button.
+    in property <string> enroll-status: "";
+    /// Classification of the last `enroll-status` message: "" (idle),
+    /// "progress", "success" or "error". Rust sets it so the view can pick a
+    /// color without needing string-matching (Slint has no `.contains`).
+    in property <string> enroll-status-kind: "";
     /// Tap the "Enroll voice" button: Rust captures ~4 s of mic audio and
     /// enrolls it as the owner (download ECAPA model if needed).
     callback enroll-voice();

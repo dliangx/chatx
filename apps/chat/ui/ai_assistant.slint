@@ -930,12 +930,20 @@ export component AiAssistantView inherits Rectangle {
                                     width: 100%;
                                     height: 22px;
                                     font-size: 11px;
-                                    color: Theme.fg-muted;
+                                    color: AiAssistantState.enroll-status != ""
+                                        ? (AiAssistantState.enroll-status-kind == "success"
+                                            ? Theme.success
+                                            : AiAssistantState.enroll-status-kind == "error"
+                                                ? Theme.danger
+                                                : Theme.fg-muted)
+                                        : Theme.fg-muted;
                                     overflow: elide;
                                     vertical-alignment: center;
-                                    text: (AppState.lang == "zh_CN" || AppState.lang == "zh")
-                                        ? "点「Enroll」后朗读：今天天气不错，我们出去走走吧，顺便买点水果回来。"
-                                        : "Tap Enroll, then read aloud: The weather is nice today, let's go for a walk and pick up some fruit on the way.";
+                                    text: AiAssistantState.enroll-status != ""
+                                        ? AiAssistantState.enroll-status
+                                        : (AppState.lang == "zh_CN" || AppState.lang == "zh")
+                                            ? "点「Enroll」后朗读：今天天气不错，我们出去走走吧，顺便买点水果回来。"
+                                            : "Tap Enroll, then read aloud: The weather is nice today, let's go for a walk and pick up some fruit on the way.";
                                 }
                             }
 

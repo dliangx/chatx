@@ -459,3 +459,15 @@ msgstr "選択"
 
 msgid "Retry"
 msgstr "再試行"
+
+msgid "Voice gate (owner enrollment)"
+msgstr "ボイスゲート（本人登録）"
+
+msgid "Enroll my voice"
+msgstr "自分の声を登録する"
+
+msgid "Recording…"
+msgstr "録音中…"
+
+msgid "Enroll"
+msgstr "登録"

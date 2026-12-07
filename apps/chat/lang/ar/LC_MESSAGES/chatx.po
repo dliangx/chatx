@@ -459,3 +459,15 @@ msgstr "تحديد"
 
 msgid "Retry"
 msgstr "إعادة المحاولة"
+
+msgid "Voice gate (owner enrollment)"
+msgstr "بوابة الصوت (تسجيل المالك)"
+
+msgid "Enroll my voice"
+msgstr "تسجيل صوتي"
+
+msgid "Recording…"
+msgstr "جارٍ التسجيل…"
+
+msgid "Enroll"
+msgstr "تسجيل"
