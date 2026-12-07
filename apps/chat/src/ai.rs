@@ -622,6 +622,13 @@ pub fn pump(weak: slint::Weak<MainWindow>) {
     });
 }
 
+/// Append a new chat row in place.
+///
+/// **In-place** (`push_row`) rather than rebuilding the whole model: replacing
+/// `set_messages(VecModel::from(all_rows))` on every token/row used to tear
+/// down and recreate *every* bubble `TextInput`, which is what made the whole
+/// list flicker (cursors/layers resetting) while a reply streamed. Pushing a
+/// single row only invalidates that one bubble.
 fn push_row(a: &AiAssistantState, row: AiMessageRow) {
     use slint::Model as _;
     // A new row means a turn is starting. Arm `busy` so the auto-scroll timer
@@ -631,25 +638,19 @@ fn push_row(a: &AiAssistantState, row: AiMessageRow) {
     // slint `send()` that arms `busy` for typed messages — which is why voice
     // replies used to need a manual scroll-to-bottom.
     a.set_busy(true);
-    let mut rows: Vec<AiMessageRow> = (0..a.get_messages().row_count())
-        .map(|i| a.get_messages().row_data(i).unwrap_or_default())
-        .collect();
-    rows.push(row);
-    a.set_messages(slint::ModelRc::new(slint::VecModel::from(rows)));
+    let _ = a.get_messages().push_row(row);
 }
 
+/// Append a streamed LLM token to the last (assistant) row, in place.
 fn append_token(a: &AiAssistantState, tok: String) {
     use slint::Model as _;
     let n = a.get_messages().row_count();
     if n == 0 {
         return;
     }
-    let mut rows: Vec<AiMessageRow> = (0..n)
-        .map(|i| a.get_messages().row_data(i).unwrap_or_default())
-        .collect();
-    let last = rows.last_mut().unwrap();
+    let mut last = a.get_messages().row_data(n - 1).unwrap_or_default();
     last.text = format!("{}{}", last.text, tok).into();
-    a.set_messages(slint::ModelRc::new(slint::VecModel::from(rows)));
+    a.get_messages().set_row_data(n - 1, last);
 }
 
 /// Update (or create, on first call) the voice transcript's user row in place,
@@ -657,37 +658,32 @@ fn append_token(a: &AiAssistantState, tok: String) {
 /// running transcript so far; `final_text` marks the end (clears pending).
 fn set_user_row(a: &AiAssistantState, text: String, final_text: bool) {
     use slint::Model as _;
-    // Create the user row on the first ASR event of a turn.
+    // Create the user row on the first ASR event of a turn (in place — just
+    // push a single new row, don't rebuild the whole model).
     let idx = {
         let mut slot = ASR_ROW.lock().unwrap();
         match *slot {
             Some(i) => i,
             None => {
                 let i = a.get_messages().row_count();
-                let mut rows: Vec<AiMessageRow> = (0..i)
-                    .map(|j| a.get_messages().row_data(j).unwrap_or_default())
-                    .collect();
-                rows.push(AiMessageRow {
+                let _ = a.get_messages().push_row(AiMessageRow {
                     side: 0,
                     pending: true,
                     text: SharedString::new(),
                 });
-                a.set_messages(slint::ModelRc::new(slint::VecModel::from(rows)));
                 *slot = Some(i);
                 i
             }
         }
     };
-    let mut rows: Vec<AiMessageRow> = (0..a.get_messages().row_count())
-        .map(|i| a.get_messages().row_data(i).unwrap_or_default())
-        .collect();
-    if let Some(row) = rows.get_mut(idx) {
-        row.text = text.into();
-        if final_text {
-            row.pending = false;
-        }
+    // Update the existing row in place (only that bubble invalidates).
+    let row = a.get_messages().row_data(idx).unwrap_or_default();
+    let mut row = row;
+    row.text = text.into();
+    if final_text {
+        row.pending = false;
     }
-    a.set_messages(slint::ModelRc::new(slint::VecModel::from(rows)));
+    a.get_messages().set_row_data(idx, row);
     if final_text {
         *ASR_ROW.lock().unwrap() = None;
     }
@@ -697,13 +693,10 @@ fn finalize(a: &AiAssistantState) {
     use slint::Model as _;
     let n = a.get_messages().row_count();
     if n > 0 {
-        let mut rows: Vec<AiMessageRow> = (0..n)
-            .map(|i| a.get_messages().row_data(i).unwrap_or_default())
-            .collect();
-        if let Some(last) = rows.last_mut() {
-            last.pending = false;
-        }
-        a.set_messages(slint::ModelRc::new(slint::VecModel::from(rows)));
+        let last = a.get_messages().row_data(n - 1).unwrap_or_default();
+        let mut last = last;
+        last.pending = false;
+        a.get_messages().set_row_data(n - 1, last);
     }
     a.set_busy(false);
     a.set_voice_busy(false);
