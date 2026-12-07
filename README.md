@@ -1,6 +1,6 @@
 <h1 align="center">ChatX</h1>
 
-A cross-platform P2P chat application written in Rust. Private messaging, group chat, voice/video calls, screen sharing, and a social "moment" feed — with end-to-end encryption  and **no media server in the default path**: peers connect directly over libp2p .
+A cross-platform P2P chat application written in Rust. Private messaging, group chat, voice/video calls, screen sharing, a social "moment" feed, and an **on-device AI assistant** (LLM + voice) — with end-to-end encryption and **no media server in the default path**: peers connect directly over libp2p.
 
 ## Screenshots
 
@@ -10,7 +10,7 @@ A cross-platform P2P chat application written in Rust. Private messaging, group 
 
 ## Features
 
-- **P2P messaging** — a libp2p swarm (TCP, QUIC, mDNS, UPNP, relay) for 1:1 and group chat (up to 15 members); end-to-end encryption, so the directory server never sees message contents
+- **P2P messaging** — a libp2p swarm (TCP, QUIC, mDNS, UPNP, relay) for 1:1 and group chat; end-to-end encryption, so the directory server never sees message contents
 - **Voice & video calls** — WebRTC-based calls with H.264 video and cross-platform microphone capture
 - **Screen sharing** — native screen capture on desktop, and ReplayKit / MediaProjection on iOS / Android
 - **Media in chat** — images, voice messages (record and play), camera photos
@@ -48,8 +48,9 @@ Chatx follows a strict three-layer split so each layer can be swapped independen
                               │  C boundary (JNI / ObjC bridge)
                               ▼
 ┌─────────────────────────────────────────────────────────────┐
-│  UI layer — Slint (declarative UI, single shared source)     │
-│  winit backend + renderer: Qt · Software · FemtoVG · Skia    │
+│  UI layer — Slint (declarative UI, single shared source)    │
+│  backend: winit (desktop/iOS) · android-activity (Android)  │
+│  renderer: Skia (all targets)                               │
 └────────────────────────────┬────────────────────────────────┘
                               │  Rust API (images, callbacks)
                               ▼
@@ -61,7 +62,7 @@ Chatx follows a strict three-layer split so each layer can be swapped independen
 └─────────────────────────────────────────────────────────────┘
 ```
 
-- **Slint backends** (probed in the order Qt → winit → built-in): ChatX uses the cross-platform winit windowing layer on every OS. On desktop it renders through Skia / Metal (macOS) / OpenGL; on iOS it forces the Skia renderer so the same UI sources compile to a device build with no extra code.
+- **Slint backends & renderers** — chosen at compile time via Cargo features (not probed at runtime): desktop (macOS/Windows/Linux) and iOS build on the cross-platform **winit** windowing backend, while Android builds on Slint's **android-activity** backend (a native `Activity` host). Every target renders with the **Skia** renderer — Skia drives Metal on Apple hardware, D3D/Vulkan on Windows, and Vulkan or OpenGL on Linux/Android — so the single Slint source tree compiles unchanged into the macOS app, the Windows/Linux builds and the Android/iOS libraries.
 - **Slint renderers**: Slint offers several interchangeable renderers (Qt, software, FemtoVG, Vello, Skia). ChatX uses **Skia** on desktop and iOS for the broadest GPU coverage, plus a custom software compositor for chat bubbles — see below.
 - **Native shell boundary**: on desktop the host is the OS itself; on mobile it's a thin Kotlin/Swift shell. The only Rust↔shell interface is a plain, dependency-free C boundary, so the same ChatX core compiles into the macOS app, the Windows executable, a Linux build and the Android/iOS shared library without code changes.
 
