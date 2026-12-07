@@ -593,33 +593,52 @@ fn run_loop(
                     if done && n_frames >= MIN_UTTERANCE_FRAMES {
                         vad.reset();
 
+                        // Owner-voice gate. Once an owner is enrolled the gate is
+                        // ON: an utterance that is NOT the owner (a different
+                        // person, another device playing audio, the AI's own
+                        // echo) is discarded — NOT transcribed and NOT answered.
+                        // This is what blocks the "crushed/garbled characters"
+                        // that leaked in from other devices' audio. When no owner
+                        // is enrolled the gate is OFF and every utterance is
+                        // processed as before (legacy path).
+                        let gate_on = speaker
+                            .as_deref()
+                            .is_some_and(|sv| sv.has_owner());
+                        let is_owner = speaker
+                            .as_deref()
+                            .is_some_and(|sv| sv.is_owner(&speech));
+                        if gate_on {
+                            if let Ok(Some(s)) = speaker.as_deref().unwrap().score(&speech) {
+                                tracing::info!(
+                                    "[voice] utterance: owner-score={s:.3} (threshold={})",
+                                    voice::speaker::OWNER_THRESHOLD
+                                );
+                            }
+                            if !is_owner {
+                                tracing::info!(
+                                    "[voice] owner gate: not the owner — discarding utterance (no STT/LLM)"
+                                );
+                                // Drop the in-flight streaming session (do not
+                                // finalize — we don't want its transcript).
+                                stt_stream = None;
+                                crate::ai::discard_asr();
+                                speech.clear();
+                                active = false;
+                                silence_frames = 0;
+                                vad_512_buf.clear();
+                                last_vad_prob = None;
+                                continue;
+                            }
+                        } else {
+                            tracing::info!("[voice] utterance: no owner enrolled — gate off, processing all audio");
+                        }
+
                         // Finalize streaming STT
                         let text = if let Some(mut s) = stt_stream.take() {
                             s.finish_streaming().ok()
                         } else {
                             None
                         };
-
-                        // Owner gate: is this the owner's voice? (best-effort;
-                        // `None` speaker or too-short audio → `false`, i.e. the
-                        // legacy pure-energy path.) This is what lets the owner
-                        // barge in mid-reply AND skip the anti-echo mute (no
-                        // "swallowed first word").
-                        let is_owner = speaker
-                            .as_deref()
-                            .is_some_and(|sv| sv.is_owner(&speech));
-                        if let Some(sv) = speaker.as_deref() {
-                            if sv.has_owner() {
-                                if let Ok(Some(s)) = sv.score(&speech) {
-                                    tracing::info!(
-                                        "[voice] utterance: owner-score={s:.3} (threshold={})",
-                                        voice::speaker::OWNER_THRESHOLD
-                                    );
-                                }
-                            } else {
-                                tracing::info!("[voice] utterance: no owner enrolled — gate off");
-                            }
-                        }
 
                         let (played, barged) =
                             handle_utterance(audio, vad, stt, &speech, text, speaker.clone(), in_rate, in_ch, stop, mic);

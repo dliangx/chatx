@@ -45,6 +45,10 @@ enum UiEvent {
     /// The final ASR transcript (voice loop, utterance complete): set the user
     /// row's text and mark it no longer pending.
     UserFinal(String),
+    /// Discard the in-flight ASR user row (voice loop): the utterance was
+    /// rejected by the owner-voice gate (not the owner), so remove the partial
+    /// transcript from the conversation instead of keeping a stray row.
+    UserDiscard,
 }
 
 /// Commands the actor understands.
@@ -472,6 +476,15 @@ pub fn push_asr_final(text: String) {
     }
 }
 
+/// Discard the in-flight ASR user row (utterance rejected by the owner-voice
+/// gate — not the owner, so the partial transcript is removed instead of kept).
+pub fn discard_asr() {
+    ensure_actor();
+    if let Some(tx) = OUT_TX.lock().unwrap().clone() {
+        let _ = tx.send(UiEvent::UserDiscard);
+    }
+}
+
 /// Ask the actor to stop the in-flight LLM generation (barge-in). The backend
 /// stops decoding between tokens; `run_turn` then finalizes the (partial)
 /// reply and emits `Done`, after which the caller can safely start the next
@@ -591,6 +604,7 @@ pub fn pump(weak: slint::Weak<MainWindow>) {
                 UiEvent::Text(tok) => append_token(&a, tok),
                 UiEvent::UserText(partial) => set_user_row(&a, partial, false),
                 UiEvent::UserFinal(final_text) => set_user_row(&a, final_text, true),
+                UiEvent::UserDiscard => discard_user_row(&a),
                 UiEvent::Err(msg) => {
                     a.set_error(SharedString::from(msg));
                     finalize(&a);
@@ -687,6 +701,19 @@ fn set_user_row(a: &AiAssistantState, text: String, final_text: bool) {
     if final_text {
         *ASR_ROW.lock().unwrap() = None;
     }
+}
+
+/// Remove the in-flight ASR user row (the voice loop rejected the utterance via
+/// the owner gate, so the partial transcript should not linger in the view).
+fn discard_user_row(a: &AiAssistantState) {
+    use slint::Model as _;
+    let idx = *ASR_ROW.lock().unwrap();
+    if let Some(idx) = idx {
+        if idx < a.get_messages().row_count() {
+            let _ = a.get_messages().remove_row(idx);
+        }
+    }
+    *ASR_ROW.lock().unwrap() = None;
 }
 
 fn finalize(a: &AiAssistantState) {
