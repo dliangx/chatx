@@ -8100,7 +8100,7 @@ fn create_group_flow(weak: slint::Weak<MainWindow>, picked: Vec<i32>) -> bool {
     let my_peer: String = client.peer_base58();
 
     for username in usernames {
-        let user = match client.resolve_user(&username).map(|ur| ur.user) {
+        let user = match client.resolve_user_registered(&username).map(|ur| ur.user) {
             Ok(u) => u,
             Err(e) => {
                 tracing::warn!("[create_group_flow] resolve_user({username}) failed: {e}");

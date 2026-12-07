@@ -2408,10 +2408,6 @@ impl<D: DirectoryClient + ?Sized + 'static> Client<D> {
         seen.into_iter().collect()
     }
 
-    pub fn resolve_user(&self, user_id: &str) -> anyhow::Result<UserResolve> {
-        self.dir.resolve_user_and_device(user_id)
-    }
-
     pub fn resolve_user_registered(&self, user_id: &str) -> anyhow::Result<UserResolve> {
         self.dir.resolve_user_registered(user_id)
     }
