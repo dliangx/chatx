@@ -73,12 +73,14 @@ impl Kind {
         }
     }
 
-    /// Parse a public kind label (`"stt"` / `"tts"` / `"vad"`) into the internal kind.
+    /// Parse a public kind label (`"stt"` / `"tts"` / `"vad"` / `"speaker"`)
+    /// into the internal kind.
     fn from_label(s: &str) -> Option<Kind> {
         match s {
             "stt" => Some(Kind::Stt),
             "tts" => Some(Kind::Tts),
             "vad" => Some(Kind::Vad),
+            "speaker" => Some(Kind::Speaker),
             _ => None,
         }
     }
@@ -1078,8 +1080,13 @@ fn voice_cancel(kind: Kind, name: &str) {
 }
 
 fn voice_pause_toggle(kind: Kind, name: &str) {
-    let has_session = VOICE.lock().unwrap().stt.pause.contains_key(name)
-        || VOICE.lock().unwrap().tts.pause.contains_key(name);
+    let has_session = {
+        let vm = VOICE.lock().unwrap();
+        vm.stt.pause.contains_key(name)
+            || vm.tts.pause.contains_key(name)
+            || vm.vad.pause.contains_key(name)
+            || vm.speaker.pause.contains_key(name)
+    };
     if has_session {
         {
             let mut vm = VOICE.lock().unwrap();
@@ -1278,69 +1285,49 @@ fn selected_voice_dir(kind: Kind) -> Option<std::path::PathBuf> {
     Some(voice_model_dir(&m.model_id))
 }
 
-/// Ensure the VAD (Silero) model is present and return its directory.
+/// The VAD (Silero) model directory, if its `vad/model.onnx` is present.
 ///
-/// VAD is a ~2 MB single-file model and a hard prerequisite for the loop, so
-/// it is downloaded **synchronously** here (blocking the voice thread, which is
-/// fine — the UI is not blocked) if it is not already on disk. Reuses the same
-/// cache directory the picker would, so a later manual download is a no-op.
+/// The VAD file is downloaded **together with the ASR model** (it ships in the
+/// STT catalog's `files` table as `vad/model.onnx`), so there is no separate
+/// download — ASR progress reaching 100% means VAD is on disk too. This just
+/// resolves the sub-directory the loader reads from.
 ///
-/// Returns the directory on success (model ready), or `None` if no VAD entry is
-/// configured or the download failed (the loop then falls back to its mock VAD).
+/// Returns `<stt-dir>/vad` on success, or `None` when no STT model is selected
+/// or its VAD file is missing (the loop then falls back to its mock VAD).
 pub fn ensure_vad() -> Option<std::path::PathBuf> {
-    let m = voice_catalog(Kind::Vad).into_iter().next()?;
-    let dir = voice_model_dir(&m.model_id);
-    let _ = std::fs::create_dir_all(&dir);
-    for f in &m.files {
-        let dst = voice_file_path(&m.model_id, &f.path);
-        if dst.exists() {
-            continue;
-        }
-        if vad_download_file(&m.model_id, f).is_err() {
-            tracing::warn!("[vad] download of {} failed — using mock VAD", f.path);
-            return None;
-        }
-    }
-    Some(dir)
-}
-
-/// The ECAPA speaker-embedding model's cache directory, if present (all files
-/// on disk). `None` when not configured or not fully downloaded.
-pub fn speaker_dir() -> Option<std::path::PathBuf> {
-    let m = voice_catalog(Kind::Speaker).into_iter().next()?;
-    let dir = voice_model_dir(&m.model_id);
-    if m.files.is_empty() || !m.files.iter().all(|f| voice_file_path(&m.model_id, &f.path).exists()) {
+    let stt_dir = selected_stt_dir()?;
+    let vad_dir = stt_dir.join("vad");
+    if !vad_dir.join("model.onnx").exists() {
         return None;
     }
-    Some(dir)
+    Some(vad_dir)
 }
 
-/// Ensure the speaker-verification (ECAPA) model is present and return its
-/// directory, downloading it synchronously if needed.
-///
-/// Like VAD, the speaker model is a single ~17 MB ONNX file and a soft
-/// prerequisite for the owner-voice gate, so it is downloaded **synchronously**
-/// here (on the enrollment thread, not the UI) when first enrolling. Reuses the
-/// same cache directory the catalog would, so a later manual download is a
-/// no-op. Returns the directory on success, or `None` on download failure (the
-/// voice loop then falls back to the no-speaker / pure-energy path).
-pub fn ensure_speaker() -> Option<std::path::PathBuf> {
-    let m = voice_catalog(Kind::Speaker).into_iter().next()?;
-    let dir = voice_model_dir(&m.model_id);
-    let _ = std::fs::create_dir_all(&dir);
-    for f in &m.files {
-        let dst = voice_file_path(&m.model_id, &f.path);
-        if dst.exists() {
-            continue;
-        }
-        if vad_download_file(&m.model_id, f).is_err() {
-            tracing::warn!("[speaker] download of {} failed — speaker gate disabled", f.path);
-            return None;
-        }
+/// The speaker (CAM++ voice gate) model directory, if present. `None` when the
+/// STT model's `speaker/` companion is missing.
+pub fn speaker_dir() -> Option<std::path::PathBuf> {
+    let stt_dir = selected_stt_dir()?;
+    let sp_dir = stt_dir.join("speaker");
+    let has_onnx = std::fs::read_dir(&sp_dir)
+        .map(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".onnx")))
+        .unwrap_or(false);
+    if !has_onnx {
+        return None;
     }
-    Some(dir)
+    Some(sp_dir)
 }
 
+/// The speaker-verification (CAM++ voice gate) model directory, if its
+/// companion file (downloaded with the ASR) is present. Returns
+/// `<stt-dir>/speaker`, or `None` when absent (the voice loop then falls back
+/// to the no-speaker / pure-energy path).
+pub fn ensure_speaker() -> Option<std::path::PathBuf> {
+    speaker_dir()
+}
+
+/// Download a single voice file. (Unused for VAD/Speaker — they now ship with
+/// the ASR model — kept as a general single-file helper.)
+#[allow(dead_code)]
 fn vad_download_file(model_id: &str, f: &chatx_core::config::VoiceFile) -> Result<(), String> {
     let part = voice_part_path(model_id, &f.path);
     let dst = voice_file_path(model_id, &f.path);

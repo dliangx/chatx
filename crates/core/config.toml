@@ -82,6 +82,10 @@ id = "Qwen/Qwen3-ASR-0.6B"
 "vocab.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/vocab.json"
 "merges.txt" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/merges.txt"
 "tokenizer_config.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/tokenizer_config.json"
+# Companion voice models, downloaded WITH the ASR (same progress bar) since
+# they serve the same voice loop. Loaded from this dir at runtime.
+"vad/model.onnx" = "https://hf-mirror.com/onnx-community/silero-vad/resolve/ddc9a7e80d6758f6fc795a1e8a04b798eb929d3a/onnx/model.onnx"
+"speaker/campplus.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
 
 [stt.ios.qwen3-asr-06b]
 id = "Qwen/Qwen3-ASR-0.6B"
@@ -92,6 +96,9 @@ id = "Qwen/Qwen3-ASR-0.6B"
 "vocab.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/vocab.json"
 "merges.txt" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/merges.txt"
 "tokenizer_config.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/tokenizer_config.json"
+# Companion voice models, downloaded WITH the ASR (same progress bar).
+"vad/model.onnx" = "https://hf-mirror.com/onnx-community/silero-vad/resolve/ddc9a7e80d6758f6fc795a1e8a04b798eb929d3a/onnx/model.onnx"
+"speaker/campplus.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
 
 [stt.android.qwen3-asr-06b]
 id = "Qwen/Qwen3-ASR-0.6B"
@@ -102,58 +109,15 @@ id = "Qwen/Qwen3-ASR-0.6B"
 "vocab.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/vocab.json"
 "merges.txt" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/merges.txt"
 "tokenizer_config.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/tokenizer_config.json"
+# Companion voice models, downloaded WITH the ASR (same progress bar).
+"vad/model.onnx" = "https://hf-mirror.com/onnx-community/silero-vad/resolve/ddc9a7e80d6758f6fc795a1e8a04b798eb929d3a/onnx/model.onnx"
+"speaker/campplus.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
 
-# ── Voice activity detection (endpointing) ──────────────────────────────────
-# Silero VAD (Candle, CPU) — a ~2 MB ONNX graph. A hard prerequisite for the
-# live voice loop, auto-downloaded when an STT model is selected (no picker
-# row of its own). `id` sets the cache-directory slug the loader resolves.
-#
-#   File: model.onnx (Silero VAD v5 @ 16 kHz).
-
-[vad.desktop.silero-v5]
-id = "onnx-community/silero-vad"
-
-[vad.desktop.silero-v5.files]
-"model.onnx" = "https://hf-mirror.com/onnx-community/silero-vad/resolve/ddc9a7e80d6758f6fc795a1e8a04b798eb929d3a/onnx/model.onnx"
-
-[vad.ios.silero-v5]
-id = "onnx-community/silero-vad"
-
-[vad.ios.silero-v5.files]
-"model.onnx" = "https://hf-mirror.com/onnx-community/silero-vad/resolve/ddc9a7e80d6758f6fc795a1e8a04b798eb929d3a/onnx/model.onnx"
-
-[vad.android.silero-v5]
-id = "onnx-community/silero-vad"
-
-[vad.android.silero-v5.files]
-"model.onnx" = "https://hf-mirror.com/onnx-community/silero-vad/resolve/ddc9a7e80d6758f6fc795a1e8a04b798eb929d3a/onnx/model.onnx"
-
-# ── Speaker verification (owner voice gate) ──────────────────────────────────
-# CAM++ (3D-Speaker) speaker-embedding model, via sherpa-onnx. ~28 MB ONNX;
-# produces a 192-dim voiceprint used to tell the OWNER's voice apart from the
-# AI's echo, enabling owner barge-in and skipping the anti-echo mute for
-# genuine owner speech. Auto-downloaded on first enrollment (no picker row).
-#
-#   File: 3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx (single file).
-#   Input: 16 kHz mono f32; ~2 s of audio needed per embedding.
-
-[speaker.desktop.campplus]
-id = "3D-Speaker/campplus"
-
-[speaker.desktop.campplus.files]
-"3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
-
-[speaker.ios.campplus]
-id = "3D-Speaker/campplus"
-
-[speaker.ios.campplus.files]
-"3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
-
-[speaker.android.campplus]
-id = "3D-Speaker/campplus"
-
-[speaker.android.campplus.files]
-"3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+# NOTE: The VAD (Silero endpointing) and Speaker (CAM++ voice gate) companion
+# models are NOT separate sections here. They ship inside each STT entry's
+# `files` table above (as `vad/model.onnx` and `speaker/campplus.onnx`) so they
+# download together with the ASR model (one progress bar). At load time the
+# voice loop reads them from `<stt-dir>/vad` and `<stt-dir>/speaker`.
 
 # ── Voice output (text-to-speech) ────────────────────────────────────────────
 # Matcha (sherpa-onnx), non-autoregressive, ~25× faster than the Kokoro model
