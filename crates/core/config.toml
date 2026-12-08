@@ -59,57 +59,36 @@ signal_url = "http://139.159.201.87:8080"
 "Gemma-3-4B" = "https://registry.ollama.ai/v2/library/gemma3/blobs/sha256:f06e91e18fc74295d0c781bf91622508c75655e2c18ed869d52447ffe1e667e1"
 
 # ── Voice input (speech-to-text) ─────────────────────────────────────────────
-# Qwen3-ASR-0.6B (Candle / safetensors) — pure-Rust, Metal/CUDA GPU acceleration.
-# Supports native streaming (feed_audio / finish_streaming).
+# Qwen3-ASR-0.6B via transcribe.cpp (ggml / GGUF).
+# Metal (macOS/iOS), Vulkan (Linux/Windows), CPU openmp (Android).
 #
-#   Files needed by `qwen3-asr` crate:
-#     config.json            (model architecture config)
-#     model.safetensors      (weights, ~1.7 GB)
-#     vocab.json             (BPE vocab)
-#     merges.txt             (BPE merges)
-#     tokenizer_config.json  (tokenizer settings)
+#   Single GGUF file: model.gguf (Qwen3-ASR-0.6B-Q8_0.gguf, 850 MB)
 #
-#   `tokenizer.json` is auto-built at load time from the above three files.
-#
-#   Repo: https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B
+#   Repo: https://hf-mirror.com/handy-computer/Qwen3-ASR-0.6B-gguf
 
 [stt.desktop.qwen3-asr-06b]
-id = "Qwen/Qwen3-ASR-0.6B"
+id = "handy-computer/Qwen3-ASR-0.6B-gguf"
 
 [stt.desktop.qwen3-asr-06b.files]
-"config.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/config.json"
-"model.safetensors" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/model.safetensors"
-"vocab.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/vocab.json"
-"merges.txt" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/merges.txt"
-"tokenizer_config.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/tokenizer_config.json"
+"model.gguf" = "https://hf-mirror.com/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/main/Qwen3-ASR-0.6B-Q8_0.gguf"
 # Companion voice models, downloaded WITH the ASR (same progress bar) since
 # they serve the same voice loop. Loaded from this dir at runtime.
 "vad/model.onnx" = "https://hf-mirror.com/onnx-community/silero-vad/resolve/ddc9a7e80d6758f6fc795a1e8a04b798eb929d3a/onnx/model.onnx"
 "speaker/campplus.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
 
 [stt.ios.qwen3-asr-06b]
-id = "Qwen/Qwen3-ASR-0.6B"
+id = "handy-computer/Qwen3-ASR-0.6B-gguf"
 
 [stt.ios.qwen3-asr-06b.files]
-"config.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/config.json"
-"model.safetensors" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/model.safetensors"
-"vocab.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/vocab.json"
-"merges.txt" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/merges.txt"
-"tokenizer_config.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/tokenizer_config.json"
-# Companion voice models, downloaded WITH the ASR (same progress bar).
+"model.gguf" = "https://hf-mirror.com/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/main/Qwen3-ASR-0.6B-Q8_0.gguf"
 "vad/model.onnx" = "https://hf-mirror.com/onnx-community/silero-vad/resolve/ddc9a7e80d6758f6fc795a1e8a04b798eb929d3a/onnx/model.onnx"
 "speaker/campplus.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
 
 [stt.android.qwen3-asr-06b]
-id = "Qwen/Qwen3-ASR-0.6B"
+id = "handy-computer/Qwen3-ASR-0.6B-gguf"
 
 [stt.android.qwen3-asr-06b.files]
-"config.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/config.json"
-"model.safetensors" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/model.safetensors"
-"vocab.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/vocab.json"
-"merges.txt" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/merges.txt"
-"tokenizer_config.json" = "https://hf-mirror.com/Qwen/Qwen3-ASR-0.6B/resolve/main/tokenizer_config.json"
-# Companion voice models, downloaded WITH the ASR (same progress bar).
+"model.gguf" = "https://hf-mirror.com/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/main/Qwen3-ASR-0.6B-Q8_0.gguf"
 "vad/model.onnx" = "https://hf-mirror.com/onnx-community/silero-vad/resolve/ddc9a7e80d6758f6fc795a1e8a04b798eb929d3a/onnx/model.onnx"
 "speaker/campplus.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
 
