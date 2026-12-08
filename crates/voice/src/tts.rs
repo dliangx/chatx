@@ -36,6 +36,25 @@ fn resolve_num_threads() -> i32 {
     (avail.max(1)) as i32
 }
 
+/// Best onnxruntime execution provider for the current platform (GPU).
+///
+/// The `sherpa-onnx` prebuilt onnxruntime bundles a GPU EP per platform
+/// (CoreML on Apple, DirectML on Windows, CUDA on Linux). `None` = let
+/// onnxruntime use its CPU default. The chosen provider is passed as the
+/// onnxruntime `provider`; ops the EP can't run silently fall back to CPU
+/// (onnxruntime default), so setting it is always safe.
+fn best_tts_provider() -> Option<&'static str> {
+    if cfg!(any(target_os = "macos", target_os = "ios")) {
+        Some("CoreML")
+    } else if cfg!(target_os = "windows") {
+        Some("Dml")
+    } else if cfg!(target_os = "linux") {
+        Some("CUDA")
+    } else {
+        None
+    }
+}
+
 /// Matcha Chinese/bilingual text-to-speech backend, via sherpa-onnx.
 ///
 /// `model_dir` must contain:
@@ -53,6 +72,23 @@ impl MatchaTts {
     /// (baker-zh vs zh-en) by which files exist on disk.
     pub fn load(model_dir: impl AsRef<Path>) -> Result<Self> {
         let dir = model_dir.as_ref();
+
+        // Try the GPU execution provider first (CoreML / DML / CUDA per
+        // platform); if onnxruntime can't create the session with it (EP not
+        // in the prebuilt, no driver, etc.), retry once on the CPU provider
+        // so TTS always comes up when the model files are valid.
+        if let Some(gpu) = best_tts_provider() {
+            match Self::load_with_provider(dir, gpu) {
+                Ok(tts) => return Ok(tts),
+                Err(e) => tracing::warn!(
+                    "[tts] Matcha GPU load failed ({e}); retrying on CPU"
+                ),
+            }
+        }
+        Self::load_with_provider(dir, "CPU")
+    }
+
+    fn load_with_provider(dir: &Path, provider: &str) -> Result<Self> {
         let has = |p: &str| dir.join(p).exists();
         let f = |p: &str| dir.join(p).to_string_lossy().into_owned();
 
@@ -134,6 +170,7 @@ impl MatchaTts {
                 },
                 num_threads: resolve_num_threads(),
                 debug: false,
+                provider: Some(provider.to_string()),
                 ..Default::default()
             },
             rule_fsts: (!rule_fsts.is_empty()).then(|| rule_fsts.join(",")),
@@ -141,15 +178,17 @@ impl MatchaTts {
         };
 
         tracing::info!(
-            "[tts] loading Matcha TTS from {} (vocoder={}, {} rule FST, {} lexicon, dict={})",
+            "[tts] loading Matcha TTS from {} (vocoder={}, {} rule FST, {} lexicon, dict={}, provider={})",
             dir.display(),
             vocoder,
             rule_fsts.len(),
             lexicons.len(),
-            if has_dict { "jieba" } else { "none" }
+            if has_dict { "jieba" } else { "none" },
+            provider
         );
-        let tts = sherpa_onnx::OfflineTts::create(&cfg)
-            .ok_or_else(|| Error::Model("Matcha TTS create failed".to_string()))?;
+        let tts = sherpa_onnx::OfflineTts::create(&cfg).ok_or_else(|| {
+            Error::Model(format!("Matcha TTS create failed (provider={provider})"))
+        })?;
         tracing::info!(
             "[tts] Matcha TTS ready: {} Hz, {} speaker(s)",
             tts.sample_rate(),
