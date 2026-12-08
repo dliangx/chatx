@@ -27,5 +27,14 @@ bridge = { path = "../bridge" }
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
+# Windows H.264 decode+encode (Media Foundation) via the `windows` crate.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Media",
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

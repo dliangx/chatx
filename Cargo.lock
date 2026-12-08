@@ -6784,6 +6784,7 @@ dependencies = [
  "tokio",
  "tracing",
  "webrtc",
+ "windows 0.62.2",
 ]
 
 [[package]]

@@ -5,12 +5,12 @@
 //! pipeline, with a guaranteed [openh264] software fallback so a call always
 //! works — GPU when available, CPU otherwise:
 //!
-//! | Platform  | Decode                          | Encode (today) |
-//! |-----------|---------------------------------|----------------|
-//! | **Apple** | VideoToolbox (GPU) — `apple`    | VideoToolbox   |
-//! | **Android** | MediaCodec (GPU) — `android`   | MediaCodec     |
-//! | **Linux** | VAAPI (GPU) — `linux`           | openh264 (sw)  |
-//! | **Windows** | Media Foundation (GPU) — `windows` | openh264 (sw) |
+//! | Platform  | Decode                          | Encode                        |
+//! |-----------|---------------------------------|-------------------------------|
+//! | **Apple** | VideoToolbox (GPU) — `apple`    | VideoToolbox (GPU)            |
+//! | **Android** | MediaCodec (GPU) — `android`   | MediaCodec (GPU)              |
+//! | **Linux** | VAAPI (GPU) — `linux`           | openh264 (sw)                 |
+//! | **Windows** | Media Foundation (GPU) — `windows` | Media Foundation (GPU)     |
 //!
 //! The shared [`nv12`] pixel-conversion helpers (RGBA ↔ NV12) live here too,
 //! since every native backend needs them.
@@ -27,5 +27,5 @@ pub mod android;
 pub mod linux;
 #[cfg(target_os = "windows")]
 pub mod windows;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod nv12;
