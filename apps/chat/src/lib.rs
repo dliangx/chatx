@@ -913,6 +913,32 @@ pub fn run_app() {
     // ~/.chatx/chatx.log). Idempotent; cheap no-op if already initialised.
     let _ = chatx_core::logging::init_default();
 
+    // Route thread panics into chatx.log. By default a Rust panic prints to
+    // stderr and, on a non-main thread, just kills that thread silently — which
+    // is why the voice loop would die after one utterance with NOTHING in
+    // chatx.log to explain it. The hook captures the panic message + location
+    // (and the thread name) and logs it at ERROR, so "only the first sentence
+    // works, then everything dies" leaves a trace we can actually read.
+    std::panic::set_hook(Box::new(|info| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("<unnamed>").to_string();
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string panic payload>".to_string()
+        };
+        let loc = match info.location() {
+            Some(l) => format!("{}:{}:{}", l.file(), l.line(), l.column()),
+            None => "<unknown>".to_string(),
+        };
+        tracing::error!(
+            target: "chatx_panic",
+            "PANIC in thread `{name}` at {loc}: {payload}"
+        );
+    }));
+
     drag_drop::install();
 
     #[cfg(any(target_os = "android", target_os = "ios"))]

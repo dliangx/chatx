@@ -76,18 +76,27 @@ pub fn start() -> anyhow::Result<()> {
         .build_input_stream(
             &cfg,
             move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                let mut g = frames.lock().unwrap();
-                let room = MAX_FRAMES.saturating_sub(g.len());
-                if room == 0 {
-                    return; // cap reached: stop buffering (memory is bounded)
-                }
-                for s in data.iter().take(room / 2) {
-                    let v = (*s).clamp(-1.0, 1.0) * 32_767.0;
-                    let i = v as i16;
-                    g.extend_from_slice(&i.to_le_bytes());
-                    if g.len() >= MAX_FRAMES {
-                        break;
+                // Runs on Core Audio's C++ thread via an `extern "C"` trampoline;
+                // a panic here cannot unwind across the C boundary and would
+                // abort the process. Guard it and drop the frame on any panic or
+                // a poisoned frames lock.
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut g = frames.lock().unwrap_or_else(|p| p.into_inner());
+                    let room = MAX_FRAMES.saturating_sub(g.len());
+                    if room == 0 {
+                        return; // cap reached: stop buffering (memory is bounded)
                     }
+                    for s in data.iter().take(room / 2) {
+                        let v = (*s).clamp(-1.0, 1.0) * 32_767.0;
+                        let i = v as i16;
+                        g.extend_from_slice(&i.to_le_bytes());
+                        if g.len() >= MAX_FRAMES {
+                            break;
+                        }
+                    }
+                }));
+                if r.is_err() {
+                    tracing::error!("[record] capture callback panicked; dropping frame");
                 }
             },
             |err| tracing::warn!("[record] input stream error: {err}"),

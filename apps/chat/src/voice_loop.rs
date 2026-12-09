@@ -39,6 +39,19 @@ use voice::{Stt, SynthAudio, Vad};
 /// Mic frames captured by the cpal callback (s16le), drained by the loop.
 type MicBuf = Arc<Mutex<Vec<u8>>>;
 
+/// Lock the shared mic buffer, recovering its inner data if a previous holder
+/// panicked and poisoned the lock (instead of panicking again). This is what
+/// keeps the **capture side** (the cpal input sink pushing frames) and the
+/// **playback side** (`play_paced`'s barge-in reads) from taking each other
+/// down: a single bad frame on either side must never abort the whole voice
+/// loop (the "voice input works but the reply never plays" bug was exactly this
+/// — a poisoned `mic` lock made the loop thread panic in `live_mic_is_owner`
+/// before it could synthesize anything, while the typed path — which never
+/// touches this lock — still played fine).
+fn mic_guard<'a>(m: &'a Mutex<Vec<u8>>) -> std::sync::MutexGuard<'a, Vec<u8>> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// Hard cap on the shared mic buffer (~30 s at 48 kHz stereo) so a stalled
 /// loop cannot grow it unbounded.
 const MIC_BUF_CAP: usize = 30 * 48_000 * 2 * 2;
@@ -352,7 +365,7 @@ fn launcher_run(
         audio::set_input_sink(move |bytes: &[u8], rate: u32, ch: u32| {
             sr.store(rate, Ordering::Relaxed);
             sc.store(ch, Ordering::Relaxed);
-            let mut g = sink.lock().unwrap();
+            let mut g = mic_guard(&*sink);
             if g.len() + bytes.len() > MIC_BUF_CAP {
                 let drop = (g.len() + bytes.len() - MIC_BUF_CAP).min(g.len());
                 g.drain(..drop);
@@ -485,7 +498,7 @@ fn run_loop(
 
         // Drain captured mic frames (s16le @ driver rate/ch) → 16 kHz mono f32.
         let frames = {
-            let mut g = mic.lock().unwrap();
+            let mut g = mic_guard(&**mic);
             let n = g.len() - (g.len() % 2); // whole s16 samples
             g.drain(..n).collect::<Vec<u8>>()
         };
@@ -1144,12 +1157,14 @@ fn synth_one(text: &str) -> Result<SynthAudio, String> {
 /// `play_paced` is blocking on the LLM — the mic is the only way to know
 /// "the user started talking again" while the speaker is idle.
 fn mic_recent_rms(mic: &MicBuf, n_bytes: usize) -> f32 {
-    let g = mic.lock().unwrap();
+    let g = mic_guard(&**mic);
     let len = g.len();
     if len < 2 {
         return 0.0;
     }
-    let start = (len - n_bytes).max(0);
+    // saturating_sub: `n_bytes` (e.g. 2*48000) can exceed a small `len`, and
+    // `len - n_bytes` would underflow → panic the voice loop. Saturate instead.
+    let start = len.saturating_sub(n_bytes);
     let recent = &g[start..];
     let n = recent.len() / 2;
     if n == 0 {
@@ -1365,41 +1380,33 @@ pub fn enroll_owner() {
                 rt, c
             );
 
-            // 2. Convert to 16 kHz mono f32 and pick the SPEECH window.
+            // 2. Convert to 16 kHz mono f32. Use the WHOLE capture as the
+            // enrollment anchor.
             //
-            // The old code took the *last* 2 s of the 4 s capture, which is
-            // silence whenever the user finishes their sentence before the
-            // capture ends — so the "owner" embedding was enrolled from
-            // background noise, and the owner's real voice scored ~0.12 (well
-            // under the 0.5 gate). Instead, scan the capture in 2 s windows and
-            // keep the one with the highest mean RMS (i.e. the actual speech).
+            // The old code anchored on a single *loudest 2 s* window, which is
+            // the worst possible choice: the `probe_stability` test shows CAM++
+            // embeddings are very sensitive to WHICH 2 s slice is used — two
+            // different 2 s slices of the SAME person can be only 0.57 apart in
+            // cosine (below the 0.5 gate), while whole clips (>= 2.5 s) stay
+            // >= 0.94. Enrolling on a lucky/unlucky 2 s is exactly why the
+            // owner's own score jumped 0.41–0.80 turn-to-turn and re-enrolling
+            // kept changing the baseline. A whole-clip anchor (and feeding whole
+            // utterances at compare time — see `SpeakerVerifier::embedding`) is
+            // the stable regime. `SpeakerVerifier::enroll` trims >8 s via
+            // `robust_window`, so we hand it the full capture.
             let f32_full = voice::to_16k_mono_f32(&s16le, rt, c);
-            let win = 2 * 16_000; // 2 s — the extractor's minimum for an embedding
-            if f32_full.len() < win {
+            // Keep at least ~2.5 s of speech so the anchor is in the stable
+            // regime (the extractor is fine down to 0.5 s, but short anchors are
+            // weak; the capture is 4–8 s, so this rarely fires).
+            const MIN_ENROLL: usize = 2 * 16_000;
+            if f32_full.len() < MIN_ENROLL {
                 push_ui_status(enroll_msg("⚠ 录音太短，请多说几句", "⚠ Too short, please speak a bit more"));
                 push_ui_voice_busy(false);
                 return;
             }
-            // Slide a 2 s window (100 ms steps) and pick the loudest one —
-            // highest mean squared energy is a robust proxy for "speech here".
-            let step = 1600; // 100 ms
-            let mut best_start = 0usize;
-            let mut best_energy = -1.0f64;
-            let mut start = 0usize;
-            while start + win <= f32_full.len() {
-                let slice = &f32_full[start..start + win];
-                let energy = slice.iter().map(|s| *s as f64 * *s as f64).sum::<f64>() / win as f64;
-                if energy > best_energy {
-                    best_energy = energy;
-                    best_start = start;
-                }
-                start += step;
-            }
-            let speech = &f32_full[best_start..best_start + win];
             tracing::info!(
-                "[voice] enrollment using loudest {:.0}s window (energy={:.5})",
-                win as f64 / 16000.0,
-                best_energy
+                "[voice] enrollment anchoring on {:.1}s of capture (whole-clip, stable regime)",
+                f32_full.len() as f64 / 16000.0
             );
 
             // 3. Load the speaker model (download if needed).
@@ -1430,7 +1437,7 @@ pub fn enroll_owner() {
             };
 
             // 4. Enroll + persist.
-            match sv.enroll(speech) {
+            match sv.enroll(&f32_full) {
                 Ok(true) => {
                     save_owner_embedding(&sv);
                     // Also update the running loop's verifier (if any) so the
@@ -1484,12 +1491,17 @@ fn live_mic_is_owner(
     // Want ~1.5 s of the most recent mic data.
     let want_bytes = (1_500 * rate as u64 * ch as u64 * 2).min(4 * 48_000 * 2 * 2) as usize;
     let recent: Vec<u8> = {
-        let g = mic.lock().unwrap();
+        let g = mic_guard(&**mic);
         let len = g.len();
         if len < 2 * ch as usize * 16_000 / 2 {
             return false; // not even ~0.5 s available
         }
-        let start = (len - want_bytes).max(0);
+        // saturating_sub, not `.max(0)`: `want_bytes` (capped at ~768 KB) can
+        // legitimately exceed a still-small `len` (the guard above only ensures
+        // ~0.5 s), so `len - want_bytes` would underflow in debug and PANIC the
+        // voice-loop thread mid-playback (the "only the first sentence works,
+        // then everything dies" bug). Saturate to the whole buffer instead.
+        let start = len.saturating_sub(want_bytes);
         g[start..].to_vec()
     };
     let f32 = voice::to_16k_mono_f32(&recent, rate, ch);
@@ -1571,11 +1583,6 @@ pub fn speak_reply(text: &str) {
     }
     // A stale "stop" from a previous reply must not kill this one instantly.
     crate::record::clear_speak_stop();
-    // Deafen the mic generously for the whole operation (length-proportional),
-    // and re-extend it after every sentence is queued (below) so a long reply
-    // never re-exposes the mic mid-playback.
-    let total_chars: u64 = sentences.iter().map(|s| s.chars().count() as u64).sum();
-    mute_for(total_chars.saturating_mul(400).saturating_add(8_000));
     std::thread::Builder::new()
         .name("chatx-tts-typed-reply".into())
         .spawn(move || {
@@ -1593,10 +1600,6 @@ pub fn speak_reply(text: &str) {
                         match crate::record::play(s16le, a.sample_rate, 1) {
                             Ok(_) => {
                                 played += 1;
-                                // Keep the mic deafened while this sentence —
-                                // and the tail still queued after it — is
-                                // audible, plus a margin for any further synth.
-                                mute_for(crate::record::remaining_ms().saturating_add(4_000));
                             }
                             Err(e) => {
                                 tracing::warn!("[voice] speak_reply: playback failed ({e})");

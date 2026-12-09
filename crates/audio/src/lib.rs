@@ -163,17 +163,28 @@ impl Audio {
             .build_input_stream(
                 &config,
                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                    // Read the latest sink under a brief lock (audio thread);
-                    // cheap because the callback itself is expected to be
-                    // "hop-and-return" — do NOT do heavy work here.
-                    let slot = INPUT_SINK.get();
-                    if let Some(slot) = slot {
-                        if let Ok(g) = slot.lock() {
-                            if let Some(cb) = g.as_ref() {
-                                let bytes = pack_f32_to_s16le(data);
-                                cb(&bytes, rate, ch);
+                    // Runs on Core Audio's C++ thread via an `extern "C"`
+                    // trampoline — a panic here cannot unwind across the C
+                    // boundary and would abort the process. Guard the body and
+                    // drop the frame (silence) on any panic or poisoned lock.
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        // Read the latest sink under a brief lock (audio thread);
+                        // cheap because the callback itself is expected to be
+                        // "hop-and-return" — do NOT do heavy work here.
+                        let slot = INPUT_SINK.get();
+                        if let Some(slot) = slot {
+                            if let Ok(g) = slot.lock() {
+                                if let Some(cb) = g.as_ref() {
+                                    let bytes = pack_f32_to_s16le(data);
+                                    cb(&bytes, rate, ch);
+                                }
                             }
                         }
+                    }));
+                    if r.is_err() {
+                        tracing::error!(
+                            "[audio] input sink callback panicked; dropping frame"
+                        );
                     }
                 },
                 |err| tracing::warn!("[audio] input stream error: {err}"),
@@ -217,28 +228,41 @@ impl Audio {
             .build_output_stream(
                 &config,
                 move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    let n = data.len();
-                    let total = n / ch_usize; // number of frames to fill
+                    // The render callback runs on Core Audio's C++ thread via an
+                    // `extern "C"` trampoline. A panic that escapes this closure
+                    // cannot unwind across that boundary — it would abort the
+                    // whole process. So guard the body; on any panic (or a
+                    // poisoned queue lock) log it and emit silence instead.
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let n = data.len();
+                        let total = n / ch_usize; // number of frames to fill
 
-                    let mut got_frames = 0usize;
-                    {
-                        let mut guard = q.lock().unwrap();
+                        let mut got_frames = 0usize;
+                        let mut guard = q.lock().unwrap_or_else(|p| p.into_inner());
                         // Consume enough 2-byte samples (2 bytes × channels
                         // samples per frame) to cover `total` frames.
                         while got_frames < total && guard.len() >= ch_usize * 2 {
                             for c in 0..ch_usize {
-                                let lo = guard.pop_front().unwrap();
-                                let hi = guard.pop_front().unwrap();
+                                let lo = guard.pop_front().unwrap_or(0);
+                                let hi = guard.pop_front().unwrap_or(0);
                                 let v = i16::from_le_bytes([lo, hi]);
                                 data[got_frames * ch_usize + c] =
                                     v as f32 / 32768.0;
                             }
                             got_frames += 1;
                         }
-                    }
-                    // Zero-fill the rest (silence).
-                    for slot in data.iter_mut().skip(got_frames * ch_usize) {
-                        *slot = 0.0;
+                        // Zero-fill the rest (silence).
+                        for slot in data.iter_mut().skip(got_frames * ch_usize) {
+                            *slot = 0.0;
+                        }
+                    }));
+                    if r.is_err() {
+                        tracing::error!(
+                            "[audio] output render callback panicked; emitting silence"
+                        );
+                        for slot in data.iter_mut() {
+                            *slot = 0.0;
+                        }
                     }
                 },
                 |err| tracing::warn!("[audio] output stream error: {err}"),
