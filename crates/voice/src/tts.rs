@@ -63,21 +63,9 @@ fn resolve_num_threads() -> i32 {
 
 /// Best onnxruntime execution provider for the current platform (GPU).
 ///
-/// The `sherpa-onnx` prebuilt onnxruntime bundles a GPU EP per platform
-/// (CoreML on Apple, DirectML on Windows, CUDA on Linux). `None` = let
-/// onnxruntime use its CPU default. The chosen provider is passed as the
-/// onnxruntime `provider`; ops the EP can't run silently fall back to CPU
-/// (onnxruntime default), so setting it is always safe.
+/// See [`crate::best_onnx_provider`] — shared with the speaker engine.
 fn best_tts_provider() -> Option<&'static str> {
-    if cfg!(any(target_os = "macos", target_os = "ios")) {
-        Some("CoreML")
-    } else if cfg!(target_os = "windows") {
-        Some("Dml")
-    } else if cfg!(target_os = "linux") {
-        Some("CUDA")
-    } else {
-        None
-    }
+    crate::best_onnx_provider()
 }
 
 /// Matcha Chinese/bilingual text-to-speech backend, via sherpa-onnx.

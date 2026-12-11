@@ -46,6 +46,25 @@ pub mod vad;
 #[cfg(feature = "speaker")]
 pub mod speaker;
 
+/// Best onnxruntime execution provider for the current platform (GPU).
+///
+/// The `sherpa-onnx` prebuilt onnxruntime bundles a GPU EP per platform
+/// (CoreML on Apple, DirectML on Windows, CUDA on Linux). `None` = let
+/// onnxruntime use its CPU default. Setting it is always safe: ops the EP
+/// can't run silently fall back to CPU. Shared by the TTS and speaker
+/// engines so both get the same GPU-first / CPU-fallback behaviour.
+pub fn best_onnx_provider() -> Option<&'static str> {
+    if cfg!(any(target_os = "macos", target_os = "ios")) {
+        Some("CoreML")
+    } else if cfg!(target_os = "windows") {
+        Some("Dml")
+    } else if cfg!(target_os = "linux") {
+        Some("CUDA")
+    } else {
+        None
+    }
+}
+
 /// Errors surfaced by the voice engines.
 #[derive(Debug, Error)]
 #[non_exhaustive]

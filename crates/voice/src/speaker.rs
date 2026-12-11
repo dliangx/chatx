@@ -47,20 +47,40 @@ pub struct SpeakerVerifier {
 
 impl SpeakerVerifier {
     /// Load the CAM++ extractor from `model_path`.
+    ///
+    /// Tries the platform GPU execution provider first (CoreML / DML / CUDA,
+    /// see [`crate::best_onnx_provider`]); if onnxruntime can't create the
+    /// session with it, retries once on CPU — same pattern as the TTS engine.
     pub fn load(model_path: impl AsRef<Path>) -> Result<Self> {
         let path = model_path.as_ref();
         tracing::info!("[speaker] loading CAM++ extractor from {}", path.display());
+        if let Some(gpu) = crate::best_onnx_provider() {
+            match Self::load_with_provider(path, gpu) {
+                Ok(sv) => return Ok(sv),
+                Err(e) => tracing::warn!(
+                    "[speaker] CAM++ GPU load failed ({e}); retrying on CPU"
+                ),
+            }
+        }
+        Self::load_with_provider(path, "CPU")
+    }
+
+    fn load_with_provider(path: &Path, provider: &str) -> Result<Self> {
         let cfg = sherpa_onnx::SpeakerEmbeddingExtractorConfig {
             model: Some(path.to_string_lossy().into_owned()),
             num_threads: std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(1) as i32,
             debug: false,
-            provider: Some("cpu".to_string()),
+            provider: Some(provider.to_string()),
         };
         let extractor = sherpa_onnx::SpeakerEmbeddingExtractor::create(&cfg)
             .ok_or_else(|| Error::Model("CAM++ extractor create failed".into()))?;
-        tracing::info!("[speaker] CAM++ ready (dim={})", extractor.dim());
+        tracing::info!(
+            "[speaker] CAM++ ready (dim={}, provider={})",
+            extractor.dim(),
+            provider
+        );
         Ok(Self {
             extractor,
             owner: Mutex::new(None),
