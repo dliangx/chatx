@@ -471,3 +471,6 @@ msgstr "جارٍ التسجيل…"
 
 msgid "Enroll"
 msgstr "تسجيل"
+
+msgid "✓ Voice enrolled — you can now interrupt the AI"
+msgstr "✓ تم تسجيل الصوت — يمكنك الآن مقاطعة الذكاء الاصطناعي"

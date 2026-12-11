@@ -1401,6 +1401,16 @@ pub fn run_app() {
         // Likewise restore any persisted STT/TTS voice so the voice path uses
         // the real engines instead of the mocks.
         models::voice_restore_on_launch();
+        // Restore the "owner voiceprint already enrolled" status line, so the
+        // UI reflects the persisted speaker/owner.bin without waiting for the
+        // voice loop to start (the loop's build_engines restores the embedding
+        // itself). The success TEXT lives in the UI (@tr, translated via the
+        // lang/*.po files) — Rust only pushes the "success" status.
+        if voice_loop::owner_enrolled() {
+            let a = ui.global::<AiAssistantState>();
+            a.set_enroll_status(slint::SharedString::new());
+            a.set_enroll_status_kind(slint::SharedString::from("success"));
+        }
         let a = ui.global::<AiAssistantState>();
         let rows = models::rows();
         let selected = rows.iter().find(|r| r.selected).map(|r| r.name.clone());

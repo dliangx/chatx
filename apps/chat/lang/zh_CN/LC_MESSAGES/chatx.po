@@ -471,3 +471,6 @@ msgstr "录制中…"
 
 msgid "Enroll"
 msgstr "录入"
+
+msgid "✓ Voice enrolled — you can now interrupt the AI"
+msgstr "✓ 说话人已录入，现在可以打断 AI 了"

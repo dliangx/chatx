@@ -471,3 +471,6 @@ msgstr "録音中…"
 
 msgid "Enroll"
 msgstr "登録"
+
+msgid "✓ Voice enrolled — you can now interrupt the AI"
+msgstr "✓ 音声の登録が完了しました — AI を割り込めるようになりました"

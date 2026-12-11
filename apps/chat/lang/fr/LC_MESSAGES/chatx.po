@@ -471,3 +471,6 @@ msgstr "Enregistrement…"
 
 msgid "Enroll"
 msgstr "Enregistrer"
+
+msgid "✓ Voice enrolled — you can now interrupt the AI"
+msgstr "✓ Voix enregistrée — vous pouvez maintenant interrompre l'IA"

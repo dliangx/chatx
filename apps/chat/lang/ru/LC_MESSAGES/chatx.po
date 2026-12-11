@@ -471,3 +471,6 @@ msgstr "Запись…"
 
 msgid "Enroll"
 msgstr "Зарегистрировать"
+
+msgid "✓ Voice enrolled — you can now interrupt the AI"
+msgstr "✓ Голос зарегистрирован — теперь можно перебивать ИИ"

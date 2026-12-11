@@ -1491,6 +1491,13 @@ fn save_owner_embedding(sv: &SpeakerVerifier) {
     }
 }
 
+/// Whether an owner voiceprint is persisted on disk (`speaker/owner.bin`).
+/// Used at app launch to show the "already enrolled" state without starting
+/// the voice loop.
+pub fn owner_enrolled() -> bool {
+    owner_emb_path().exists()
+}
+
 /// Load the persisted owner embedding (flat f32).
 fn load_owner_embedding() -> Option<Vec<f32>> {
     let bytes = std::fs::read(owner_emb_path()).ok()?;
@@ -1504,6 +1511,22 @@ fn load_owner_embedding() -> Option<Vec<f32>> {
         i += 4;
     }
     Some(out)
+}
+
+/// Signal enrollment success to the UI **without carrying text**: the view owns
+/// the localized success line (an `@tr` string in ai_assistant.slint, translated
+/// via lang/<locale>/*.po) and renders it when `enroll-status-kind == "success"`.
+/// Rust only returns the status.
+fn push_ui_enroll_success() {
+    if let Some(weak) = ui_weak() {
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                let st = ui.global::<crate::AiAssistantState>();
+                st.set_enroll_status(slint::SharedString::new());
+                st.set_enroll_status_kind(slint::SharedString::from("success"));
+            }
+        });
+    }
 }
 
 /// Pick the right enrollment message based on the app's language
@@ -1624,6 +1647,17 @@ pub fn enroll_owner() {
         tracing::info!("[voice] enrollment already in flight — ignoring");
         return;
     }
+    // Release the latch when the enrollment thread finishes — on EVERY exit
+    // path (Drop runs on normal completion, early returns and unwind), so the
+    // user can re-enroll / record again as many times as they like. The old
+    // code never reset the flag: the first enrollment worked, every later one
+    // was silently dropped ("already in flight" forever).
+    struct EnrollLatch;
+    impl Drop for EnrollLatch {
+        fn drop(&mut self) {
+            ENROLLING.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 
     // CAM++ embedding inference runs on this thread; give it a real stack
     // (same reason as the loop thread — see VOICE_LOOP_STACK) so macOS's
@@ -1633,6 +1667,7 @@ pub fn enroll_owner() {
         .name("chatx-speak-enroll".into())
         .stack_size(ENROLL_STACK)
         .spawn(move || {
+            let _latch = EnrollLatch;
             push_ui_voice_busy(true);
             push_ui_status(enroll_msg(
                 "🎙 正在录音…请读：「今天天气不错，我们出去走走吧，顺便买点水果回来。」",
@@ -1720,10 +1755,7 @@ pub fn enroll_owner() {
                             tracing::info!("[voice] live speaker verifier updated");
                         }
                     }
-                    push_ui_status(enroll_msg(
-                        "✓ 说话人已录入，现在可以打断 AI 了",
-                        "✓ Voice enrolled — you can now interrupt the AI",
-                    ));
+                    push_ui_enroll_success();
                     tracing::info!("[voice] enrollment complete (dim={})", sv.dim());
                 }
                 Ok(false) => {
