@@ -19,10 +19,11 @@ cpal = "0.16"
 # synthetic-echo unit tests run on any host.
 sonora = "0.3"
 
-# macOS system voice processing (VoiceProcessingIO AudioUnit: AEC + noise
-# suppression + AGC — the same stack FaceTime uses). Only the macOS backend
-# needs it; cpal already pulls the same crate in, so this adds no new lockfile
-# entries. Used by the `vpio_probe` example and (once integrated) by the
-# macOS mic path in `src/lib.rs`.
-[target.'cfg(target_os = "macos")'.dependencies]
+# Apple system voice processing (VoiceProcessingIO AudioUnit: AEC + noise
+# suppression + AGC — the same stack FaceTime uses). Needed by the `vpio`
+# backend on both macOS and iOS (crates/audio/src/vpio.rs is gated on
+# `any(target_os = "macos", target_os = "ios")`); cpal already pulls the
+# same crate in, so this adds no new lockfile entries. Also used by the
+# `vpio_probe` example.
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 coreaudio-rs = "0.13"
