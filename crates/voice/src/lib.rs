@@ -53,6 +53,12 @@ pub mod speaker;
 /// onnxruntime use its CPU default. Setting it is always safe: ops the EP
 /// can't run silently fall back to CPU. Shared by the TTS and speaker
 /// engines so both get the same GPU-first / CPU-fallback behaviour.
+///
+/// Android deliberately gets `None` (CPU): the NNAPI EP is deprecated
+/// (Android 15+), not reliably present in prebuilt onnxruntime, and has
+/// device-level SIGABRT crashes (k2-fsa/sherpa-onnx#3611) that no Rust
+/// fallback can catch. The Matcha TTS / CAM++ models are small enough that
+/// CPU inference is comfortably faster than real time anyway.
 pub fn best_onnx_provider() -> Option<&'static str> {
     if cfg!(any(target_os = "macos", target_os = "ios")) {
         Some("CoreML")
