@@ -104,6 +104,161 @@ const BARGE_IN_RMS: f32 = 0.05; // mic RMS must exceed this to count as speech
 const BARGE_IN_SAMPLES: usize = 6; // consecutive loud samples to confirm
 const BARGE_IN_SAMPLE_MS: u64 = 30; // spacing between confirmation samples
 
+// Barge-in mic-buffer trimming (barge-in = 用户打断 AI 说话).
+// When the user interrupts, the shared mic buffer still holds everything
+// captured while the speaker was talking: the AI's own echo, room noise, and
+// the head of the user's new utterance. On the interrupt we keep only the tail
+// that can contain the user's speech so the next utterance starts cleanly from
+// their first syllable (instead of swallowing it or dragging seconds of echo
+// into ASR):
+//   * `BARGE_IN_SCAN_MS` — window scanned with the Silero VAD to locate the
+//     most recent speech onset (the user's interruption);
+//   * `BARGE_IN_PRE_ROLL_MS` — audio kept BEFORE the detected onset, so the
+//     first phoneme isn't clipped;
+//   * `BARGE_IN_KEEP_MS` — fallback keep-window when the VAD scan finds no
+//     onset (e.g. the trigger was a false positive / pure noise).
+const BARGE_IN_SCAN_MS: usize = 3000;
+/// Audio kept BEFORE the detected VAD onset, so the first phoneme isn't
+/// clipped (covers Silero's onset ramp-up + a weak first syllable).
+const BARGE_IN_PRE_ROLL_MS: usize = 400;
+const BARGE_IN_KEEP_MS: usize = 400;
+
+/// Drain the first `n` bytes of the shared mic buffer, keeping the tail.
+/// Used by the barge-in trim to cut at an absolute position (see
+/// [`trim_mic_for_barge_in`]).
+fn trim_mic_buf_head(mic: &MicBuf, n: usize) {
+    let mut g = mic_guard(&**mic);
+    let len = g.len();
+    if len > n {
+        g.drain(..n);
+    }
+}
+
+/// Drop the head of the shared mic buffer, keeping only the last `keep_ms`
+/// milliseconds of s16le audio (option 1: barge-in must NOT wipe the whole
+/// buffer — that re-introduces the "swallowed first word" bug — but the head,
+/// which is mostly the AI's own echo + noise, must go).
+///
+/// No-op when the buffer is shorter than the window.
+fn trim_mic_buf_to_last_ms(mic: &MicBuf, in_rate: &AtomicU32, in_ch: &AtomicU32, keep_ms: usize) {
+    let rate = in_rate.load(Ordering::Relaxed).max(1) as usize;
+    let ch = in_ch.load(Ordering::Relaxed).max(1) as usize;
+    let keep_bytes = keep_ms * rate * ch * 2 / 1000;
+    let mut g = mic_guard(&**mic);
+    let len = g.len();
+    if len > keep_bytes {
+        g.drain(..len - keep_bytes);
+    }
+}
+
+/// Trim the mic buffer down to the user's barge-in speech: the most recent
+/// window the Silero VAD flags as speech, plus a small pre-roll so the first
+/// phoneme isn't clipped. Falls back to [`trim_mic_buf_to_last_ms`] when the
+/// VAD finds nothing (e.g. the barge-in trigger was a false positive).
+fn trim_mic_for_barge_in(
+    vad: &mut dyn Vad,
+    mic: &MicBuf,
+    in_rate: &AtomicU32,
+    in_ch: &AtomicU32,
+) {
+    let rate = in_rate.load(Ordering::Relaxed).max(1);
+    let ch = in_ch.load(Ordering::Relaxed).max(1);
+    let want_bytes = (BARGE_IN_SCAN_MS / 1000 * rate as usize * ch as usize * 2) as usize;
+    // Front offset of the snapshot in the live buffer. The buffer only grows
+    // at the BACK while the endpointing loop is blocked in `play_paced`, so
+    // this anchor stays valid across the VAD scan below.
+    let front_bytes;
+    let recent: Vec<u8> = {
+        let g = mic_guard(&**mic);
+        let len = g.len();
+        let start = len.saturating_sub(want_bytes);
+        front_bytes = start;
+        g[start..].to_vec()
+    };
+    if recent.len() < 512 {
+        trim_mic_buf_to_last_ms(mic, in_rate, in_ch, BARGE_IN_KEEP_MS);
+        return;
+    }
+    let f32 = voice::to_16k_mono_f32(&recent, rate, ch);
+
+    // Feed in 512-sample (32 ms @ 16 kHz) chunks and find where the most
+    // recent CONTIGUOUS speech region started.
+    //
+    // The old code set `onset_ms = pos_ms` on EVERY speech chunk, so after a
+    // continuous utterance it held the LAST chunk's position — the trim kept
+    // only the tail and swallowed the user's first seconds. A region's onset
+    // is its FIRST chunk: record it on the silence→speech transition, and
+    // tolerate brief VAD dropouts inside a region.
+    //
+    // ~960 ms of silence ends a region: wide enough to bridge the pauses a
+    // speaker takes at commas (a comma pause + a VAD dropout during
+    // double-talk otherwise splits the utterance and trims the head).
+    const GAP_TOLERANCE_CHUNKS: usize = 30;
+    let mut buf: Vec<f32> = Vec::with_capacity(512);
+    let mut pos_ms = 0usize; // ms from the start of `f32` to the next chunk
+    let mut onset_ms: Option<usize> = None;
+    let mut in_region = false;
+    let mut silent_run = 0usize;
+    for s in f32.iter() {
+        buf.push(*s);
+        if buf.len() == 512 {
+            let speech = vad.frame_probability(&buf).unwrap_or(0.0) >= VAD_SPEECH_THRESHOLD;
+            if speech {
+                if !in_region {
+                    onset_ms = Some(pos_ms); // first chunk of a new region
+                    in_region = true;
+                }
+                silent_run = 0;
+            } else if in_region {
+                silent_run += 1;
+                if silent_run > GAP_TOLERANCE_CHUNKS {
+                    in_region = false; // region ended (real pause / echo gap)
+                }
+            }
+            pos_ms += 32;
+            buf.clear();
+        }
+    }
+
+    vad.reset();
+    match onset_ms {
+        Some(onset) => {
+            // Keep from (onset − pre-roll) to the end of the LIVE buffer.
+            // Anchor the onset to the buffer's ABSOLUTE byte layout: the VAD
+            // scan takes ~450 ms, during which the buffer grows at the back.
+            // The old code derived keep_ms from the snapshot but applied it
+            // as "keep the last N ms of the live buffer" — the window shifted
+            // ~450 ms late and swallowed the first syllables of every
+            // interruption ("乱我心者" → "心者，…").
+            let bytes_per_ms = (rate as usize * ch as usize * 2) / 1000;
+            let onset_bytes = front_bytes + onset * bytes_per_ms;
+            let pre_roll_bytes = BARGE_IN_PRE_ROLL_MS * bytes_per_ms;
+            let drain_to = onset_bytes.saturating_sub(pre_roll_bytes);
+            trim_mic_buf_head(mic, drain_to);
+            let kept_ms = {
+                let g = mic_guard(&**mic);
+                let denom = (rate as usize * ch as usize * 2).max(1);
+                g.len() * 1000 / denom
+            };
+            tracing::info!(
+                "[voice] barge-in trim: kept last {} ms (VAD onset at {} ms of the last {} ms window; drained {} bytes head)",
+                kept_ms,
+                onset,
+                BARGE_IN_SCAN_MS,
+                drain_to
+            );
+        }
+        None => {
+            trim_mic_buf_to_last_ms(mic, in_rate, in_ch, BARGE_IN_KEEP_MS);
+            tracing::info!(
+                "[voice] barge-in trim: no VAD onset in last {} ms — kept last {} ms",
+                BARGE_IN_SCAN_MS,
+                BARGE_IN_KEEP_MS
+            );
+        }
+    }
+}
+
 /// Running noise-floor estimate (60th percentile of recent idle frames) plus
 /// the start/end thresholds derived from it. Fed only by idle (non-utterance)
 /// frames — the "update only on silence frames" rule fast-vad / minutes' Rust
@@ -207,6 +362,29 @@ fn mute_for(ms: u64) {
 fn is_muted() -> bool {
     MUTE_UNTIL_MS.load(Ordering::SeqCst) > now_ms()
 }
+
+/// Process-wide "the OS is doing real acoustic echo cancellation" flag. With
+/// AEC active the mic can be trusted even while the speaker is loud, so the
+/// legacy loudness-based barge-in path drops its "speaker nearly idle"
+/// precondition. macOS sets this via the VPIO backend (`audio.using_vpio()`).
+static SYSTEM_AEC: AtomicBool = AtomicBool::new(false);
+
+/// Mark system AEC active/inactive (process-wide).
+pub fn set_system_aec(active: bool) {
+    SYSTEM_AEC.store(active, Ordering::SeqCst);
+    tracing::info!("[voice] system AEC {active}");
+}
+
+/// True while system AEC is considered active.
+pub fn system_aec() -> bool {
+    SYSTEM_AEC.load(Ordering::SeqCst)
+}
+
+/// Barge-in guard: after the speaker queue is flushed on an interrupt, keep
+/// the mic deafened for this long (device buffer + room reverb tail). With AEC
+/// this could shrink toward ~50 ms; without it 200 ms covers the driver's
+/// own hardware buffer + immediate reflection.
+const BARGE_IN_GUARD_MS: u64 = 200;
 
 /// Build the VAD + STT engines and (best-effort) the speaker verifier.
 /// Returns an error if the hard prerequisites (VAD/STT) are unavailable. The
@@ -420,6 +598,12 @@ fn launcher_run(
                 audio.in_rate(),
                 audio.in_channels()
             );
+            if audio.using_vpio() {
+                // macOS VPIO = real system AEC — relax the legacy barge-in
+                // precondition (see `system_aec`).
+                set_system_aec(true);
+                tracing::info!("[voice] VPIO AEC active — echo-cancelled mic");
+            }
             run_loop(
                 &mut audio, &mut *vad, &*stt, speaker, &l_mic, &l_rate, &l_ch, &l_stop,
             );
@@ -793,7 +977,84 @@ fn handle_utterance(
             return (0.0, false);
         }
     };
-    play_paced(audio, &sentence_rx, speaker, in_rate, in_ch, &cancelled, mic)
+    play_paced(audio, vad, &sentence_rx, speaker, in_rate, in_ch, &cancelled, mic)
+}
+
+/// Barge-in check + interrupt handling, shared by every wait loop in
+/// [`play_paced`] (the top of the main loop, the LLM-sentence wait loop, and
+/// the speaker-buffer pacing loop). Returns `true` when the user interrupted
+/// and the caller must stop the current playback session.
+///
+/// Two triggers, in priority order:
+///   (a) Owner path — speaker verification is on AND the LIVE mic sample is
+///       the owner's voice. The owner can interrupt at any time, even while
+///       the speaker is still loud. (The owner's voiceprint is different from
+///       the AI's, so the speaker's echo doesn't confuse us — this is exactly
+///       what the gate buys us.)
+///   (b) Legacy path — no speaker gate (or the sample is not the owner). Fall
+///       back to the original rule: only barge in while the speaker is nearly
+///       idle, with a sustained-loudness confirmation (a cough or keyboard
+///       click won't stay loud for this long).
+fn try_barge_in(
+    audio: &audio::Audio,
+    vad: &mut dyn Vad,
+    mic: &MicBuf,
+    in_rate: &AtomicU32,
+    in_ch: &AtomicU32,
+    speaker: Option<&SpeakerVerifier>,
+) -> bool {
+    if speaker
+        .as_deref()
+        .is_some_and(|sv| sv.has_owner() && live_mic_is_owner(sv, in_rate, in_ch, mic))
+    {
+        tracing::info!("[voice] barge-in (owner verified live) — interrupting reply");
+        // Stop wasting CPU on the rest of the reply: abort the LLM turn,
+        // drop everything queued for the speaker NOW (option 2 — no more
+        // 3 s "natural tail" drain), and cancel the in-flight Matcha synth.
+        crate::ai::cancel_turn();
+        audio.flush_output();
+        crate::tts_proc::tts_cancel_synth();
+        trim_mic_for_barge_in(vad, mic, in_rate, in_ch);
+        // No mute guard here (option 4): the CAM++ speaker gate already
+        // proved this is the owner, not the speaker's echo — and a mute
+        // window would make the loop DISCARD the very mic-buffer tail we
+        // just preserved. The speaker queue is flushed, so the echo is
+        // gone; the new utterance is captured from the user's first word.
+        return true;
+    }
+    // When the speaker gate is ON and the live sample is not the owner,
+    // we deliberately do NOT barge in (we don't want the AI's own echo, or
+    // another voice, to interrupt). Only the legacy path below then runs.
+    //
+    // Option 4: the "speaker nearly idle" precondition is a pure-AEC
+    // workaround. When system AEC is active (future native AEC module) the
+    // mic is trustworthy even while the speaker is loud, so the
+    // precondition is relaxed; without AEC it stays (option 4 keeps the
+    // speaker path as the primary trigger and legacy conservative).
+    let gate_on = speaker.as_deref().is_some_and(|sv| sv.has_owner());
+    if !gate_on
+        && (system_aec() || audio.remaining_time() < 0.4)
+        && mic_recent_rms(mic, 2 * 48_000) > BARGE_IN_RMS
+    {
+        let mut sustained = true;
+        for _ in 0..BARGE_IN_SAMPLES {
+            std::thread::sleep(std::time::Duration::from_millis(BARGE_IN_SAMPLE_MS));
+            if mic_recent_rms(mic, 2 * 48_000) <= BARGE_IN_RMS {
+                sustained = false;
+                break;
+            }
+        }
+        if sustained {
+            tracing::info!("[voice] barge-in (legacy loudness) — interrupting reply");
+            crate::ai::cancel_turn();
+            audio.flush_output();
+            crate::tts_proc::tts_cancel_synth();
+            trim_mic_for_barge_in(vad, mic, in_rate, in_ch);
+            mute_for(BARGE_IN_GUARD_MS);
+            return true;
+        }
+    }
+    false
 }
 
 /// Paced streaming playback: consume the LLM's sentence stream, synthesize
@@ -814,6 +1075,7 @@ fn handle_utterance(
 /// pacing, so a pressed stop button bails out promptly.
 fn play_paced(
     audio: &mut audio::Audio,
+    vad: &mut dyn Vad,
     sentence_rx: &std::sync::mpsc::Receiver<String>,
     speaker: Option<Arc<SpeakerVerifier>>,
     in_rate: &AtomicU32,
@@ -824,6 +1086,11 @@ fn play_paced(
     // Returns (played_seconds, barged_in). `barged_in` tells the caller to skip
     // the anti-echo mute so the mic stays open for the user's new utterance.
     use std::sync::mpsc::TryRecvError;
+
+    // Fresh session: clear any cancel flag left over from a previous turn's
+    // barge-in so this session's synthesis isn't aborted at its first
+    // checkpoint (see `tts_proc::tts_synth`).
+    crate::tts_proc::tts_reset_cancel();
 
     // TTS off (icon greyed) — text-only mode: no synthesis/playback, so there's
     // nothing to barge into and no speaker to worry about. We MUST drain the
@@ -895,39 +1162,22 @@ fn play_paced(
         //       the speaker is nearly idle, with a sustained-loudness
         //       confirmation (a cough or keyboard click won't stay loud for
         //       this long).
-        if speaker
-            .as_deref()
-            .is_some_and(|sv| sv.has_owner() && live_mic_is_owner(sv, in_rate, in_ch, mic))
-        {
-            tracing::info!("[voice] barge-in (owner verified live) — interrupting reply");
-            barged = true;
-            crate::ai::cancel_turn();
-            break 'outer;
+        //
+        // Diagnostic: log the gate state + live mic level periodically so a
+        // "barge-in didn't fire" report can be told apart from "the gate never
+        // saw the owner" (the window-arithmetic bug this replaces looked
+        // exactly like the former).
+        if synthed > 0 && synthed % 5 == 0 {
+            tracing::debug!(
+                "[voice] barge-in probe: gate_on={} rem={:.2}s rms={:.4}",
+                speaker.as_deref().is_some_and(|sv| sv.has_owner()),
+                audio.remaining_time(),
+                mic_recent_rms(mic, 2 * 48_000)
+            );
         }
-        // When the speaker gate is ON and the live sample is not the owner,
-        // we deliberately do NOT barge in (we don't want the AI's own echo, or
-        // another voice, to interrupt). Only the legacy path below then runs.
-        let gate_on = speaker
-            .as_deref()
-            .is_some_and(|sv| sv.has_owner());
-        if !gate_on
-            && audio.remaining_time() < 0.4
-            && mic_recent_rms(mic, 2 * 48_000) > BARGE_IN_RMS
-        {
-            let mut sustained = true;
-            for _ in 0..BARGE_IN_SAMPLES {
-                std::thread::sleep(std::time::Duration::from_millis(BARGE_IN_SAMPLE_MS));
-                if mic_recent_rms(mic, 2 * 48_000) <= BARGE_IN_RMS {
-                    sustained = false;
-                    break;
-                }
-            }
-            if sustained {
-                tracing::info!("[voice] barge-in (legacy loudness) — interrupting reply");
-                barged = true;
-                crate::ai::cancel_turn();
-                break 'outer;
-            }
+        if try_barge_in(audio, vad, mic, in_rate, in_ch, speaker.as_deref()) {
+            barged = true;
+            break 'outer;
         }
 
         let done = top_up(sentence_rx, &mut pending);
@@ -950,8 +1200,18 @@ fn play_paced(
                         pending.push_back(s);
                         break;
                     }
-                } else if wait_start.elapsed() > std::time::Duration::from_secs(120) {
-                    break 'outer;
+                } else {
+                    // The top-of-loop barge-in check does NOT run while this
+                    // inner loop spins (the LLM can be silent for seconds
+                    // before its first sentence lands) — check here too, or
+                    // an interruption during LLM generation stays invisible.
+                    if try_barge_in(audio, vad, mic, in_rate, in_ch, speaker.as_deref()) {
+                        barged = true;
+                        break 'outer;
+                    }
+                    if wait_start.elapsed() > std::time::Duration::from_secs(120) {
+                        break 'outer;
+                    }
                 }
             }
             continue 'outer;
@@ -974,6 +1234,14 @@ fn play_paced(
                 // up unbounded audio (which wastes CPU and RAM).
                 loop {
                     if cancelled() {
+                        break 'outer;
+                    }
+                    // Same as the LLM wait loop: this spin can last seconds
+                    // (the speaker buffer is full while the user is already
+                    // talking) — the barge-in check must run here too, or an
+                    // interruption is only noticed once the buffer drains.
+                    if try_barge_in(audio, vad, mic, in_rate, in_ch, speaker.as_deref()) {
+                        barged = true;
                         break 'outer;
                     }
                     if audio.remaining_time() < 2.0 * est_synth {
@@ -1038,18 +1306,14 @@ fn play_paced(
     if cancelled() {
         audio.stop_output();
     } else if barged {
-        // Barge-in "natural tail": let the already-queued audio finish playing
-        // (a human-like wrap-up) BEFORE handing back to the mic. Without this,
-        // run_loop would start capturing/ASR-ing the new utterance while the old
-        // TTS is still sounding, and (no AEC) that leftover echo would bleed
-        // into the new transcript. Wait for the speaker to drain, capped so a
-        // stuck device can't wedge us.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while audio.remaining_time() > 0.05 && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        audio.stop_output();
-        tracing::info!("[voice] barge-in tail finished; mic released for new utterance");
+        // Barge-in: kill the queued playback NOW (option 2). The old code let
+        // the whole speaker queue drain (up to 3 s) as a "natural tail" before
+        // handing back to the mic — that tail is exactly the barge-in lag.
+        // What the hardware buffer still holds plays out and goes silent on its
+        // own; the owner path relies on the CAM++ gate (no mute needed), the
+        // legacy path on `mute_for(BARGE_IN_GUARD_MS)`.
+        audio.flush_output();
+        tracing::info!("[voice] barge-in — speaker queue flushed");
     }
 
     tracing::info!(
@@ -1147,6 +1411,12 @@ fn synth_one(text: &str) -> Result<SynthAudio, String> {
     let text = clean_for_tts(text);
     if text.is_empty() {
         // Nothing speech-able — skip cleanly (not an engine error).
+        return Err("sentence had no speech-able text".to_string());
+    }
+    // Punctuation-only fragments ("。", "—", "…" — clean_for_tts keeps them as
+    // speech-able) make Matcha's generate return None ("Matcha generate failed
+    // or cancelled" log noise). Require at least one letter/digit/CJK char.
+    if !text.chars().any(|c| c.is_alphanumeric()) {
         return Err("sentence had no speech-able text".to_string());
     }
     crate::tts_proc::tts_synth(&text).map_err(|e| format!("TTS synth failed: {e}"))
@@ -1480,38 +1750,48 @@ fn register_live_speaker(sv: &Arc<SpeakerVerifier>) {
 /// Check whether the LIVE mic sample (last ~1.5 s of the shared buffer) is the
 /// owner. Returns `true` only when the speaker gate is on, enough audio is
 /// available, AND the cosine similarity clears the threshold.
+///
+/// Window arithmetic: `rate` is samples/SECOND, so a 1.5 s window is
+/// `1.5 * rate * ch * 2` bytes — NOT `1500 * rate * ch * 2` (that treated
+/// 1500 as milliseconds and inflated the window 1000×, so the gate only ever
+/// fired once the buffer had grown to many seconds — the "had to say it three
+/// times before barge-in worked" bug).
 fn live_mic_is_owner(
     sv: &SpeakerVerifier,
     in_rate: &AtomicU32,
     in_ch: &AtomicU32,
     mic: &MicBuf,
 ) -> bool {
-    let rate = in_rate.load(Ordering::Relaxed);
+    let rate = in_rate.load(Ordering::Relaxed).max(1);
     let ch = in_ch.load(Ordering::Relaxed).max(1);
-    // Want ~1.5 s of the most recent mic data.
-    let want_bytes = (1_500 * rate as u64 * ch as u64 * 2).min(4 * 48_000 * 2 * 2) as usize;
+    // Want ~2 s of the most recent mic data (bytes = seconds × rate × ch × 2).
+    // 2 s (not 1.5 s): CAM++ embeddings are only stable on ≥2 s clips (see
+    // `robust_window` in speaker.rs) — a 1.5 s window sits in the unstable
+    // regime, which is what made the live owner check flicker around the
+    // threshold ("had to say it three times before barge-in worked").
+    let want_bytes = ((2_000 * rate as u64 * ch as u64 * 2) / 1000) as usize;
     let recent: Vec<u8> = {
         let g = mic_guard(&**mic);
         let len = g.len();
-        if len < 2 * ch as usize * 16_000 / 2 {
-            return false; // not even ~0.5 s available
+        if len < 2 {
+            return false;
         }
-        // saturating_sub, not `.max(0)`: `want_bytes` (capped at ~768 KB) can
-        // legitimately exceed a still-small `len` (the guard above only ensures
-        // ~0.5 s), so `len - want_bytes` would underflow in debug and PANIC the
-        // voice-loop thread mid-playback (the "only the first sentence works,
-        // then everything dies" bug). Saturate to the whole buffer instead.
+        // saturating_sub, not `.max(0)`: `want_bytes` can legitimately exceed a
+        // still-small `len` early in a session, so `len - want_bytes` would
+        // underflow in debug and PANIC the voice-loop thread mid-playback (the
+        // "only the first sentence works, then everything dies" bug). Saturate to
+        // the whole buffer instead.
         let start = len.saturating_sub(want_bytes);
         g[start..].to_vec()
     };
     let f32 = voice::to_16k_mono_f32(&recent, rate, ch);
-    // Slice the middle 2 s (avoid the tail that's still being written).
-    let need = 2 * 16_000;
-    if f32.len() < need {
+    // CAM++ embeddings are most stable on ≥2 s clips (see `robust_window`), but
+    // a 1.5 s window can't supply that — score whatever we have rather than
+    // refusing to check (refusing is what made barge-in lag seconds).
+    if f32.is_empty() {
         return false;
     }
-    let seg = &f32[(f32.len() - need)..];
-    sv.is_owner(seg)
+    sv.is_owner(&f32)
 }
 
 

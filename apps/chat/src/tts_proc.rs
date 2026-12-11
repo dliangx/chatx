@@ -32,6 +32,21 @@ pub fn tts_set_enabled(v: bool) {
     TTS_ENABLED.store(v, Ordering::SeqCst);
 }
 
+// ── Synthesis cancellation (barge-in) ────────────────────────────────────────
+// The flag lives in the `voice` crate (MATCHA_SYNTH_CANCEL) because Matcha's
+// progress callback must be a free `fn`; these wrappers keep call sites clean.
+
+/// Cancel any in-flight TTS synthesis (barge-in). Non-blocking; takes effect
+/// at the next generation checkpoint.
+pub fn tts_cancel_synth() {
+    voice::tts::cancel_matcha_synth();
+}
+
+/// Reset the cancel flag before starting a new synthesis.
+pub fn tts_reset_cancel() {
+    voice::tts::reset_matcha_synth();
+}
+
 // ── Shared engines + serialization ───────────────────────────────────────────
 
 /// Bilingual zh-en engine (Chinese + mixed). Lazy: loaded on first use.
@@ -102,6 +117,8 @@ fn engine_for(
 /// engine is unavailable, falls back to the other so it is never dropped.
 pub fn tts_synth(text: &str) -> Result<voice::SynthAudio, String> {
     let _serial = tts_guard(&TTS_LOCK);
+    // Per-*session* switch, reset once per playback session (not per-sentence):
+    // a mid-session barge-in must cancel the rest of the session.
     let use_zhen = has_cjk(text);
     tracing::info!(
         "[tts-proc] synth start: {} chars, {}-route",
@@ -118,19 +135,20 @@ pub fn tts_synth(text: &str) -> Result<voice::SynthAudio, String> {
         };
 
     match primary {
-        Some(e) => match e.synth(text) {
+        Some(e) => match e.synth_with_cancel(text) {
             Ok(a) => Ok(a),
             Err(e) => match fallback {
                 Some(f) => {
                     tracing::warn!("[tts-proc] primary failed ({e}); using fallback");
-                    f.synth(text).map_err(|f_e| format!("TTS synth failed (primary: {e}; fallback: {f_e})"))
+                    f.synth_with_cancel(text)
+                        .map_err(|f_e| format!("TTS synth failed (primary: {e}; fallback: {f_e})"))
                 }
                 None => Err(format!("TTS synth failed: {e}")),
             },
         },
         None => match fallback {
             Some(f) => f
-                .synth(text)
+                .synth_with_cancel(text)
                 .map_err(|e| format!("TTS synth (fallback) failed: {e}")),
             None => Err("TTS engine not loaded (call tts_start first)".into()),
         },

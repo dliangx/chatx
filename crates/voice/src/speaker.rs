@@ -22,10 +22,10 @@ use std::sync::Mutex;
 use crate::{Error, Result};
 
 /// Cosine-similarity threshold: an embedding at or above this is "the owner".
-/// Empirical default — the user can tune this after testing. CAM++ owner
-/// embeddings typically score ~0.75–0.95 against themselves; other speakers and
-/// the AI voice score ~0.1–0.45.
-pub const OWNER_THRESHOLD: f32 = 0.5;
+/// Measured on real sessions: owner utterances score ~0.47–0.79, non-owner
+/// (AI echo, other devices) ~0.09–0.29. 0.4 splits the two clusters with
+/// margin; the old 0.5 sat inside the owner's cluster and rejected the owner.
+pub const OWNER_THRESHOLD: f32 = 0.4;
 
 /// Minimum seconds of 16 kHz audio before we even attempt an embedding.
 ///

@@ -19,6 +19,13 @@ use std::sync::Arc;
 
 use crate::{Error, Result, Stt, SttStream};
 
+/// Cap on the streaming STT buffer: Qwen3-ASR runs ONE inference over the
+/// whole utterance, so an unbounded buffer (long ramble / accumulating echo)
+/// overflows the voice loop thread's 8 MB stack. 20 s bounds it; real
+/// utterances are far shorter, so nothing is truncated in practice.
+const MAX_STREAM_SECONDS: usize = 20;
+const MAX_STREAM_SAMPLES: usize = MAX_STREAM_SECONDS * 16_000;
+
 pub struct QwenStt {
     model: Arc<transcribe_cpp::Model>,
 }
@@ -95,6 +102,13 @@ struct QwenSttStream {
 impl SttStream for QwenSttStream {
     fn feed_audio(&mut self, samples_16k: &[f32]) -> Result<Option<String>> {
         self.buffer.extend_from_slice(samples_16k);
+        // Keep only the most recent MAX_STREAM_SAMPLES (bounds the single
+        // finish_streaming inference — see MAX_STREAM_SECONDS). Dropping the
+        // oldest is fine: real utterances are far shorter than the cap.
+        if self.buffer.len() > MAX_STREAM_SAMPLES {
+            let drop = self.buffer.len() - MAX_STREAM_SAMPLES;
+            self.buffer.drain(..drop);
+        }
         Ok(None)
     }
 

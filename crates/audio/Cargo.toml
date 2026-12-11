@@ -12,3 +12,11 @@ tracing = { workspace = true }
 # cpal provides Core Audio (macOS/iOS) / WASAPI (Windows) / AAudio (Android)
 # / ALSA (Linux). 0.16 has the modern sample-host API.
 cpal = "0.16"
+
+# macOS system voice processing (VoiceProcessingIO AudioUnit: AEC + noise
+# suppression + AGC — the same stack FaceTime uses). Only the macOS backend
+# needs it; cpal already pulls the same crate in, so this adds no new lockfile
+# entries. Used by the `vpio_probe` example and (once integrated) by the
+# macOS mic path in `src/lib.rs`.
+[target.'cfg(target_os = "macos")'.dependencies]
+coreaudio-rs = "0.13"

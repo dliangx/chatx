@@ -1,4 +1,6 @@
-//! Cross-platform audio I/O for the chatx call path (cpal-backed).
+//! Cross-platform audio I/O for the chatx call path (cpal-backed; on macOS
+//! the mic + speaker share a single VoiceProcessingIO unit for system-level
+//! acoustic echo cancellation — see the `vpio` module).
 //!
 //! Normalises to **s16le (little-endian 16-bit signed)** PCM, which is the
 //! canonical layout the rest of the codebase and the mobile shells use.
@@ -27,6 +29,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
+#[cfg(target_os = "macos")]
+mod vpio;
+#[cfg(target_os = "macos")]
+use vpio::Vpio;
+
 /// Incoming microphone frame, already packed to s16le.
 ///
 /// - `bytes` — raw s16le PCM (`len == samples_total * 2`)
@@ -51,6 +58,13 @@ pub struct Audio {
     in_ch: std::cell::Cell<u32>,
     out_rate: std::cell::Cell<u32>,
     out_ch: std::cell::Cell<u32>,
+    /// macOS only: shared full-duplex VPIO unit (system AEC); mic and speaker
+    /// both go through it so the AEC has its far-end reference.
+    #[cfg(target_os = "macos")]
+    vpio: RefCell<Option<Vpio>>,
+    /// macOS only: sticky fallback flag — once VPIO fails we stay on cpal.
+    #[cfg(target_os = "macos")]
+    vpio_failed: std::cell::Cell<bool>,
 }
 
 impl Default for Audio {
@@ -69,6 +83,10 @@ impl Audio {
             in_ch: std::cell::Cell::new(0),
             out_rate: std::cell::Cell::new(0),
             out_ch: std::cell::Cell::new(0),
+            #[cfg(target_os = "macos")]
+            vpio: RefCell::new(None),
+            #[cfg(target_os = "macos")]
+            vpio_failed: std::cell::Cell::new(false),
         }
     }
 
@@ -145,9 +163,16 @@ impl Audio {
     /// (whatever the driver gives us — typically 44.1 / 48 kHz on iOS &
     /// macOS). Each frame is converted to s16le and forwarded to
     /// [`set_input_sink`]'s callback. Idempotent.
+    ///
+    /// On macOS the mic goes through the shared VPIO unit (system AEC) instead
+    /// of a plain cpal input stream; falls back to cpal if VPIO is unavailable.
     pub fn start_input(&self) -> Result<(u32, u32), String> {
         if self.input.borrow().is_some() {
             return Ok((self.in_rate.get(), self.in_ch.get()));
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(rc) = self.vpio_start_input() {
+            return Ok(rc);
         }
         let host = cpal::default_host();
         let device = host
@@ -207,9 +232,16 @@ impl Audio {
     ///
     /// Returns the negotiated (rate, channels). Consumers should produce
     /// s16le at the SAME rate/channels to avoid internal resampling.
+    ///
+    /// On macOS the speaker goes through the shared VPIO unit (the AEC
+    /// far-end reference) instead of a plain cpal output stream.
     pub fn start_output(&self) -> Result<(u32, u32), String> {
         if self.output.borrow().is_some() {
             return Ok((self.out_rate.get(), self.out_ch.get()));
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(rc) = self.vpio_start_output() {
+            return Ok(rc);
         }
         let host = cpal::default_host();
         let device = host
@@ -280,15 +312,149 @@ impl Audio {
     }
 
     pub fn stop_input(&self) {
+        #[cfg(target_os = "macos")]
+        self.vpio_stop_input();
         *self.input.borrow_mut() = None;
+    }
+
+    /// Discard all pending s16le bytes queued for playback **without** stopping
+    /// the output stream. Used on barge-in: drop the not-yet-played reply audio
+    /// immediately (instead of letting it drain) while keeping the render
+    /// callback running — what the driver still holds plays out and then goes
+    /// silent on its own.
+    pub fn flush_output(&self) {
+        let mut q = self.out_queue.lock().unwrap_or_else(|p| p.into_inner());
+        q.clear();
     }
     /// Stop the speaker and discard any samples still queued for playback.
     /// Clearing the queue matters: without it, unplayed bytes from a stopped
     /// clip would be re-emitted at the head of the *next* clip (stale audio)
     /// and would keep occupying the queue's backing allocation.
     pub fn stop_output(&self) {
+        #[cfg(target_os = "macos")]
+        self.vpio_stop_output();
         *self.output.borrow_mut() = None;
         self.out_queue.lock().unwrap().clear();
+    }
+
+    /// True while the mic path is served by the macOS VPIO unit (system AEC
+    /// active). Always `false` on other platforms.
+    pub fn using_vpio(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            let slot = self.vpio.borrow();
+            slot.as_ref().is_some_and(|v| v.input_on())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    // ── macOS VPIO helpers ────────────────────────────────────────────────
+
+    /// macOS: gate the mic on/off through the shared VPIO unit, stopping the
+    /// unit entirely when both directions are off.
+    #[cfg(target_os = "macos")]
+    fn vpio_stop_input(&self) {
+        let mut slot = self.vpio.borrow_mut();
+        if let Some(v) = slot.as_mut() {
+            v.set_input_on(false);
+            if !v.output_on() {
+                v.stop();
+            }
+        }
+    }
+
+    /// macOS: gate the speaker on/off through the shared VPIO unit, stopping
+    /// the unit entirely when both directions are off.
+    #[cfg(target_os = "macos")]
+    fn vpio_stop_output(&self) {
+        let mut slot = self.vpio.borrow_mut();
+        if let Some(v) = slot.as_mut() {
+            v.set_output_on(false);
+            if !v.input_on() {
+                v.stop();
+            }
+        }
+    }
+
+    /// macOS: start the mic via VPIO (sticky-failure guarded — on any error
+    /// the caller falls back to a plain cpal input stream).
+    #[cfg(target_os = "macos")]
+    fn vpio_start_input(&self) -> Result<(u32, u32), String> {
+        if self.vpio_failed.get() {
+            return Err("VPIO unavailable (previous failure)".to_string());
+        }
+        let mut slot = self.vpio.borrow_mut();
+        if slot.is_none() {
+            let q = self.out_queue.clone();
+            match Vpio::create(q) {
+                Ok(v) => *slot = Some(v),
+                Err(e) => {
+                    self.vpio_failed.set(true);
+                    return Err(e);
+                }
+            }
+        }
+        let v = slot.as_mut().unwrap();
+        v.set_input_on(true);
+        if let Err(e) = v.start() {
+            self.vpio_failed.set(true);
+            *slot = None;
+            return Err(e);
+        }
+        self.in_rate.set(v.in_rate());
+        self.in_ch.set(v.in_channels());
+        tracing::info!(
+            "[audio] VPIO mic open: {} Hz / {} ch (system AEC + NS + AGC)",
+            v.in_rate(),
+            v.in_channels()
+        );
+        Ok((v.in_rate(), v.in_channels()))
+    }
+
+    /// macOS: start the speaker via VPIO (sticky-failure guarded — on any
+    /// error the caller falls back to a plain cpal output stream).
+    #[cfg(target_os = "macos")]
+    fn vpio_start_output(&self) -> Result<(u32, u32), String> {
+        if self.vpio_failed.get() {
+            return Err("VPIO unavailable (previous failure)".to_string());
+        }
+        {
+            let slot = self.vpio.borrow();
+            if let Some(v) = slot.as_ref() {
+                if v.output_on() {
+                    return Ok((v.out_rate(), v.out_channels()));
+                }
+            }
+        }
+        let mut slot = self.vpio.borrow_mut();
+        if slot.is_none() {
+            let q = self.out_queue.clone();
+            match Vpio::create(q) {
+                Ok(v) => *slot = Some(v),
+                Err(e) => {
+                    self.vpio_failed.set(true);
+                    return Err(e);
+                }
+            }
+        }
+        let v = slot.as_mut().unwrap();
+        v.set_output_on(true);
+        if let Err(e) = v.start() {
+            self.vpio_failed.set(true);
+            *slot = None;
+            return Err(e);
+        }
+        self.out_rate.set(v.out_rate());
+        self.out_ch.set(v.out_channels());
+        tracing::info!(
+            "[audio] VPIO speaker open: {} Hz / {} ch (AEC far-end reference)",
+            v.out_rate(),
+            v.out_channels()
+        );
+        Ok((v.out_rate(), v.out_channels()))
     }
 }
 
