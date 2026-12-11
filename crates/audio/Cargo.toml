@@ -13,6 +13,12 @@ tracing = { workspace = true }
 # / ALSA (Linux). 0.16 has the modern sample-host API.
 cpal = "0.16"
 
+# Software AEC (WebRTC AudioProcessing: AEC3 + NS + AGC, pure-Rust port) for
+# platforms without a public system AEC API (Windows/Linux/Android). Apple
+# platforms use VPIO instead — but the module still compiles everywhere so its
+# synthetic-echo unit tests run on any host.
+sonora = "0.3"
+
 # macOS system voice processing (VoiceProcessingIO AudioUnit: AEC + noise
 # suppression + AGC — the same stack FaceTime uses). Only the macOS backend
 # needs it; cpal already pulls the same crate in, so this adds no new lockfile

@@ -366,7 +366,8 @@ fn is_muted() -> bool {
 /// Process-wide "the OS is doing real acoustic echo cancellation" flag. With
 /// AEC active the mic can be trusted even while the speaker is loud, so the
 /// legacy loudness-based barge-in path drops its "speaker nearly idle"
-/// precondition. macOS sets this via the VPIO backend (`audio.using_vpio()`).
+/// precondition. Set from `audio.using_aec()` (VPIO on Apple, software AEC3
+/// on Windows/Linux/Android).
 static SYSTEM_AEC: AtomicBool = AtomicBool::new(false);
 
 /// Mark system AEC active/inactive (process-wide).
@@ -598,11 +599,12 @@ fn launcher_run(
                 audio.in_rate(),
                 audio.in_channels()
             );
-            if audio.using_vpio() {
-                // macOS VPIO = real system AEC — relax the legacy barge-in
-                // precondition (see `system_aec`).
+            if audio.using_aec() {
+                // Echo cancellation is active (VPIO on Apple, software AEC3
+                // elsewhere) — relax the legacy barge-in precondition (see
+                // `system_aec`).
                 set_system_aec(true);
-                tracing::info!("[voice] VPIO AEC active — echo-cancelled mic");
+                tracing::info!("[voice] AEC active — echo-cancelled mic");
             }
             run_loop(
                 &mut audio, &mut *vad, &*stt, speaker, &l_mic, &l_rate, &l_ch, &l_stop,
