@@ -14,6 +14,8 @@
 //!
 //! The loader auto-detects the layout (vocoder rate, FST names, dict presence).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use std::path::Path;
 
 use crate::{Error, Result, SynthAudio, Tts};
@@ -21,11 +23,34 @@ use crate::{Error, Result, SynthAudio, Tts};
 /// Synthesis speed multiplier (1.0 = natural pace).
 const DEFAULT_SPEED: f32 = 1.0;
 
+/// Process-wide "cancel the in-flight Matcha synthesis" flag (barge-in). A
+/// global because the progress callback must be a free `fn` (no captures);
+/// the app flips it via [`cancel_matcha_synth`] / [`reset_matcha_synth`].
+static MATCHA_SYNTH_CANCEL: AtomicBool = AtomicBool::new(false);
+
+/// Request cancellation of any in-flight Matcha synthesis (barge-in).
+/// Non-blocking; takes effect at the next generation checkpoint.
+pub fn cancel_matcha_synth() {
+    MATCHA_SYNTH_CANCEL.store(true, Ordering::SeqCst);
+}
+
+/// Clear the cancel flag before starting a fresh synthesis.
+pub fn reset_matcha_synth() {
+    MATCHA_SYNTH_CANCEL.store(false, Ordering::SeqCst);
+}
+
 /// No-op progress callback. A free `fn` (not a closure) so it satisfies the
 /// higher-ranked `for<'a> FnMut(&'a [f32], f32) -> bool` bound the engine
 /// requires.
 fn ignore_progress(_samples: &[f32], _progress: f32) -> bool {
     true
+}
+
+/// Progress callback that aborts generation when the barge-in flag is set.
+/// Like [`ignore_progress`] it is a free `fn` (higher-ranked), reading the
+/// shared [`MATCHA_SYNTH_CANCEL`] global.
+fn synth_cancel_cb(_samples: &[f32], _progress: f32) -> bool {
+    !MATCHA_SYNTH_CANCEL.load(Ordering::Relaxed)
 }
 
 /// Intra-op thread count for the onnxruntime session.
@@ -208,6 +233,32 @@ impl MatchaTts {
             .generate_with_config(text, &cfg, Some(ignore_progress))
             .ok_or_else(|| Error::Inference("Matcha generate failed".to_string()))?;
 
+        let samples = audio.samples().to_vec();
+        if samples.is_empty() {
+            return Err(Error::Empty);
+        }
+        Ok(SynthAudio {
+            samples,
+            sample_rate: (audio.sample_rate().max(1)) as u32,
+        })
+    }
+
+    /// Synthesize with barge-in support. The progress callback
+    /// ([`synth_cancel_cb`]) checks the process-wide [`MATCHA_SYNTH_CANCEL`]
+    /// flag and returns `false` to stop generation at the next checkpoint
+    /// when it is set (see [`cancel_matcha_synth`]). Call
+    /// [`reset_matcha_synth`] before starting so a prior barge-in doesn't
+    /// abort this run.
+    pub fn synth_with_cancel(&self, text: &str) -> Result<SynthAudio> {
+        let cfg = sherpa_onnx::GenerationConfig {
+            sid: 0,
+            speed: DEFAULT_SPEED,
+            ..Default::default()
+        };
+        let audio = self
+            .tts
+            .generate_with_config(text, &cfg, Some(synth_cancel_cb))
+            .ok_or_else(|| Error::Inference("Matcha generate failed or cancelled".to_string()))?;
         let samples = audio.samples().to_vec();
         if samples.is_empty() {
             return Err(Error::Empty);

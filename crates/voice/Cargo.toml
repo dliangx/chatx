@@ -10,7 +10,7 @@ name = "voice"
 
 [features]
 default = []
-stt = ["dep:qwen3-asr"]
+stt = ["dep:transcribe-cpp"]
 tts = ["dep:sherpa-onnx"]
 vad = ["dep:extract-speech"]
 speaker = ["dep:sherpa-onnx"]
@@ -27,16 +27,15 @@ sherpa-onnx = { version = "2.0.3", optional = true }
 # VAD — Silero via Candle (tiny, CPU-bound).
 extract-speech = { version = "0.9.1", default-features = false, features = ["candle"], optional = true }
 
-# STT — Qwen3-ASR via Candle (native streaming).
+# STT — Qwen3-ASR via transcribe.cpp (ggml, GGUF).
 # macOS / iOS: Metal GPU (default feature)
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
-qwen3-asr = { version = "0.2.2", optional = true }
+transcribe-cpp = { version = "0.6", optional = true }
 
-# Linux / Windows: CUDA GPU
+# Linux / Windows: Vulkan GPU
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
-qwen3-asr = { version = "0.2.2", optional = true, default-features = false, features = ["cuda"] }
+transcribe-cpp = { version = "0.6", optional = true, default-features = false, features = ["vulkan"] }
 
-# Android: Candle CPU (no Metal/CUDA). `default-features = false` drops the
-# macOS `metal` feature so `best_device()` falls back to `Device::Cpu`.
+# Android: CPU (openmp)
 [target.'cfg(target_os = "android")'.dependencies]
-qwen3-asr = { version = "0.2.2", optional = true, default-features = false }
+transcribe-cpp = { version = "0.6", optional = true, default-features = false, features = ["openmp"] }

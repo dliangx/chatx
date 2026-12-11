@@ -1,4 +1,6 @@
-//! Cross-platform audio I/O for the chatx call path (cpal-backed).
+//! Cross-platform audio I/O for the chatx call path (cpal-backed; on macOS
+//! the mic + speaker share a single VoiceProcessingIO unit for system-level
+//! acoustic echo cancellation — see the `vpio` module).
 //!
 //! Normalises to **s16le (little-endian 16-bit signed)** PCM, which is the
 //! canonical layout the rest of the codebase and the mobile shells use.
@@ -27,6 +29,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod vpio;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use vpio::Vpio;
+
+/// Software AEC (WebRTC AEC3) — compiles on all platforms so its tests run
+/// everywhere; wired into [`Audio`] on non-Apple targets only.
+pub mod software_aec;
+
 /// Incoming microphone frame, already packed to s16le.
 ///
 /// - `bytes` — raw s16le PCM (`len == samples_total * 2`)
@@ -51,6 +62,22 @@ pub struct Audio {
     in_ch: std::cell::Cell<u32>,
     out_rate: std::cell::Cell<u32>,
     out_ch: std::cell::Cell<u32>,
+    /// macOS only: shared full-duplex VPIO unit (system AEC); mic and speaker
+    /// both go through it so the AEC has its far-end reference.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    vpio: RefCell<Option<Vpio>>,
+    /// macOS/iOS only: sticky fallback flag — once VPIO fails we stay on cpal.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    vpio_failed: std::cell::Cell<bool>,
+    /// Software AEC (WebRTC AEC3) — non-Apple platforms (Windows/Linux/
+    /// Android). Created by `start_input`; the mic callback runs every frame
+    /// through it against the far-end ring below.
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    aec: RefCell<Option<Arc<Mutex<software_aec::SoftwareAec>>>>,
+    /// Far-end reference ring (16 kHz mono s16le): the speaker render callback
+    /// pushes what it plays; the mic input callback pops it as the AEC far-end.
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    far_ring: Arc<Mutex<VecDeque<i16>>>,
 }
 
 impl Default for Audio {
@@ -69,6 +96,14 @@ impl Audio {
             in_ch: std::cell::Cell::new(0),
             out_rate: std::cell::Cell::new(0),
             out_ch: std::cell::Cell::new(0),
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            vpio: RefCell::new(None),
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            vpio_failed: std::cell::Cell::new(false),
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            aec: RefCell::new(None),
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            far_ring: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
@@ -145,9 +180,16 @@ impl Audio {
     /// (whatever the driver gives us — typically 44.1 / 48 kHz on iOS &
     /// macOS). Each frame is converted to s16le and forwarded to
     /// [`set_input_sink`]'s callback. Idempotent.
+    ///
+    /// On macOS the mic goes through the shared VPIO unit (system AEC) instead
+    /// of a plain cpal input stream; falls back to cpal if VPIO is unavailable.
     pub fn start_input(&self) -> Result<(u32, u32), String> {
         if self.input.borrow().is_some() {
             return Ok((self.in_rate.get(), self.in_ch.get()));
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if let Ok(rc) = self.vpio_start_input() {
+            return Ok(rc);
         }
         let host = cpal::default_host();
         let device = host
@@ -159,21 +201,46 @@ impl Audio {
         let config = supported.config();
         let (rate, ch) = (config.sample_rate.0, config.channels as u32);
 
+        // Non-Apple: the mic goes through the software AEC (WebRTC AEC3).
+        // Created here, shared with the input callback below.
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let aec = {
+            let a = Arc::new(Mutex::new(software_aec::SoftwareAec::new()));
+            *self.aec.borrow_mut() = Some(Arc::clone(&a));
+            a
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let far_ring = self.far_ring.clone();
+
         let stream = device
             .build_input_stream(
                 &config,
                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                    // Read the latest sink under a brief lock (audio thread);
-                    // cheap because the callback itself is expected to be
-                    // "hop-and-return" — do NOT do heavy work here.
-                    let slot = INPUT_SINK.get();
-                    if let Some(slot) = slot {
-                        if let Ok(g) = slot.lock() {
-                            if let Some(cb) = g.as_ref() {
-                                let bytes = pack_f32_to_s16le(data);
-                                cb(&bytes, rate, ch);
+                    // Runs on Core Audio's C++ thread via an `extern "C"`
+                    // trampoline — a panic here cannot unwind across the C
+                    // boundary and would abort the process. Guard the body and
+                    // drop the frame (silence) on any panic or poisoned lock.
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        // Read the latest sink under a brief lock (audio thread);
+                        // cheap because the callback itself is expected to be
+                        // "hop-and-return" — do NOT do heavy work here.
+                        let slot = INPUT_SINK.get();
+                        if let Some(slot) = slot {
+                            if let Ok(g) = slot.lock() {
+                                if let Some(cb) = g.as_ref() {
+                                    let bytes = pack_f32_to_s16le(data);
+                                    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+                                    let (bytes, rate, ch) =
+                                        aec_process_mic(&bytes, rate, ch, &aec, &far_ring);
+                                    cb(&bytes, rate, ch);
+                                }
                             }
                         }
+                    }));
+                    if r.is_err() {
+                        tracing::error!(
+                            "[audio] input sink callback panicked; dropping frame"
+                        );
                     }
                 },
                 |err| tracing::warn!("[audio] input stream error: {err}"),
@@ -185,6 +252,10 @@ impl Audio {
             .map_err(|e| format!("input stream play: {e}"))?;
 
         *self.input.borrow_mut() = Some(stream);
+        // Non-Apple: the AEC stage resamples to 16 kHz mono, so that is what
+        // the sink delivers (and what the voice loop's STT path wants anyway).
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let (rate, ch) = (software_aec::RATE, 1);
         self.in_rate.set(rate);
         self.in_ch.set(ch);
         Ok((rate, ch))
@@ -196,9 +267,16 @@ impl Audio {
     ///
     /// Returns the negotiated (rate, channels). Consumers should produce
     /// s16le at the SAME rate/channels to avoid internal resampling.
+    ///
+    /// On macOS the speaker goes through the shared VPIO unit (the AEC
+    /// far-end reference) instead of a plain cpal output stream.
     pub fn start_output(&self) -> Result<(u32, u32), String> {
         if self.output.borrow().is_some() {
             return Ok((self.out_rate.get(), self.out_ch.get()));
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if let Ok(rc) = self.vpio_start_output() {
+            return Ok(rc);
         }
         let host = cpal::default_host();
         let device = host
@@ -212,33 +290,63 @@ impl Audio {
         let ch_usize = ch as usize;
 
         let q = self.out_queue.clone();
+        // Non-Apple: the render callback taps everything it plays into the
+        // AEC far-end ring (the software AEC's reference signal).
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let far_ring = self.far_ring.clone();
 
         let stream = device
             .build_output_stream(
                 &config,
                 move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    let n = data.len();
-                    let total = n / ch_usize; // number of frames to fill
+                    // The render callback runs on Core Audio's C++ thread via an
+                    // `extern "C"` trampoline. A panic that escapes this closure
+                    // cannot unwind across that boundary — it would abort the
+                    // whole process. So guard the body; on any panic (or a
+                    // poisoned queue lock) log it and emit silence instead.
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let n = data.len();
+                        let total = n / ch_usize; // number of frames to fill
 
-                    let mut got_frames = 0usize;
-                    {
-                        let mut guard = q.lock().unwrap();
+                        let mut got_frames = 0usize;
+                        let mut guard = q.lock().unwrap_or_else(|p| p.into_inner());
                         // Consume enough 2-byte samples (2 bytes × channels
                         // samples per frame) to cover `total` frames.
+                        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+                        let mut consumed: Vec<u8> = Vec::new();
                         while got_frames < total && guard.len() >= ch_usize * 2 {
                             for c in 0..ch_usize {
-                                let lo = guard.pop_front().unwrap();
-                                let hi = guard.pop_front().unwrap();
+                                let lo = guard.pop_front().unwrap_or(0);
+                                let hi = guard.pop_front().unwrap_or(0);
+                                #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+                                {
+                                    consumed.push(lo);
+                                    consumed.push(hi);
+                                }
                                 let v = i16::from_le_bytes([lo, hi]);
                                 data[got_frames * ch_usize + c] =
                                     v as f32 / 32768.0;
                             }
                             got_frames += 1;
                         }
-                    }
-                    // Zero-fill the rest (silence).
-                    for slot in data.iter_mut().skip(got_frames * ch_usize) {
-                        *slot = 0.0;
+                        // Zero-fill the rest (silence).
+                        for slot in data.iter_mut().skip(got_frames * ch_usize) {
+                            *slot = 0.0;
+                        }
+                        // Non-Apple: feed the played audio to the AEC far-end
+                        // ring (resampled to 16 kHz mono, bounded).
+                        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+                        if !consumed.is_empty() {
+                            push_far(&far_ring, &consumed, rate, ch);
+                        }
+                    }));
+                    if r.is_err() {
+                        tracing::error!(
+                            "[audio] output render callback panicked; emitting silence"
+                        );
+                        for slot in data.iter_mut() {
+                            *slot = 0.0;
+                        }
                     }
                 },
                 |err| tracing::warn!("[audio] output stream error: {err}"),
@@ -256,15 +364,160 @@ impl Audio {
     }
 
     pub fn stop_input(&self) {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        self.vpio_stop_input();
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            *self.aec.borrow_mut() = None;
+        }
         *self.input.borrow_mut() = None;
+    }
+
+    /// Discard all pending s16le bytes queued for playback **without** stopping
+    /// the output stream. Used on barge-in: drop the not-yet-played reply audio
+    /// immediately (instead of letting it drain) while keeping the render
+    /// callback running — what the driver still holds plays out and then goes
+    /// silent on its own.
+    pub fn flush_output(&self) {
+        let mut q = self.out_queue.lock().unwrap_or_else(|p| p.into_inner());
+        q.clear();
     }
     /// Stop the speaker and discard any samples still queued for playback.
     /// Clearing the queue matters: without it, unplayed bytes from a stopped
     /// clip would be re-emitted at the head of the *next* clip (stale audio)
     /// and would keep occupying the queue's backing allocation.
     pub fn stop_output(&self) {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        self.vpio_stop_output();
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            self.far_ring.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        }
         *self.output.borrow_mut() = None;
         self.out_queue.lock().unwrap().clear();
+    }
+
+    /// True while the mic path is served by the macOS VPIO unit (system AEC
+    /// active). Always `false` on other platforms.
+    /// True while the mic path has echo cancellation active — VPIO on Apple
+    /// platforms, the software AEC3 elsewhere. Callers use this to relax
+    /// echo-sensitive logic (the voice loop's barge-in precondition).
+    pub fn using_aec(&self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            let slot = self.vpio.borrow();
+            slot.as_ref().is_some_and(|v| v.input_on())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            self.aec.borrow().is_some()
+        }
+    }
+
+    // ── macOS VPIO helpers ────────────────────────────────────────────────
+
+    /// macOS: gate the mic on/off through the shared VPIO unit, stopping the
+    /// unit entirely when both directions are off.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    fn vpio_stop_input(&self) {
+        let mut slot = self.vpio.borrow_mut();
+        if let Some(v) = slot.as_mut() {
+            v.set_input_on(false);
+            if !v.output_on() {
+                v.stop();
+            }
+        }
+    }
+
+    /// macOS: gate the speaker on/off through the shared VPIO unit, stopping
+    /// the unit entirely when both directions are off.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    fn vpio_stop_output(&self) {
+        let mut slot = self.vpio.borrow_mut();
+        if let Some(v) = slot.as_mut() {
+            v.set_output_on(false);
+            if !v.input_on() {
+                v.stop();
+            }
+        }
+    }
+
+    /// macOS: start the mic via VPIO (sticky-failure guarded — on any error
+    /// the caller falls back to a plain cpal input stream).
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    fn vpio_start_input(&self) -> Result<(u32, u32), String> {
+        if self.vpio_failed.get() {
+            return Err("VPIO unavailable (previous failure)".to_string());
+        }
+        let mut slot = self.vpio.borrow_mut();
+        if slot.is_none() {
+            let q = self.out_queue.clone();
+            match Vpio::create(q) {
+                Ok(v) => *slot = Some(v),
+                Err(e) => {
+                    self.vpio_failed.set(true);
+                    return Err(e);
+                }
+            }
+        }
+        let v = slot.as_mut().unwrap();
+        v.set_input_on(true);
+        if let Err(e) = v.start() {
+            self.vpio_failed.set(true);
+            *slot = None;
+            return Err(e);
+        }
+        self.in_rate.set(v.in_rate());
+        self.in_ch.set(v.in_channels());
+        tracing::info!(
+            "[audio] VPIO mic open: {} Hz / {} ch (system AEC + NS + AGC)",
+            v.in_rate(),
+            v.in_channels()
+        );
+        Ok((v.in_rate(), v.in_channels()))
+    }
+
+    /// macOS: start the speaker via VPIO (sticky-failure guarded — on any
+    /// error the caller falls back to a plain cpal output stream).
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    fn vpio_start_output(&self) -> Result<(u32, u32), String> {
+        if self.vpio_failed.get() {
+            return Err("VPIO unavailable (previous failure)".to_string());
+        }
+        {
+            let slot = self.vpio.borrow();
+            if let Some(v) = slot.as_ref() {
+                if v.output_on() {
+                    return Ok((v.out_rate(), v.out_channels()));
+                }
+            }
+        }
+        let mut slot = self.vpio.borrow_mut();
+        if slot.is_none() {
+            let q = self.out_queue.clone();
+            match Vpio::create(q) {
+                Ok(v) => *slot = Some(v),
+                Err(e) => {
+                    self.vpio_failed.set(true);
+                    return Err(e);
+                }
+            }
+        }
+        let v = slot.as_mut().unwrap();
+        v.set_output_on(true);
+        if let Err(e) = v.start() {
+            self.vpio_failed.set(true);
+            *slot = None;
+            return Err(e);
+        }
+        self.out_rate.set(v.out_rate());
+        self.out_ch.set(v.out_channels());
+        tracing::info!(
+            "[audio] VPIO speaker open: {} Hz / {} ch (AEC far-end reference)",
+            v.out_rate(),
+            v.out_channels()
+        );
+        Ok((v.out_rate(), v.out_channels()))
     }
 }
 
@@ -369,6 +622,58 @@ pub fn pack_f32_to_s16le(samples: &[f32]) -> Vec<u8> {
         out.extend_from_slice(&b);
     }
     out
+}
+
+/// Non-Apple: run one mic chunk through the software AEC. Resamples to
+/// 16 kHz mono, cancels the echo of the far-end ring, returns
+/// (s16le bytes, rate, channels) of the processed stream.
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn aec_process_mic(
+    bytes: &[u8],
+    rate: u32,
+    ch: u32,
+    aec: &Arc<Mutex<software_aec::SoftwareAec>>,
+    far_ring: &Arc<Mutex<VecDeque<i16>>>,
+) -> (Vec<u8>, u32, u32) {
+    let mono = resample_s16le(bytes, rate, ch, software_aec::RATE, 1);
+    let near: Vec<i16> = mono
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .collect();
+    // Pop the matching far-end reference (zero-pad if the ring is short —
+    // e.g. the speaker just went silent).
+    let mut far = Vec::with_capacity(near.len());
+    {
+        let mut ring = far_ring.lock().unwrap_or_else(|p| p.into_inner());
+        let n = near.len().min(ring.len());
+        for _ in 0..n {
+            far.push(ring.pop_front().unwrap_or(0));
+        }
+    }
+    far.resize(near.len(), 0);
+    let processed = {
+        let mut g = aec.lock().unwrap_or_else(|p| p.into_inner());
+        g.process(&near, &far)
+    };
+    let out: Vec<u8> = processed.iter().flat_map(|s| s.to_le_bytes()).collect();
+    (out, software_aec::RATE, 1)
+}
+
+/// Non-Apple: push played s16le audio into the AEC far-end ring, resampled
+/// to 16 kHz mono and bounded (~2 s; oldest dropped on overflow).
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn push_far(far_ring: &Arc<Mutex<VecDeque<i16>>>, s16le: &[u8], rate: u32, ch: u32) {
+    const CAP: usize = 2 * software_aec::RATE as usize;
+    let mono = resample_s16le(s16le, rate, ch, software_aec::RATE, 1);
+    let samples: Vec<i16> = mono
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .collect();
+    let mut ring = far_ring.lock().unwrap_or_else(|p| p.into_inner());
+    ring.extend(samples);
+    while ring.len() > CAP {
+        ring.pop_front();
+    }
 }
 
 #[cfg(test)]
