@@ -20,3 +20,11 @@ encoding_rs = "0.8"
 
 # Local GGUF backend — feature-gated (see `llama` above).
 llama-cpp-2 = { version = "0.1", optional = true }
+
+# Linux / Windows: build llama.cpp with CUDA when the `llama` feature is on.
+# Requires the CUDA toolkit (nvcc) at build time and a CUDA GPU at runtime;
+# `LlamaModelParams` defaults to `n_gpu_layers = -1`, so all layers land on
+# the GPU automatically once GGML_CUDA is compiled in. Apple builds use Metal
+# (auto-detected by llama.cpp's own build); Android stays on CPU.
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+llama-cpp-2 = { version = "0.1", optional = true, features = ["cuda"] }
