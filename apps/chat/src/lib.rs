@@ -1226,7 +1226,18 @@ pub fn run_app() {
         // The mic button toggles continuous listening. The loop runs on its
         // own thread (see `voice_loop`); here we only start/stop it.
         ui.global::<AiAssistantState>().on_voice_start({
-            move || voice_loop::start()
+            let w = weak.clone();
+            move || {
+                // ASR model check: no STT model downloaded → notice, don't start.
+                if models::selected_stt_dir().is_none() {
+                    show_app_notice(w.clone(), "ASR model not downloaded".to_string(), false);
+                    if let Some(ui) = w.upgrade() {
+                        ui.global::<AiAssistantState>().set_voice_on(false);
+                    }
+                    return;
+                }
+                voice_loop::start();
+            }
         });
         ui.global::<AiAssistantState>().on_voice_finish({
             move || {
@@ -1248,7 +1259,14 @@ pub fn run_app() {
                 let dir = match models::selected_tts_dir() {
                     Some(d) => d,
                     None => {
+                        // TTS model check: nothing downloaded → notice + flip
+                        // the toggle back off (the view sets it on before this
+                        // callback runs).
                         tracing::warn!("[tts] no TTS model selected");
+                        show_app_notice(w.clone(), "TTS model not downloaded".to_string(), false);
+                        if let Some(ui) = w.upgrade() {
+                            ui.global::<AiAssistantState>().set_tts_on(false);
+                        }
                         return;
                     }
                 };
@@ -1344,6 +1362,11 @@ pub fn run_app() {
     {
         let w0 = weak.clone();
         state.on_open_ai_chat(move |key| {
+            // LLM model check: no GGUF downloaded → notice (the actor would
+            // otherwise fall back to MockBackend silently).
+            if models::selected_name_and_path().1.is_none() {
+                show_app_notice(w0.clone(), "LLM model not downloaded".to_string(), false);
+            }
             let conv: String = {
                 let backend = BACKEND.lock().unwrap().clone();
                 let Some(backend) = backend else { return };
