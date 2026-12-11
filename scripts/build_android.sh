@@ -27,6 +27,27 @@ source "$ROOT/.cargo/env-android.sh"
 # target build (scoped by RUSTFLAGS here, not the host dev build).
 export RUSTFLAGS="${RUSTFLAGS:-} -C link-args=-Wl,-z,max-page-size=16384"
 
+# transcribe-cpp-sys's CMake classifies Android as generic UNIX and appends
+# `-lpthread` to the link line, but Bionic has no standalone libpthread (pthread
+# is merged into libc.so), so ld.lld aborts with "unable to find library
+# -lpthread". Ship an empty libpthread.a stub and put its dir on the linker
+# search path: `-lpthread` resolves to the empty archive (pulls in no symbols),
+# and the real pthread_* symbols come from Bionic's libc.so. Regenerated each
+# build under target/ (gitignored), so `cargo clean` is harmless.
+STUB_LIBS="$ROOT/target/android-stub-libs"
+mkdir -p "$STUB_LIBS"
+if [ ! -f "$STUB_LIBS/libpthread.a" ]; then
+  "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-ar" rc "$STUB_LIBS/libpthread.a"
+fi
+export RUSTFLAGS="${RUSTFLAGS} -C link-arg=-L${STUB_LIBS}"
+
+# llama-cpp-sys-2 and transcribe-cpp-sys each vendor their own ggml snapshot
+# and both export the ggml_backend_* registry symbols; ld.lld aborts on the
+# duplicate definitions ("duplicate symbol: ggml_backend_register"). Apple's
+# ld64 keeps the first definition instead — which is why the iOS/macOS builds
+# link fine — so tell lld to do the same and Android matches Apple behaviour.
+export RUSTFLAGS="${RUSTFLAGS} -C link-arg=-Wl,--allow-multiple-definition"
+
 MODE="release"
 if [[ "${RELEASE:-1}" == "0" ]]; then MODE="debug"; fi
 TARGET="aarch64-linux-android"
