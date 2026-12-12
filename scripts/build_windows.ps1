@@ -103,6 +103,18 @@ No Visual Studio instance with C++ Build Tools (VC.Tools.x86.x64) found.
     }
 }
 
+# ── Vulkan SDK linker path (vulkan-1.lib) ─────────────────────────────────────
+# The ggml-vulkan backend (transcribe-cpp STT) links `vulkan-1.lib`, which
+# lives in the Vulkan SDK's Lib dir. The LunarG installer sets VULKAN_SDK but
+# does not add its Lib dir to LIB — do that for this build session.
+if ($env:VULKAN_SDK) {
+    $VkLib = Join-Path $env:VULKAN_SDK "Lib"
+    if ((Test-Path $VkLib) -and (@($env:LIB -split ';') -notcontains $VkLib)) {
+        $env:LIB = if ($env:LIB) { "$env:LIB;$VkLib" } else { $VkLib }
+        Say "LIB += $VkLib (Vulkan SDK)"
+    }
+}
+
 # ── clean (optional) ───────────────────────────────────────────────────────────
 if ($Clean) {
     $td = Join-Path $Root "target\$Target"
@@ -137,7 +149,10 @@ if (Test-Path $CfgPath) {
     if ($CfgMatch -and $CfgMatch.Matches.Count -gt 0) { $SherpaDir = $CfgMatch.Matches[0].Groups[1].Value }
 }
 if (-not $SherpaDir) { $SherpaDir = Join-Path $HOME "Downloads" }
-$SherpaName = "sherpa-onnx-v$SherpaVer-win-x64-static-MT-Release-lib.tar.bz2"
+# Windows voice builds link sherpa-onnx in *shared* posture (crates/voice/Cargo.toml:
+# the static prebuilt uses the static CRT /MT and clashes with Rust's /MD at link
+# time), so the shared archive is the one that must be present.
+$SherpaName = "sherpa-onnx-v$SherpaVer-win-x64-shared-MT-Release-lib.tar.bz2"
 $SherpaUrl  = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/v$SherpaVer/$SherpaName"
 $SherpaPath = Join-Path $SherpaDir $SherpaName
 if (Test-Path $SherpaPath) {
@@ -239,6 +254,25 @@ New-Item -ItemType Directory -Force $OutDir | Out-Null
 # Overwrite in place (avoids "directory in use" errors when the folder is open in Explorer).
 Copy-Item $Bin (Join-Path $OutDir "chatx.exe") -Force
 
+# Runtime DLLs — on Windows the voice backends link in shared posture:
+# sherpa-onnx (TTS/speaker) + onnxruntime, and transcribe/ggml* (STT).
+# Their build scripts stage the DLLs next to the exe (the cargo profile dir);
+# bundle them so the packaged app runs on machines without the toolchains.
+# (The CUDA runtime DLLs and the MSVC runtime are system prerequisites —
+#  they come from the CUDA toolkit / VC++ redist, not from this build.)
+$BinDir = Split-Path $Bin
+# Exclude chatx.dll — that's the app's own cdylib artifact, not a runtime dep.
+$RuntimeDlls = @(Get-ChildItem $BinDir -Filter *.dll -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -ne "chatx.dll" })
+if ($RuntimeDlls.Count -gt 0) {
+    foreach ($dll in $RuntimeDlls) {
+        Copy-Item $dll.FullName (Join-Path $OutDir $dll.Name) -Force
+    }
+    Ok "bundled $($RuntimeDlls.Count) runtime DLL(s): $(($RuntimeDlls | ForEach-Object { $_.Name }) -join ', ')"
+} else {
+    Write-Host "   (no runtime DLLs next to the exe — nothing to bundle)" -ForegroundColor Yellow
+}
+
 $XDir = Join-Path $Root "x-t"
 if (Test-Path $XDir) {
     Remove-Item -Recurse -Force (Join-Path $OutDir "x-t") -ErrorAction SilentlyContinue
@@ -250,6 +284,7 @@ if (Test-Path $XDir) {
 
 $Zip = Join-Path $OutDir ("chatx-x64-{0}-windows.zip" -f $Mode)
 $zipEntries = @( (Join-Path $OutDir "chatx.exe") )
+foreach ($dll in $RuntimeDlls) { $zipEntries += (Join-Path $OutDir $dll.Name) }
 if (Test-Path (Join-Path $OutDir "x-t")) { $zipEntries += (Join-Path $OutDir "x-t") }
 Compress-Archive -Path $zipEntries -DestinationPath $Zip -Force
 Ok "zip:  $Zip  ($([math]::Round((Get-Item $Zip).Length / 1KB,0)) KB)"

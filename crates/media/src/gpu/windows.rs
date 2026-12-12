@@ -19,8 +19,10 @@ use crate::gpu::nv12::{nv12_size, nv12_to_rgba, rgba_to_nv12};
 use crate::{H264Decoder, OpenH264Decoder};
 use crate::error::Error;
 
-use windows::core::GUID;
-use windows::Media::Foundation::*;
+use std::mem::ManuallyDrop;
+
+use windows::core::{GUID, IUnknown};
+use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::*;
 
 // ── COM / MF init (once per process) ───────────────────────────────────────
@@ -30,7 +32,7 @@ static MF_INIT: std::sync::Once = std::sync::Once::new();
 fn mf_init() {
     MF_INIT.call_once(|| unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let _ = MFStartup(MF_VERSION);
+        let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
     });
 }
 
@@ -70,7 +72,7 @@ impl WinH264Decoder {
         let fallback = OpenH264Decoder::new().map_err(|e| e.to_string())?;
 
         let mft = unsafe {
-            CoCreateInstance::<GUID, IMFTransform>(&CLSID_H264_DEC, None, CLSCTX_INPROC_SERVER)
+            CoCreateInstance::<Option<&IUnknown>, IMFTransform>(&CLSID_H264_DEC, None, CLSCTX_INPROC_SERVER)
                 .ok()
                 .map(SendMft)
         };
@@ -110,31 +112,35 @@ impl WinH264Decoder {
     }
 
     fn configure_decoder(mft: &IMFTransform) -> Result<(), Error> {
-        let in_type =
-            MFCreateMediaType().map_err(|e| Error::other(format!("MFCreateMediaType: {e}")))?;
-        in_type
-            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-            .map_err(|e| Error::other(format!("SetGUID major: {e}")))?;
-        in_type
-            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
-            .map_err(|e| Error::other(format!("SetGUID subtype: {e}")))?;
-        let _ = in_type.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
-        mft.SetInputType(0, &in_type)
-            .map_err(|e| Error::other(format!("SetInputType: {e}")))?;
+        // SAFETY: all COM/MF calls below are guarded by `mf_init()` having run
+        // (COM + MF startup) and `mft` being a valid, live transform.
+        unsafe {
+            let in_type =
+                MFCreateMediaType().map_err(|e| Error::other(format!("MFCreateMediaType: {e}")))?;
+            in_type
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .map_err(|e| Error::other(format!("SetGUID major: {e}")))?;
+            in_type
+                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
+                .map_err(|e| Error::other(format!("SetGUID subtype: {e}")))?;
+            let _ = in_type.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+            mft.SetInputType(0, &in_type, 0)
+                .map_err(|e| Error::other(format!("SetInputType: {e}")))?;
 
-        let out_type =
-            MFCreateMediaType().map_err(|e| Error::other(format!("MFCreateMediaType: {e}")))?;
-        out_type
-            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-            .map_err(|e| Error::other(format!("SetGUID major: {e}")))?;
-        out_type
-            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
-            .map_err(|e| Error::other(format!("SetGUID subtype: {e}")))?;
-        let _ = out_type.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
-        mft.SetOutputType(0, &out_type)
-            .map_err(|e| Error::other(format!("SetOutputType: {e}")))?;
+            let out_type =
+                MFCreateMediaType().map_err(|e| Error::other(format!("MFCreateMediaType: {e}")))?;
+            out_type
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .map_err(|e| Error::other(format!("SetGUID major: {e}")))?;
+            out_type
+                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
+                .map_err(|e| Error::other(format!("SetGUID subtype: {e}")))?;
+            let _ = out_type.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+            mft.SetOutputType(0, &out_type, 0)
+                .map_err(|e| Error::other(format!("SetOutputType: {e}")))?;
 
-        Ok(())
+            Ok(())
+        }
     }
 
     fn decode_frame(&mut self, annexb: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
@@ -144,36 +150,32 @@ impl WinH264Decoder {
             let mut ptr: *mut u8 = std::ptr::null_mut();
             let mut _len = 0u32;
             let mut _cur = 0u32;
-            buf.Lock(&mut ptr, &mut _len, &mut _cur).ok()?;
+            buf.Lock(&mut ptr, Some(std::ptr::addr_of_mut!(_len)), Some(std::ptr::addr_of_mut!(_cur))).ok()?;
             std::ptr::copy_nonoverlapping(annexb.as_ptr(), ptr, annexb.len());
             buf.SetCurrentLength(annexb.len() as u32).ok()?;
             buf.Unlock().ok()?;
 
             let sample = MFCreateSample().ok()?;
             sample.AddBuffer(&buf).ok()?;
-            mft.ProcessInput(0, &sample).ok()?;
+            mft.ProcessInput(0, &sample, 0).ok()?;
 
-            let mut out_sample: Option<IMFSample> = None;
+            let mut out_data = MFT_OUTPUT_DATA_BUFFER::default();
             let mut status = 0u32;
-            if mft.ProcessOutput(0, &mut out_sample, &mut status).is_err() {
+            let out_bufs =
+                std::slice::from_raw_parts_mut(std::ptr::addr_of_mut!(out_data), 1);
+            if mft.ProcessOutput(0, out_bufs, &mut status).is_err() {
                 return None;
             }
-            let out_sample = out_sample?;
-
-            let mut out_buf: Option<IMFMediaBuffer> = None;
-            out_sample.GetBufferByIndex(0, &mut out_buf).ok()?;
-            let out_buf = out_buf?;
+            let out_sample = ManuallyDrop::into_inner(out_data.pSample)?;
+            let out_buf = out_sample.GetBufferByIndex(0).ok()?;
 
             let mut out_ptr: *mut u8 = std::ptr::null_mut();
             let mut _out_len = 0u32;
             let mut out_cur = 0u32;
-            out_buf.Lock(&mut out_ptr, &mut _out_len, &mut out_cur).ok()?;
+            out_buf.Lock(&mut out_ptr, Some(std::ptr::addr_of_mut!(_out_len)), Some(std::ptr::addr_of_mut!(out_cur))).ok()?;
 
-            let mut out_type: Option<IMFMediaType> = None;
-            mft.GetCurrentOutputType(0, &mut out_type).ok()?;
-            let out_type = out_type?;
-            let mut frame_size: u64 = 0;
-            out_type.GetUINT64(&MF_MT_FRAME_SIZE, &mut frame_size).ok()?;
+            let out_type = mft.GetOutputCurrentType(0).ok()?;
+            let frame_size = out_type.GetUINT64(&MF_MT_FRAME_SIZE).ok()?;
             let w = (frame_size >> 32) as u32;
             let h = (frame_size & 0xFFFF_FFFF) as u32;
             if w == 0 || h == 0 {
@@ -261,7 +263,7 @@ impl WinH264Encoder {
         let sw = OpenH264Encoder::with_cfg(bitrate_bps, max_w)?;
 
         let mft = unsafe {
-            CoCreateInstance::<GUID, IMFTransform>(&CLSID_H264_ENC, None, CLSCTX_INPROC_SERVER)
+            CoCreateInstance::<Option<&IUnknown>, IMFTransform>(&CLSID_H264_ENC, None, CLSCTX_INPROC_SERVER)
                 .ok()
                 .map(SendMft)
         };
@@ -304,34 +306,38 @@ impl WinH264Encoder {
     }
 
     fn configure_encoder(mft: &IMFTransform) -> Result<(), Error> {
-        let in_type =
-            MFCreateMediaType().map_err(|e| Error::other(format!("MFCreateMediaType: {e}")))?;
-        in_type
-            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-            .map_err(|e| Error::other(format!("SetGUID major: {e}")))?;
-        in_type
-            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
-            .map_err(|e| Error::other(format!("SetGUID subtype: {e}")))?;
-        let _ = in_type.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
-        mft.SetInputType(0, &in_type)
-            .map_err(|e| Error::other(format!("SetInputType: {e}")))?;
+        // SAFETY: all COM/MF calls below are guarded by `mf_init()` having run
+        // (COM + MF startup) and `mft` being a valid, live transform.
+        unsafe {
+            let in_type =
+                MFCreateMediaType().map_err(|e| Error::other(format!("MFCreateMediaType: {e}")))?;
+            in_type
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .map_err(|e| Error::other(format!("SetGUID major: {e}")))?;
+            in_type
+                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
+                .map_err(|e| Error::other(format!("SetGUID subtype: {e}")))?;
+            let _ = in_type.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+            mft.SetInputType(0, &in_type, 0)
+                .map_err(|e| Error::other(format!("SetInputType: {e}")))?;
 
-        let out_type =
-            MFCreateMediaType().map_err(|e| Error::other(format!("MFCreateMediaType: {e}")))?;
-        out_type
-            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-            .map_err(|e| Error::other(format!("SetGUID major: {e}")))?;
-        out_type
-            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
-            .map_err(|e| Error::other(format!("SetGUID subtype: {e}")))?;
-        let _ = out_type.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
-        mft.SetOutputType(0, &out_type)
-            .map_err(|e| Error::other(format!("SetOutputType: {e}")))?;
+            let out_type =
+                MFCreateMediaType().map_err(|e| Error::other(format!("MFCreateMediaType: {e}")))?;
+            out_type
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .map_err(|e| Error::other(format!("SetGUID major: {e}")))?;
+            out_type
+                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
+                .map_err(|e| Error::other(format!("SetGUID subtype: {e}")))?;
+            let _ = out_type.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+            mft.SetOutputType(0, &out_type, 0)
+                .map_err(|e| Error::other(format!("SetOutputType: {e}")))?;
 
-        Ok(())
+            Ok(())
+        }
     }
 
-    fn encode_frame(&mut self, rgba: &[u8], w: u32, h: u32) -> bool {
+    fn encode_frame(&mut self, rgba: &[u8], w: u32, h: u32) -> Option<()> {
         let mft = self.mft.as_ref()?.as_ref();
         unsafe {
             let nv12_len = nv12_size(w, h);
@@ -344,34 +350,33 @@ impl WinH264Encoder {
             let mut ptr: *mut u8 = std::ptr::null_mut();
             let mut _len = 0u32;
             let mut _cur = 0u32;
-            buf.Lock(&mut ptr, &mut _len, &mut _cur).ok()?;
+            buf.Lock(&mut ptr, Some(std::ptr::addr_of_mut!(_len)), Some(std::ptr::addr_of_mut!(_cur))).ok()?;
             std::ptr::copy_nonoverlapping(self.scratch_nv12.as_ptr(), ptr, nv12_len);
             buf.SetCurrentLength(nv12_len as u32).ok()?;
             buf.Unlock().ok()?;
 
             let sample = MFCreateSample().ok()?;
             sample.AddBuffer(&buf).ok()?;
-            mft.ProcessInput(0, &sample).ok()?;
+            mft.ProcessInput(0, &sample, 0).ok()?;
         }
-        true
+        Some(())
     }
 
     fn drain_annexb(&mut self) -> Option<Vec<u8>> {
         let mft = self.mft.as_ref()?.as_ref();
         unsafe {
-            let mut out_sample: Option<IMFSample> = None;
+            let mut out_data = MFT_OUTPUT_DATA_BUFFER::default();
             let mut status = 0u32;
-            mft.ProcessOutput(0, &mut out_sample, &mut status).ok()?;
-            let out_sample = out_sample?;
-
-            let mut out_buf: Option<IMFMediaBuffer> = None;
-            out_sample.GetBufferByIndex(0, &mut out_buf).ok()?;
-            let out_buf = out_buf?;
+            let out_bufs =
+                std::slice::from_raw_parts_mut(std::ptr::addr_of_mut!(out_data), 1);
+            mft.ProcessOutput(0, out_bufs, &mut status).ok()?;
+            let out_sample = ManuallyDrop::into_inner(out_data.pSample)?;
+            let out_buf = out_sample.GetBufferByIndex(0).ok()?;
 
             let mut out_ptr: *mut u8 = std::ptr::null_mut();
             let mut _out_len = 0u32;
             let mut out_cur = 0u32;
-            out_buf.Lock(&mut out_ptr, &mut _out_len, &mut out_cur).ok()?;
+            out_buf.Lock(&mut out_ptr, Some(std::ptr::addr_of_mut!(_out_len)), Some(std::ptr::addr_of_mut!(out_cur))).ok()?;
 
             let data = std::slice::from_raw_parts(out_ptr, out_cur as usize).to_vec();
             out_buf.Unlock().ok()?;
@@ -391,18 +396,16 @@ impl H264Encoder for WinH264Encoder {
             return false;
         }
         if self.native_dead {
-            return self.fallback.as_mut()?.submit(rgba, w, h);
+            return self.fallback.as_mut().map_or(false, |fb| fb.submit(rgba, w, h));
         }
         let (rgba, w, h) = prepare_rgba(rgba, w, h, self.max_w);
-        match self.encode_frame(&rgba, w, h) {
-            true => true,
-            false => {
-                tracing::warn!("[media] MF encode failed — switching to openh264");
-                self.native_dead = true;
-                self.mft = None;
-                self.fallback.as_mut()?.submit(&rgba, w, h)
-            }
+        if self.encode_frame(&rgba, w, h).is_some() {
+            return true;
         }
+        tracing::warn!("[media] MF encode failed — switching to openh264");
+        self.native_dead = true;
+        self.mft = None;
+        self.fallback.as_mut().map_or(false, |fb| fb.submit(&rgba, w, h))
     }
 
     fn poll(&mut self) -> Option<Vec<u8>> {

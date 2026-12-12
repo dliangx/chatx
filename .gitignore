@@ -82,3 +82,5 @@ apps/platform/ios/build/
 signal.db
 signal.db-shm
 signal.db-wal
+
+deps/

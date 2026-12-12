@@ -21,20 +21,34 @@ tracing.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 
-# TTS — Matcha via sherpa-onnx / ONNX runtime.
-sherpa-onnx = { version = "2.0.3", optional = true }
-
 # VAD — Silero via Candle (tiny, CPU-bound).
 extract-speech = { version = "0.9.1", default-features = false, features = ["candle"], optional = true }
+
+# TTS — Matcha via sherpa-onnx / ONNX runtime.
+# Windows: the prebuilt *static* libs are compiled with the static CRT (/MT),
+# which collides with Rust's dynamic CRT (/MD) at link time (LNK2005/LNK2038:
+# libcpmt vs msvcprt duplicate symbols). Use the shared (DLL) prebuilt there;
+# every other platform keeps the static prebuilt (no CRT model clash).
+[target.'cfg(not(windows))'.dependencies]
+sherpa-onnx = { version = "2.0.3", optional = true }
 
 # STT — Qwen3-ASR via transcribe.cpp (ggml, GGUF).
 # macOS / iOS: Metal GPU (default feature)
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 transcribe-cpp = { version = "0.6", optional = true }
 
-# Linux / Windows: Vulkan GPU
-[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+# Linux: Vulkan GPU
+[target.'cfg(target_os = "linux")'.dependencies]
 transcribe-cpp = { version = "0.6", optional = true, default-features = false, features = ["vulkan"] }
+
+# Windows: sherpa-onnx takes the shared (DLL) prebuilt (static-CRT clash — see
+# above); transcribe-cpp builds libtranscribe + ggml as shared libraries: the
+# agent's llama-cpp-sys-2 (LLM) and transcribe-cpp (STT) each vendor a
+# *different* ggml revision, and linking both static ggml copies yields duplicate
+# symbols (LNK2005: quantize_row_*). Shared keeps them out of the exe's static link.
+[target.'cfg(windows)'.dependencies]
+sherpa-onnx = { version = "2.0.3", optional = true, default-features = false, features = ["shared"] }
+transcribe-cpp = { version = "0.6", optional = true, default-features = false, features = ["vulkan", "shared"] }
 
 # Android: CPU (openmp)
 [target.'cfg(target_os = "android")'.dependencies]
