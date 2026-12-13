@@ -27,16 +27,9 @@ use image::{
     ChatMsg, Image, RenderedMsg, Side, load_avatar_path_capped, load_image_cached, make_avatar,
     make_avatar_cached, make_preview_image, qr_image, render_msg, to_message_data,
 };
-pub mod doc_viewer;
 pub mod drag_drop;
 pub mod pdfrs;
 pub mod xhost;
-// Desktop-only Office viewer glue re-exported so the slint callbacks below keep
-// calling it with the familiar short names. On mobile the re-export is a
-// no-op for the `doc::`-typed helpers (they are `#[cfg]`'d out of the module).
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-use doc_viewer::{doc_page_get, open_doc_page, xl_sheet_get, xl_slint_rows};
-use doc_viewer::{doc_pages_clear, is_office_ext, xl_sheets_clear};
 
 use process::{group_conn_enter, touch_chat_activity};
 use time::{fmt_profile_date, fmt_time, time_label};
@@ -1674,37 +1667,20 @@ pub fn run_app() {
         });
     }
 
-    // ── Office document viewer (betteroffice: docx/xlsx/pptx) ──────────
+    // ── Office documents (docx/xlsx/pptx) ─────────────────────────────
     {
-        let w_open = weak.clone();
+        // No in-app viewer: the picked file is handed to the OS on every
+        // platform — opened with the system's default app, or with the OS
+        // app chooser / containing folder when nothing is associated.
         state.on_open_doc(move || {
-            // Mobile: still let the user pick a file with the system picker,
-            // then hand the path off to the OS so it can be opened by an
-            // external app (the betteroffice renderer is desktop-only).
-            // Desktop: open the picked file in the in-app viewer.
-            let weak_outer = w_open.clone();
-            let mobile = match w_open.upgrade() {
-                Some(ui) => ui.global::<AppState>().get_is_mobile(),
-                None => return,
-            };
             camera::filepick::set_file_sink(move |sel: Option<String>| {
                 let Some(path) = sel else { return };
                 if !is_office_ext(&path) {
                     tracing::warn!("[doc] ignoring non-Office selection: {path}");
                     return;
                 }
-                let weak = weak_outer.clone();
                 let _ = slint::invoke_from_event_loop(move || {
-                    let Some(ui) = weak.upgrade() else { return };
-                    if !ui.get_logged_in() {
-                        return;
-                    }
-                    if mobile {
-                        let _ = camera::reveal::reveal(&path);
-                        return;
-                    }
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    open_doc_page(&ui, &path);
+                    let _ = camera::reveal::reveal(&path);
                 });
             });
             if let Err(e) = camera::filepick::pick_file() {
@@ -1712,167 +1688,6 @@ pub fn run_app() {
             }
         });
 
-        let close_weak = weak.clone();
-        ui.global::<DocHost>().on_close_doc(move || {
-            tracing::info!("[doc] closed from overlay");
-            // Drop the page / sheet caches first (thread-local, event-loop thread).
-            doc_pages_clear();
-            xl_sheets_clear();
-            if let Some(ui) = close_weak.upgrade() {
-                let dh = ui.global::<DocHost>();
-                dh.set_minimized(false);
-                dh.set_running(false);
-                dh.set_failed(false);
-                dh.set_copied(false);
-                dh.set_wheel_busy(false);
-                dh.set_status(SharedString::from(""));
-                dh.set_title(SharedString::from(""));
-                dh.set_format(SharedString::from(""));
-                dh.set_frame(slint::Image::default());
-                dh.set_page(0);
-                dh.set_page_count(0);
-                dh.set_mode(0);
-                dh.set_sheet_name(SharedString::from(""));
-                dh.set_xl_total_w(0);
-                dh.set_xl_truncated(false);
-                // Release the loaded content the global still references.
-                dh.set_blocks(slint::ModelRc::new(slint::VecModel::from(
-                    Vec::<DocBlock>::new(),
-                )));
-                dh.set_xl_rows(slint::ModelRc::new(slint::VecModel::from(
-                    Vec::<XlRow>::new(),
-                )));
-                clear_global_overlay(&ui);
-            }
-        });
-        let min_weak = weak.clone();
-        ui.global::<DocHost>().on_minimize_doc(move || {
-            let Some(ui) = min_weak.upgrade() else { return };
-            ui.global::<DocHost>().set_minimized(true);
-        });
-        let restore_weak = weak.clone();
-        ui.global::<DocHost>().on_restore_doc(move || {
-            let Some(ui) = restore_weak.upgrade() else {
-                return;
-            };
-            let dh = ui.global::<DocHost>();
-            if !dh.get_running() {
-                dh.set_minimized(false);
-                clear_global_overlay(&ui);
-                tracing::warn!("[doc] restore: nothing loaded — cleaned up dock");
-                return;
-            }
-            dh.set_minimized(false);
-            let mut nav = ui.global::<AppState>().get_nav_state();
-            nav.global_overlay = GlobalOverlayType::Doc;
-            ui.global::<AppState>().set_nav_state(nav);
-        });
-        let copy_weak = weak.clone();
-        ui.global::<DocHost>().on_copy_text(move || {
-            // Copy whatever text is currently loaded at click time.
-            if let Some(ui) = copy_weak.upgrade() {
-                let dh = ui.global::<DocHost>();
-                // Sheet mode: tab-separated grid of the current sheet.
-                if dh.get_mode() == 2 {
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    {
-                        if let Some(sheet) = xl_sheet_get(dh.get_page()) {
-                            let lines: Vec<String> = sheet
-                                .rows
-                                .iter()
-                                .map(|r| {
-                                    r.cells
-                                        .iter()
-                                        .map(|c| c.text.clone())
-                                        .collect::<Vec<_>>()
-                                        .join("\t")
-                                })
-                                .collect();
-                            let text = lines.join("\n");
-                            if !text.trim().is_empty() {
-                                copy_note_to_clipboard(text);
-                            }
-                        }
-                        return;
-                    }
-                    // Mobile: the sheet-mode cache is not compiled in; fall
-                    // through to the block view below.
-                }
-                use slint::Model as _;
-                let blocks = dh.get_blocks();
-                let mut lines: Vec<String> = Vec::new();
-                for i in 0..blocks.row_count() {
-                    let Some(b) = blocks.row_data(i) else {
-                        continue;
-                    };
-                    if b.kind == 8 {
-                        // Table: one line per row, cells tab-separated.
-                        for i in 0..b.cells.row_count() {
-                            let Some(row) = b.cells.row_data(i) else {
-                                continue;
-                            };
-                            let mut line = String::new();
-                            for j in 0..row.row_count() {
-                                let Some(cell) = row.row_data(j) else {
-                                    continue;
-                                };
-                                if !line.is_empty() {
-                                    line.push('\t');
-                                }
-                                line.push_str(&cell);
-                            }
-                            lines.push(line);
-                        }
-                    } else if b.kind == 4 {
-                        // Image: its alt text, or a bare caption when it has none.
-                        lines.push(if b.text.is_empty() {
-                            "[image]".to_string()
-                        } else {
-                            b.text.to_string()
-                        });
-                    } else if !b.text.is_empty() {
-                        lines.push(b.text.to_string());
-                    }
-                }
-                let text = lines.join("\n");
-                if !text.trim().is_empty() {
-                    copy_note_to_clipboard(text);
-                }
-            }
-        });
-        // Navigation across units of the deck: slides (PNG) or sheets (grid).
-        // Both are keyed by `page` in the Slint side, so one callback serves
-        // both view modes.
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        let page_weak = weak.clone();
-        ui.global::<DocHost>().on_page_at(move |idx: i32| {
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            {
-                if let Some(ui) = page_weak.upgrade() {
-                    let dh = ui.global::<DocHost>();
-                    if dh.get_mode() == 2 {
-                        // XLSX: swap in the requested sheet's grid.
-                        let Some(sheet) = xl_sheet_get(idx) else {
-                            return;
-                        };
-                        dh.set_sheet_name(SharedString::from(sheet.name.clone()));
-                        dh.set_xl_rows(xl_slint_rows(&sheet));
-                        dh.set_xl_total_w(sheet.total_width);
-                        dh.set_xl_truncated(sheet.truncated);
-                        dh.set_page(idx);
-                    } else {
-                        // PPTX: decode the requested slide from the cache.
-                        let Some(page) = doc_page_get(idx) else {
-                            return;
-                        };
-                        dh.set_frame(image::image_from_bytes(&page.png, 16384));
-                        dh.set_page(idx);
-                        dh.set_page_ratio(page.width as f32 / (page.height as f32).max(1.0));
-                    }
-                }
-            }
-            let _ = idx;
-        });
     }
 
     {
@@ -2960,26 +2775,6 @@ pub fn run_app() {
         }
     }
 
-    // Debug hook: CHATX_OPEN_DOC=/path opens the Office-document viewer on launch (ignored when not logged in or the path does not exist).
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    if let Ok(doc_path) = std::env::var("CHATX_OPEN_DOC") {
-        if !std::path::Path::new(&doc_path).exists() {
-            tracing::warn!("[doc] CHATX_OPEN_DOC: path missing: {doc_path}");
-        } else {
-            let w = weak.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = w.upgrade() {
-                    if !ui.get_logged_in() {
-                        tracing::info!("[doc] CHATX_OPEN_DOC: skipping — not logged in");
-                        return;
-                    }
-                    open_doc_page(&ui, &doc_path);
-                    tracing::info!("[doc] auto-opened {doc_path} (CHATX_OPEN_DOC)");
-                }
-            });
-        }
-    }
-
     ui.run().expect("window run failed");
 
     ai::shutdown();
@@ -3081,19 +2876,6 @@ fn open_pdf_page(ui: &MainWindow, path: &str) {
     nav.global_overlay = GlobalOverlayType::Pdf;
     ui.global::<AppState>().set_nav_state(nav);
 }
-
-// ─── Office document viewer (moved to doc_viewer.rs) ─────────────────────────
-// The office-file cache thread-locals, the page/sheet getters, the
-// `xl_*` slint-model helpers and `open_doc_page` now live in
-// `crate::doc_viewer`. Public API from this crate:
-//
-// - `doc_viewer::is_office_ext` (all platforms)
-// - `doc_viewer::{doc_pages_clear, xl_sheets_clear}` (all platforms, no-op
-//   on mobile)
-// - `doc_viewer::{open_doc_page, doc_page_get, xl_sheet_get, xl_slint_rows,
-//   doc_pages_replace, xl_sheets_replace}`  (desktop only)
-//
-// Re-exports below keep the short-name call sites intact.
 
 /// Current window dpr as `dpr × 10` (for scaling logical → device px in the PDF input handlers); falls back to 1.0 when the window is gone.
 fn current_dpr_x10(weak: &slint::Weak<MainWindow>) -> u32 {
@@ -4846,11 +4628,26 @@ fn on_chat_file_picked(weak: slint::Weak<MainWindow>, key: i32, path: Option<Str
     });
 }
 
+/// Whether `path` has an Office-document extension (OOXML or legacy binary).
+/// Used by the "open document" picker entry: the picked file is handed to the
+/// OS (no in-app viewer).
+fn is_office_ext(path: &str) -> bool {
+    match std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some(x) => matches!(x, "docx" | "xlsx" | "pptx" | "doc" | "xls" | "ppt"),
+        None => false,
+    }
+}
+
 /// Tap a chat file message: PDFs open in the native in-app viewer (crates/pdf,
-/// no wasm); Office docs (docx/xlsx/pptx) open in the betteroffice viewer when
-/// it can render them (desktop); everything else — Office docs on mobile,
-/// legacy Office (.doc/.xls/.ppt), or any other extension — is handed to the
-/// OS file manager / external-app chooser via [`camera::reveal::reveal`].
+/// no wasm); everything else — Office docs (docx/xlsx/pptx), legacy Office
+/// (.doc/.xls/.ppt), or any other extension — is handed to the OS via
+/// [`camera::reveal::reveal`]: opened with the system's default app, or the
+/// containing folder revealed when nothing can open it.
 fn open_chat_file_from_index(weak: slint::Weak<MainWindow>, idx: i32) {
     let idx = idx as usize;
     let Some(ui) = weak.upgrade() else { return };
@@ -4885,34 +4682,9 @@ fn open_chat_file_from_index(weak: slint::Weak<MainWindow>, idx: i32) {
         open_pdf_page(&ui, &file_path);
         return;
     }
-    if is_office_ext(&file_path) {
-        // Office documents (Word/Excel/PowerPoint): mobile hands off to the
-        // OS file manager / external app chooser since the in-app renderer is
-        // desktop-only. Desktop opens in the in-app viewer.
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        {
-            if camera::reveal::reveal(&file_path) {
-                return;
-            }
-            // Reveal failed (no platform backend available) — keep the
-            // friendly notice rather than a dead end.
-            show_app_notice(weak.clone(), time::desktop_only_message(), false);
-        }
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        {
-            let mobile = ui.global::<AppState>().get_is_mobile();
-            if mobile {
-                if camera::reveal::reveal(&file_path) {
-                    return;
-                }
-                show_app_notice(weak.clone(), time::desktop_only_message(), false);
-            } else {
-                open_doc_page(&ui, &file_path);
-            }
-        }
-        return;
-    }
-    // Not a PDF and not OOXML Office — hand off to the OS file manager.
+    // Hand everything else to the OS on every platform: opened with the
+    // system's default app; the containing folder is revealed when nothing
+    // can open it.
     if camera::reveal::reveal(&file_path) {
         tracing::debug!("[chat-file] revealed .{ext} via OS");
         return;

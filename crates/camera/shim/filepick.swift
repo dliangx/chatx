@@ -206,7 +206,8 @@ public func chatx_filepick_cancel() {
     // No active state to clear on the macOS path.
 }
 
-// ── Reveal a local file in the Finder (selected, not opened) ──────────────
+// ── Open a local file with the system's default app; when nothing is
+//    associated with its type, reveal it in Finder (selected) instead. ──
 @_cdecl("chatx_open_reveal")
 public func chatx_open_reveal(_ ptr: UnsafeRawPointer?, _ len: Int32) -> Int32 {
     guard let ptr, len > 0 else { return 1 }
@@ -216,7 +217,9 @@ public func chatx_open_reveal(_ ptr: UnsafeRawPointer?, _ len: Int32) -> Int32 {
     let url = URL(fileURLWithPath: path)
     guard FileManager.default.fileExists(atPath: path) else { return 1 }
     DispatchQueue.main.async {
-        NSWorkspace.shared.activateFileViewerSelecting([url])
+        if !NSWorkspace.shared.open(url) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
     }
     return 0
 }

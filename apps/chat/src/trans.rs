@@ -1,8 +1,8 @@
 //! Translation catalogs + the app-language bridge for the `chat` app.
 //!
 //! This is the single home for all of the app's string catalogs:
-//!   - the per-language `L10n` table used by the "X ago" time labels and the
-//!     "desktop-only" notice (consumed by `time.rs`), and
+//!   - the per-language `L10n` table used for the "X ago" time labels
+//!     (consumed by `time.rs`), and
 //!   - the per-type inbound-notification bodies (`translate_notify_body`).
 //!
 //! `lib.rs` mirrors the language it hands to Slint into [`set_lang`] on every
@@ -36,7 +36,6 @@ pub struct L10n {
     pub h_ago: &'static str,
     pub d_ago: &'static str,
     pub y_ago: &'static str,
-    pub desktop_only: &'static str,
 }
 
 pub const EN: L10n = L10n {
@@ -45,7 +44,6 @@ pub const EN: L10n = L10n {
     h_ago: "{} hours ago",
     d_ago: "{} days ago",
     y_ago: "{} years ago",
-    desktop_only: "Documents can only be viewed on desktop",
 };
 pub const ZH_CN: L10n = L10n {
     just_now: "刚刚",
@@ -53,7 +51,6 @@ pub const ZH_CN: L10n = L10n {
     h_ago: "{} 小时前",
     d_ago: "{} 天前",
     y_ago: "{} 年前",
-    desktop_only: "文档只支持桌面端查看",
 };
 pub const DE: L10n = L10n {
     just_now: "gerade eben",
@@ -61,7 +58,6 @@ pub const DE: L10n = L10n {
     h_ago: "vor {} Std",
     d_ago: "vor {} T",
     y_ago: "vor {} J",
-    desktop_only: "Dokumente können nur auf Desktop-Geräten angezeigt werden",
 };
 pub const ES: L10n = L10n {
     just_now: "ahora mismo",
@@ -69,7 +65,6 @@ pub const ES: L10n = L10n {
     h_ago: "hace {} h",
     d_ago: "hace {} d",
     y_ago: "hace {} a",
-    desktop_only: "Los documentos solo se pueden ver en escritorio",
 };
 pub const FR: L10n = L10n {
     just_now: "à l'instant",
@@ -77,7 +72,6 @@ pub const FR: L10n = L10n {
     h_ago: "il y a {} h",
     d_ago: "il y a {} j",
     y_ago: "il y a {} a",
-    desktop_only: "Les documents ne peuvent être consultés que sur ordinateur de bureau",
 };
 pub const JA: L10n = L10n {
     just_now: "たった今",
@@ -85,7 +79,6 @@ pub const JA: L10n = L10n {
     h_ago: "{} 時間前",
     d_ago: "{} 日前",
     y_ago: "{} 年前",
-    desktop_only: "ドキュメントはデスクトップ版でのみ表示できます",
 };
 pub const RU: L10n = L10n {
     just_now: "только что",
@@ -93,7 +86,6 @@ pub const RU: L10n = L10n {
     h_ago: "{} ч назад",
     d_ago: "{} дн назад",
     y_ago: "{} г назад",
-    desktop_only: "Документы можно просматривать только на настольной версии",
 };
 pub const AR: L10n = L10n {
     just_now: "الآن",
@@ -101,7 +93,6 @@ pub const AR: L10n = L10n {
     h_ago: "قبل {} ساعة",
     d_ago: "قبل {} يوم",
     y_ago: "قبل {} سنة",
-    desktop_only: "يمكن عرض المستندات على سطح المكتب فقط",
 };
 
 fn table(code: &str) -> &'static L10n {

@@ -9,8 +9,6 @@ import { AppHost, MiniAppOverlay } from "./x.slint";
 export { AppHost } from "./x.slint";
 import { PdfHost, PdfViewer } from "global/pdf.slint";
 export { PdfHost } from "global/pdf.slint";
-import { DocHost, DocViewer } from "global/doc.slint";
-export { DocHost } from "global/doc.slint";
 import { AuthView } from "components/auth.slint";
 import { Theme } from "./theme.slint";
 export { Theme } from "./theme.slint";
@@ -371,5 +369,4 @@ export component MainWindow inherits Window {
     if AppState.nav-state.global-overlay == GlobalOverlayType.Error: ErrorView { }
     if AppState.nav-state.global-overlay == GlobalOverlayType.MiniApp: MiniAppOverlay { safe-area-top: root.safe-area-insets.top;  }
     if AppState.nav-state.global-overlay == GlobalOverlayType.Pdf: PdfViewer { safe-area-top: root.safe-area-insets.top; }
-    if AppState.nav-state.global-overlay == GlobalOverlayType.Doc: DocViewer { }
 }

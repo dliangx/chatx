@@ -48,7 +48,6 @@ export enum GlobalOverlayType {
     Error,
     MiniApp,
     Pdf,
-    Doc,
 }
 
 export struct SubPageEntry {
@@ -287,9 +286,10 @@ export global AppState {
     callback open-pdf();
     callback pump-pdf();
 
-    // ── Office document viewer (office-oxide: doc/docx/xls/xlsx/ppt/pptx) ──
-    // open-doc → file picker (desktop) then the document overlay; the text is
-    // extracted once on open (no pump loop).
+    // ── Office documents (docx/xlsx/pptx) ─────────────────────────────────
+    // open-doc → file picker; the picked file is handed to the OS on every
+    // platform (open with the system's default app, or the OS app chooser /
+    // folder when nothing is associated) — no in-app viewer.
     callback open-doc();
 
     // ── Chat settings (group chat) ─────────────────────────────────────────

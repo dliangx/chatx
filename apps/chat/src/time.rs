@@ -1,8 +1,8 @@
 //! Relative/absolute time formatting for the `chat` app.
 //!
-//! The localized "X ago" strings and the "desktop-only" notice live in
-//! [`crate::trans`] (the app's single translation catalog); this module only
-//! does the date math against the current catalog from [`crate::trans::cur_l10n`].
+//! The localized "X ago" strings live in [`crate::trans`] (the app's single
+//! translation catalog); this module only does the date math against the
+//! current catalog from [`crate::trans::cur_l10n`].
 
 use crate::trans;
 use chrono::TimeZone;
@@ -62,10 +62,4 @@ pub fn fmt_profile_date(ms: i64) -> String {
         Some(dt) => dt.format("%Y-%m-%d").to_string(),
         None => String::new(),
     }
-}
-
-/// The localized "documents are desktop-only" notice, for the app-layer
-/// notice when a mobile build tries to open an Office document.
-pub fn desktop_only_message() -> String {
-    trans::cur_l10n().desktop_only.to_string()
 }
