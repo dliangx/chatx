@@ -148,16 +148,18 @@ pub struct VoiceModel {
 
 /// The root directory adk-audio caches voice models under.
 ///
-/// Mirrors `adk_audio::LocalModelRegistry::default()` exactly: it is
-/// `$HOME/.cache/adk-audio/models` on this platform. The app downloader writes
-/// voice files into `<dir>/<org>--<name>/...` and the on-device adk-audio
-/// loader reads them from the same place — so a model downloaded by the app is
-/// seen as "already cached" and never re-fetched from HuggingFace.
+/// Anchored on [`crate::identity::DeviceIdentity::home_dir`] so the location is
+/// correct on every platform (`%USERPROFILE%` on Windows, `$HOME` on mac/linux,
+/// the `CHATX_HOME` override, the app-private data dir on Android/iOS). Reading
+/// `$HOME` directly would land the models in the CWD on Windows, where `HOME`
+/// is not set by default. The app downloader writes voice files into
+/// `<dir>/<org>--<name>/...` and the on-device loader reads them from the same
+/// place — so a model downloaded by the app is seen as "already cached" and
+/// never re-fetched.
 pub fn adk_audio_cache_dir() -> PathBuf {
-    let home = std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
-    home.join(".chatx").join("default").join("models")
+    crate::identity::DeviceIdentity::home_dir()
+        .join("default")
+        .join("models")
 }
 
 /// The on-disk cache directory for one voice model, derived from its
@@ -319,10 +321,13 @@ id = "onnx-community/whisper-small"
 
     #[test]
     fn model_dir_matches_adk_audio_slug() {
-        // adk-audio caches at $HOME/.cache/adk-audio/models/<org>--<repo>.
+        // Voice models cache under home_dir()/default/models/<org>--<repo>
+        // (home_dir() resolves %USERPROFILE% on Windows, $HOME on mac/linux).
         let dir = adk_audio_model_dir("onnx-community/whisper-small");
-        let expected = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
-            .join(".cache/adk-audio/models/onnx-community--whisper-small");
+        let expected = crate::identity::DeviceIdentity::home_dir()
+            .join("default")
+            .join("models")
+            .join("onnx-community--whisper-small");
         assert_eq!(dir, expected);
     }
 }
