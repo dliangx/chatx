@@ -53,7 +53,15 @@ enum UiEvent {
 
 /// Commands the actor understands.
 enum Cmd {
-    Send(String),
+    /// A typed question (the AI-assistant input box). `sentence_tx`, when
+    /// provided, receives each completed sentence of the reply as soon as the
+    /// LLM emits it (so the caller can pipeline TTS instead of waiting for the
+    /// full reply — see [`send_streaming`]); the actor drops it when the turn
+    /// ends.
+    Send {
+        text: String,
+        sentence_tx: Option<Sender<String>>,
+    },
     /// Start a fresh, empty conversation (drop the current one). Sent by
     /// "new chat" / "clear conversation".
     Reset,
@@ -128,21 +136,12 @@ pub fn set_done_hook(f: impl Fn(String) + Send + 'static) {
     *DONE_HOOK.lock().unwrap() = Some(Box::new(f));
 }
 
-/// When set, the next completed assistant turn (a typed [`send`] while voice
-/// mode is on) is read out aloud via TTS. `pump` clears it after firing.
-static SPEAK_NEXT: AtomicBool = AtomicBool::new(false);
-
 /// The index of the user row currently being streamed in by the voice loop's
 /// ASR partials (`None` when no ASR row is in flight). Set on the first
 /// [`UiEvent::UserText`], cleared on [`UiEvent::UserFinal`]. Lets the voice
 /// transcript stream into the conversation exactly like the assistant's reply
 /// instead of appearing as one block at the end.
 static ASR_ROW: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
-
-/// Arm the "speak the next typed reply" flag (see [`SPEAK_NEXT`]).
-pub fn arm_speak_next() {
-    SPEAK_NEXT.store(true, Ordering::SeqCst);
-}
 
 fn ensure_actor() {
     {
@@ -316,9 +315,17 @@ fn actor_loop(cmd_rx: Receiver<Cmd>) {
                 }
                 let _ = reply.send(collected);
             }
-            Cmd::Send(text) => {
-                let mut on_sentence = None;
-                // Typed path: `run_turn` emits the user row itself.
+            Cmd::Send { text, sentence_tx } => {
+                // Typed path: `run_turn` emits the user row itself. When a
+                // sentence sink is provided, each completed sentence is
+                // forwarded the moment the LLM emits it, so the caller can
+                // start TTS on sentence 1 while the LLM is still generating
+                // sentence 2 (same LLM↔TTS pipelining as the voice path).
+                let mut on_sentence = sentence_tx.map(|tx| {
+                    Box::new(move |s: &str| {
+                        let _ = tx.send(s.to_string());
+                    }) as Box<dyn FnMut(&str)>
+                });
                 let _ = run_turn(&mut backend, &mut conv, &text, &mut on_sentence, true);
             }
             Cmd::VoiceTurnStream {
@@ -428,7 +435,28 @@ pub fn send(text: &str) {
     let Some(cmd_tx) = CMD.lock().unwrap().clone() else {
         return;
     };
-    let _ = cmd_tx.send(Cmd::Send(text.to_string()));
+    let _ = cmd_tx.send(Cmd::Send { text: text.to_string(), sentence_tx: None });
+}
+
+/// Typed send with sentence streaming (the TTS-on input-box path): like
+/// [`send`], but each completed sentence of the reply is sent on the returned
+/// channel as soon as the LLM emits it, so the caller can start TTS on
+/// sentence 1 while the LLM is still generating sentence 2 — the same
+/// LLM↔TTS pipelining the voice loop gets via [`voice_turn_stream`]. The
+/// channel closes when the turn ends (success or error).
+pub fn send_streaming(text: &str) -> Receiver<String> {
+    ensure_actor();
+    tracing::warn!(
+        "[send] typed input → actor (streaming): {:?}",
+        text.chars().take(60).collect::<String>()
+    );
+    let (tx, rx) = channel::<String>();
+    if let Some(cmd_tx) = CMD.lock().unwrap().clone() {
+        let _ = cmd_tx.send(Cmd::Send { text: text.to_string(), sentence_tx: Some(tx) });
+    }
+    // Actor unavailable → `tx` is dropped here → `rx` arrives disconnected,
+    // so the player thread exits immediately instead of blocking.
+    rx
 }
 
 /// One voice turn: ask the running AI-assistant conversation about `text` (a
@@ -613,19 +641,13 @@ pub fn pump(weak: slint::Weak<MainWindow>) {
                 }
                 UiEvent::Done => {
                     finalize(&a);
-                    // Voice mode on: read the just-finished typed reply aloud.
-                    if SPEAK_NEXT.swap(false, Ordering::SeqCst) {
-                        use slint::Model as _;
-                        let n = a.get_messages().row_count();
-                        if n > 0 {
-                            if let Some(last) = a.get_messages().row_data(n - 1) {
-                                let t = last.text.to_string();
-                                if !t.trim().is_empty() {
-                                    crate::voice_loop::speak_reply(&t);
-                                }
-                            }
-                        }
-                    }
+                    // NOTE: the spoken playback of a typed reply is NOT started
+                    // here anymore — the TTS-on input-box path streams each
+                    // sentence to the player the moment the LLM emits it
+                    // (`ai::send_streaming` → `voice_loop::speak_reply`), so
+                    // playback starts on sentence 1 instead of after the full
+                    // reply. Waiting for `Done` would delay it by the whole
+                    // generation time.
                     finished = true;
                     break;
                 }

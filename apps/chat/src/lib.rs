@@ -1205,9 +1205,16 @@ pub fn run_app() {
                     t.chars().take(20).collect::<String>()
                 );
                 if tts_on {
-                    ai::arm_speak_next();
+                    // TTS playback on → read this typed question's reply aloud.
+                    // The actor streams each completed sentence as the LLM emits
+                    // it, so playback starts on sentence 1 (same LLM↔TTS
+                    // pipelining as the voice loop) instead of waiting for the
+                    // full reply.
+                    let rx = ai::send_streaming(&t);
+                    crate::voice_loop::speak_reply(rx);
+                } else {
+                    ai::send(&t);
                 }
-                ai::send(&t);
             }
         });
         ui.global::<AiAssistantState>().on_reset({

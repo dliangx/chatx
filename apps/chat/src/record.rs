@@ -9,7 +9,7 @@
 //! Playback is a thin wrapper around [`audio::Audio`] with a global
 //! playing-state flag so the Slint UI can flip a spinner.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -233,6 +233,31 @@ static PLAYING: AtomicBool = AtomicBool::new(false);
 /// while draining, then silences itself — so a pressed stop button is silent
 /// immediately instead of waiting for the reply to play out.
 static SPEAK_STOP: AtomicBool = AtomicBool::new(false);
+
+/// Monotonic generation of typed-reply playback sessions. Every `speak_reply`
+/// call begins a NEW session by bumping this counter ([`begin_speak_session`]);
+/// the previous session's player thread notices on its next checkpoint that it
+/// is stale and silences itself. This is what prevents two typed replies from
+/// being read aloud at the same time: each player thread owns its own
+/// thread-local speaker stream ([`P_AUDIO`]), so nothing can silence an old
+/// player from the outside — it has to observe the bump and drop its own
+/// queued audio. (Without this, asking B while A's reply is still being read
+/// aloud plays both answers simultaneously — the overlap bug.)
+static SPEAK_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Begin a new typed-reply playback session: bump the generation counter and
+/// return the new value. The returned value identifies *this* session; every
+/// older session is now stale (see [`speak_session_stale`]).
+pub fn begin_speak_session() -> u64 {
+    SPEAK_GEN.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// True once a newer typed-reply session has superseded generation `gen`. The
+/// previous `speak_reply` player thread checks this at its checkpoints (between
+/// sentences and while draining) and then silences itself.
+pub fn speak_session_stale(session_gen: u64) -> bool {
+    SPEAK_GEN.load(Ordering::SeqCst) != session_gen
+}
 
 pub fn voice_dir() -> std::path::PathBuf {
     let dir = chatx_core::identity::DeviceIdentity::home_dir().join("voice");

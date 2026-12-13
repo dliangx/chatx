@@ -38,12 +38,27 @@ impl Vpio {
     /// Create the unit and install both callbacks; call [`Vpio::start`] to run.
     /// `out_queue` is the shared s16le speaker FIFO, drained by the render
     /// callback as `(out_rate, out_ch)` interleaved s16le.
-    pub fn create(out_queue: Arc<Mutex<VecDeque<u8>>>) -> Result<Self, String> {
+    ///
+    /// `enable_input_scope` gates the unit's INPUT (mic) scope: VPIO is a
+    /// full-duplex voice-processing unit, so once the unit is started with its
+    /// input scope enabled the OS treats the app as recording — macOS lights the
+    /// orange mic indicator even if the app never reads a sample. A speaker-only
+    /// unit (TTS playback) must therefore pass `false` so the mic stays OFF;
+    /// only a unit that actually captures (the voice loop / a call) passes
+    /// `true`.
+    pub fn create(out_queue: Arc<Mutex<VecDeque<u8>>>, enable_input_scope: bool) -> Result<Self, String> {
         let mut unit = AudioUnit::new(IOType::VoiceProcessingIO)
             .map_err(|e| format!("VPIO unit create failed: {e:?}"))?;
         // Best effort: VPIO is bidirectional; enabling the input scope mirrors
-        // cpal's HalOutput. If it fails, input stays silent.
-        let _ = unit.set_property(ENABLE_IO, Scope::Input, Element::Input, Some(&1u32));
+        // cpal's HalOutput. If it fails, input stays silent. Setting it to the
+        // requested state (0 for a speaker-only unit) keeps the mic off so the
+        // OS does not show the "app is using the microphone" indicator.
+        let _ = unit.set_property(
+            ENABLE_IO,
+            Scope::Input,
+            Element::Input,
+            Some(&(enable_input_scope as u32)),
+        );
 
         let in_fmt = unit.input_stream_format().ok();
         let out_fmt = unit.output_stream_format().ok();

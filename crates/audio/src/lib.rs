@@ -452,7 +452,9 @@ impl Audio {
         let mut slot = self.vpio.borrow_mut();
         if slot.is_none() {
             let q = self.out_queue.clone();
-            match Vpio::create(q) {
+            // The mic is being opened: enable the unit's input scope so the
+            // voice loop actually captures (and VPIO's AEC/NS/AGC apply).
+            match Vpio::create(q, true) {
                 Ok(v) => *slot = Some(v),
                 Err(e) => {
                     self.vpio_failed.set(true);
@@ -495,7 +497,10 @@ impl Audio {
         let mut slot = self.vpio.borrow_mut();
         if slot.is_none() {
             let q = self.out_queue.clone();
-            match Vpio::create(q) {
+            // Speaker-only unit: do NOT enable the input scope — a started VPIO
+            // unit with its input scope on makes macOS treat the app as recording
+            // (orange mic indicator) even though nothing ever reads the mic.
+            match Vpio::create(q, false) {
                 Ok(v) => *slot = Some(v),
                 Err(e) => {
                     self.vpio_failed.set(true);

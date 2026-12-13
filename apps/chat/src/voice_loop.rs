@@ -1829,59 +1829,38 @@ fn live_mic_is_owner(
 }
 
 
-/// Split `text` into sentences for TTS, breaking on sentence-final
-/// punctuation (CJK or Latin). A reply is synthesized one sentence at a time
-/// (rather than as one big block), so a long reply reads out sentence-by-
-/// sentence as it's produced instead of waiting for the whole thing — and a
-/// single bad sentence can't sink the rest.
-fn split_sentences(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for c in text.chars() {
-        cur.push(c);
-        if matches!(c, '。' | '！' | '？' | '!' | '?' | '；' | ';' | '\n') {
-            let s = cur.trim().to_string();
-            if !s.is_empty() {
-                out.push(s);
-            }
-            cur.clear();
-        }
-    }
-    let s = cur.trim().to_string();
-    if !s.is_empty() {
-        out.push(s);
-    }
-    if out.is_empty() {
-        let s = text.trim().to_string();
-        if !s.is_empty() {
-            out.push(s);
-        }
-    }
-    out
-}
-
-/// Speak `text` aloud (TTS) and play it.
+/// Speak the assistant's typed-reply aloud (TTS), sentence by sentence, as the
+/// sentences arrive.
 ///
-/// Used for the *typed* reply path: while voice mode is on (`voice-on`), a
-/// typed question's assistant answer is read out even though STT was never in
-/// the loop.
+/// Used for the *typed* question path: while TTS is on, a typed question's
+/// assistant answer is read out even though STT was never in the loop. The
+/// sentences arrive on `sentence_rx` from the AI actor — the typed path
+/// streams them exactly like the voice path (`ai::send_streaming`), so the
+/// first sentence starts playing while the LLM is still generating the rest
+/// (instead of waiting for the full reply).
 ///
 /// Two things matter here, both learned the hard way:
-///   * It must NOT run on the Slint event-loop thread (the typed-reply path in
-///     `ai::pump` calls this synchronously) — a reply's synthesis takes many
-///     seconds and would freeze the UI. So it runs on a background thread.
-///   * The reply is split into sentences and synthesized **one at a time, in
-///     order** (`synth_one` sends one request to the shared worker and blocks
-///     for its result before the next is sent). The old code sent the *whole*
-///     reply as a single request and waited for it, so a long reply could take
-///     minutes and looked like "nothing plays". Sentence-by-sentence means the
-///     first sentence starts playing almost immediately.
+///   * It must NOT run on the Slint event-loop thread — a reply's synthesis
+///     takes many seconds and would freeze the UI. So it runs on a background
+///     thread.
+///   * The sentences are synthesized **one at a time, in order** (`synth_one`
+///     sends one request to the shared TTS engine and blocks for its result
+///     before the next is sent), so a single bad sentence can't sink the rest.
 ///
 /// `record::play` is non-blocking (it queues the audio and starts the cpal
 /// output stream, then returns), and that stream lives on the calling
 /// thread's thread-local `P_AUDIO`. So this thread keeps itself alive until
 /// the queued audio has fully played out — otherwise ending the thread would
 /// drop the audio instance and cut off the tail of the reply.
+///
+/// **One reply at a time**: each call spawns a fresh player thread with its
+/// own thread-local speaker stream, so asking B while A's reply is still
+/// being read aloud would otherwise play BOTH answers simultaneously (two
+/// streams, no shared state). To prevent that, every call begins a new
+/// playback *session* (`record::begin_speak_session`); the previous session's
+/// thread observes that it is stale at its next checkpoint, silences its own
+/// stream and drops the rest of its reply. So when B's reply starts being
+/// read, A's playback is removed.
 ///
 /// **Anti-echo** is the crucial point: the voice-loop's mic runs free-running in
 /// its own thread. If we don't mute it, it captures our own speaker output,
@@ -1890,41 +1869,61 @@ fn split_sentences(text: &str) -> Vec<String> {
 /// mute window open across the whole synthesize+play span. (Barge-in was tried
 /// and removed: with no AEC the mic can't tell the user's voice from the speaker's
 /// echo, so a loudness threshold just mis-fires on the AI's own echo.)
-pub fn speak_reply(text: &str) {
-    let sentences = split_sentences(text);
-    if sentences.is_empty() {
-        return;
-    }
+pub fn speak_reply(sentence_rx: std::sync::mpsc::Receiver<String>) {
+    // Supersede any previous typed-reply playback: bump the session generation
+    // so the previous reply's player thread silences itself (and stops
+    // synthesizing) at its next checkpoint. Without this, asking B while A is
+    // still being read aloud plays both answers at once — each player thread
+    // owns its own thread-local speaker stream, so neither can silence the
+    // other from the outside.
+    let session = crate::record::begin_speak_session();
     // A stale "stop" from a previous reply must not kill this one instantly.
     crate::record::clear_speak_stop();
     std::thread::Builder::new()
         .name("chatx-tts-typed-reply".into())
         .spawn(move || {
             let mut played = 0usize;
-            for sent in &sentences {
-                // A "stop" was pressed: silence what's playing (our own
-                // thread-local stream) and drop the rest of the reply.
-                if crate::record::speak_stop_requested() {
+            let mut received = 0usize;
+            loop {
+                // A "stop" was pressed, or a newer reply has superseded this
+                // one: silence what's playing (our own thread-local stream)
+                // and drop the rest of the reply.
+                if crate::record::speak_stop_requested() || crate::record::speak_session_stale(session) {
                     crate::record::stop_playback();
                     break;
                 }
-                match synth_one(sent) {
-                    Ok(a) => {
-                        let s16le = voice::f32_to_s16le(&a.samples);
-                        match crate::record::play(s16le, a.sample_rate, 1) {
-                            Ok(_) => {
-                                played += 1;
+                // Wait for the next sentence from the LLM, polling in short
+                // slices so the stop/stale check above keeps running — the LLM
+                // can be silent for seconds between sentences, and a superseded
+                // player must not sit blocked on a plain `recv` meanwhile.
+                match sentence_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                    Ok(s) => {
+                        received += 1;
+                        let s = s.trim().to_string();
+                        if s.is_empty() {
+                            continue;
+                        }
+                        match synth_one(&s) {
+                            Ok(a) => {
+                                let s16le = voice::f32_to_s16le(&a.samples);
+                                match crate::record::play(s16le, a.sample_rate, 1) {
+                                    Ok(_) => {
+                                        played += 1;
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!("[voice] speak_reply: playback failed ({e})");
+                                    }
+                                }
                             }
                             Err(e) => {
-                                tracing::warn!("[voice] speak_reply: playback failed ({e})");
+                                tracing::warn!(
+                                    "[voice] speak_reply: sentence failed ({e}); continuing with rest"
+                                );
                             }
                         }
                     }
-                    Err(e) => {
-                        tracing::warn!(
-                            "[voice] speak_reply: sentence failed ({e}); continuing with rest"
-                        );
-                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
 
@@ -1937,9 +1936,10 @@ pub fn speak_reply(text: &str) {
             // wedge us forever.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5 * 60);
             loop {
-                // Stop requested: silence immediately instead of waiting out
-                // the queue (which could be minutes).
-                if crate::record::speak_stop_requested() {
+                // Stop requested, or a newer reply has superseded this one:
+                // silence immediately instead of waiting out the queue (which
+                // could be minutes).
+                if crate::record::speak_stop_requested() || crate::record::speak_session_stale(session) {
                     crate::record::stop_playback();
                     break;
                 }
@@ -1951,7 +1951,7 @@ pub fn speak_reply(text: &str) {
             }
             tracing::info!(
                 "[voice] speak_reply: typed-reply TTS done over {} sentence(s), {} played",
-                sentences.len(),
+                received,
                 played
             );
         })
