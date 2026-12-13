@@ -25,13 +25,190 @@ export component DiscoverView inherits Rectangle {
         ? root.gap + root.n-rows * (root.card-h + root.gap)
         : 0px;
 
+    // ── X extension pull-down panel ───────────────────────────────────────────
+    // The former me/x-m.slint page. It lives below the SearchBar (above the
+    // card list) and is instantiated only while it is being pulled or is open
+    // (the `if` below). Pulling down anywhere in the card list reveals it;
+    // tapping its empty area hides it again.
+    out property <length> x-panel-h: 106px; // settled height: 18 + 70 + 18
+    property <bool> x-open: false;          // settled open state
+    property <length> x-pull: 0px;          // live drag reveal height
+    property <bool> x-pulling: false;       // pointer drag in progress
+    property <bool> x-tap: false;           // press+release without dragging
+    property <length> x-press-cy: 0px;      // list scroll offset at press
+    out property <length> x-cur: root.x-open ? root.x-panel-h : root.x-pull;
+
+    // Flick momentum state: the pull layer owns all pointer events, so the
+    // Flickable's native inertia never engages — it is simulated here instead.
+    property <length> x-vel: 0px;            // drag velocity, px per ~frame
+    property <length> x-last-my: 0px;        // last move-event y (for velocity)
+    property <bool> x-momentum: false;       // glide animation running
+
+    // Decelerating glide after a flick release. Each move event is assumed to
+    // be one ~16ms frame, so velocity is estimated per event; the exponential
+    // decay stops the glide once it drops below the threshold, and edges clamp
+    // it to a stop (no bounce), matching the Flickable's native behavior.
+    Timer {
+        interval: 16ms;
+        running: root.x-momentum;
+        triggered => {
+            root.x-vel = root.x-vel * 0.92;
+            if (Math.abs(root.x-vel) < 2px) {
+                root.x-vel = 0px;
+                root.x-momentum = false;
+            } else {
+                let lo = -(Math.max(fk.content-height - fk.height, 0px));
+                let next = fk.content-y + root.x-vel;
+                if (next > 0px || next < lo) {
+                    fk.content-y = Math.min(0px, Math.max(next, lo));
+                    root.x-vel = 0px;
+                    root.x-momentum = false;
+                } else {
+                    fk.content-y = next;
+                }
+            }
+        }
+    }
+
+    // Hit-test a tap against the card grid and re-dispatch what the cards' own
+    // TouchAreas would have done (the pull layer sits on top of them, so they
+    // never receive presses). Region geometry mirrors components/card.slint —
+    // keep both in sync: cover (col-w * 4/3 tall), 8px gap, 28px title,
+    // 8px gap, 16px action row; the recommend icon sits at [w-44, w-26] and
+    // the like icon at [w-18, w] of the action row.
+    function dispatch-tap(tx: length, ty: length) {
+        if (root.cards.length == 0) {
+            return;
+        }
+        // Gesture-layer space → content space (content-y is <= 0 when scrolled).
+        let cy = ty - fk.content-y;
+        if (tx < root.gap || cy < root.gap) {
+            return; // top/left margin
+        }
+        let col = Math.floor((tx - root.gap) / (root.col-w + root.gap));
+        if (col >= root.n-cols) {
+            return; // right margin
+        }
+        if (Math.mod(tx - root.gap, root.col-w + root.gap) >= root.col-w) {
+            return; // horizontal gap between columns
+        }
+        let row = Math.floor((cy - root.gap) / (root.card-h + root.gap));
+        let cvr-h = root.col-w * 4 / 3; // CardView cover height
+        let cell-h = cvr-h + 60px;       // CardView full height
+        if (Math.mod(cy - root.gap, root.card-h + root.gap) >= cell-h) {
+            return; // vertical gap / dead space below a card
+        }
+        let i = row * root.n-cols + col;
+        if (i >= root.cards.length) {
+            return; // below the last row
+        }
+        // Position within the tapped card cell.
+        let lx = tx - (root.gap + (root.col-w + root.gap) * col);
+        let ly = cy - (root.gap + (root.card-h + root.gap) * row);
+        if (ly < cvr-h) {
+            // Cover TouchArea: opens the detail page.
+            AppState.push-sub(SubPageType.DiscoverDetail, root.cards[i].id);
+        } else if (ly >= cvr-h + 43px && ly <= cvr-h + 61px) {
+            // Action row: recommend icon at [w-44, w-26], like icon at [w-18, w].
+            if (lx >= root.col-w - 44px && lx <= root.col-w - 26px) {
+                root.recommend-toggled(root.cards[i].id);
+            } else if (lx >= root.col-w - 18px) {
+                root.like-toggled(root.cards[i].id);
+            }
+        }
+        // Title / user rows have no TouchArea natively: taps there do nothing.
+    }
+
+    if root.x-open || root.x-pull > 0px:
+    Rectangle {
+        y: 48px; // below the SearchBar, above the card list
+        width: 100%;
+        height: root.x-cur;
+        background: Theme.bg;
+        clip: true;
+
+        // Tap the panel's empty area to hide it again.
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { root.x-open = false; }
+        }
+
+        FlexboxLayout {
+            padding-top: 18px;
+            padding-bottom: 18px;
+            padding-left: 12px;
+            padding-right: 12px;
+            width: 100%;
+            height: 100%;
+            spacing: 12px;
+
+            Rectangle { // My notes
+                width: 70px;
+                height: 70px;
+                border-radius: 12px;
+                background: Theme.surface;
+                Image {
+                    x: (parent.width - 56px) / 2;
+                    y: (parent.height - 56px) / 2;
+                    width: 56px;
+                    height: 56px;
+                    source: @image-url("../../../assets/notes.png");
+                }
+                TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { AppState.push-sub(SubPageType.MyNote, 0); }
+                }
+            }
+
+            Rectangle { // PDF viewer
+                width: 70px;
+                height: 70px;
+                border-radius: 12px;
+                background: Theme.surface;
+                Image {
+                    x: (parent.width - 56px) / 2;
+                    y: (parent.height - 56px) / 2;
+                    width: 56px;
+                    height: 56px;
+                    source: @image-url("../../../assets/pdf.png");
+                }
+                TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { AppState.open-pdf(); }
+                }
+            }
+
+            Rectangle { // Mini-app games
+                width: 70px;
+                height: 70px;
+                border-radius: 12px;
+                background: Theme.surface;
+                Image {
+                    x: (parent.width - 56px) / 2;
+                    y: (parent.height - 56px) / 2;
+                    width: 56px;
+                    height: 56px;
+                    source: @image-url("../../../assets/game.png");
+                }
+                TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => { AppState.open-mini-app(); }
+                }
+            }
+        }
+    }
+
     SearchBar {
-        y: 0px;
+        y: 0px; // pinned to the top; the pull-down panel opens below it
     }
 
     if root.cards.length == 0 && !root.searching:
     Text {
-        y: 180px;
+        y: 180px + root.x-cur;
         text: @tr("Nothing here yet");
         horizontal-alignment: center;
         font-size: 14px;
@@ -40,7 +217,7 @@ export component DiscoverView inherits Rectangle {
 
     if root.searching && root.cards.length == 0:
     Text {
-        y: 180px;
+        y: 180px + root.x-cur;
         text: @tr("No results");
         horizontal-alignment: center;
         font-size: 14px;
@@ -49,9 +226,9 @@ export component DiscoverView inherits Rectangle {
 
     fk := Flickable {
         x: 0px;
-        y: 48px;
+        y: 48px + root.x-cur;
         width: parent.width;
-        height: parent.height - 48px - (AppState.is-mobile ? AppState.bottom-nav : 0px);
+        height: parent.height - 48px - root.x-cur - (AppState.is-mobile ? AppState.bottom-nav : 0px);
         content-height: root.viewport-h;
         interactive: true;
 
@@ -82,6 +259,98 @@ export component DiscoverView inherits Rectangle {
             clicked(id) => { AppState.push-sub(SubPageType.DiscoverDetail, id); }
             like-toggled => { root.like-toggled(card.id); }
             recommend-toggled => { root.recommend-toggled(card.id); }
+        }
+    }
+
+    // Pull gesture layer: covers the whole card list, so the X extension panel
+    // can be pulled down from anywhere in the list — not just a strip at the
+    // top.
+    //
+    // Why an overlay instead of a Flickable event: Slint's Flickable has no
+    // "reached the top" event. content-y is clamped to
+    // [-(content-height - height), 0] by an internal bounds tracker, so
+    // dragging past the top is silently swallowed (no overscroll, no callback;
+    // `flicked` only fires for post-release inertia). The only way to observe
+    // the raw gesture is to intercept pointer events before the Flickable sees
+    // them: this layer grabs them, forwards list-panning drags to fk.content-y,
+    // and rejects wheel events so they fall through natively.
+    //
+    // Consequence: the cards' own TouchAreas never receive presses (a TouchArea
+    // on top steals them), so taps are re-dispatched below by hit-testing the
+    // grid. The hit regions mirror components/card.slint — keep both in sync:
+    // cover (col-w * 4/3 tall), 8px gap, 28px title, 8px gap, 16px action row
+    // with the recommend icon at [w-44, w-26] and the like icon at [w-18, w].
+    pull-layer := TouchArea {
+        y: 48px + root.x-cur;
+        width: 100%;
+        height: fk.height;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) {
+                root.x-pulling = true;
+                root.x-press-cy = fk.content-y;
+                root.x-tap = (e.button == PointerEventButton.left);
+                root.x-momentum = false; // a new press interrupts any glide
+                root.x-vel = 0px;
+                root.x-last-my = pull-layer.mouse-y;
+            } else if (e.kind == PointerEventKind.move) {
+                if (root.x-pulling) {
+                    let dx = pull-layer.mouse-x - pull-layer.pressed-x;
+                    let dy = pull-layer.mouse-y - pull-layer.pressed-y;
+                    if (dx > 8px || dx < -8px || dy > 8px || dy < -8px) {
+                        root.x-tap = false; // a drag, not a tap
+                    }
+                    // Velocity estimate for the post-release glide: each move
+                    // event counts as one ~16ms frame, smoothed with an EMA.
+                    root.x-vel = root.x-vel * 0.5
+                        + ((pull-layer.mouse-y - root.x-last-my) / 16) * 0.5;
+                    root.x-last-my = pull-layer.mouse-y;
+                    if (dy > 0px) {
+                        // Downward drag: first scroll the list back to the top
+                        // (press-cy is negative when scrolled down), then let
+                        // the excess reveal the panel — pull-to-refresh style,
+                        // so pulling works from any scroll position.
+                        let to-top = Math.max(0px, -root.x-press-cy);
+                        let excess = dy - to-top;
+                        if (excess > 0px) {
+                            root.x-pull = Math.min(excess, root.x-panel-h);
+                            fk.content-y = 0px;
+                        } else {
+                            fk.content-y = Math.min(0px, Math.max(root.x-press-cy + dy,
+                                -(Math.max(fk.content-height - fk.height, 0px))));
+                            root.x-pull = 0px;
+                        }
+                    } else {
+                        // Upward drag: scroll the list down, collapse any reveal.
+                        fk.content-y = Math.min(0px, Math.max(root.x-press-cy + dy,
+                            -(Math.max(fk.content-height - fk.height, 0px))));
+                        root.x-pull = 0px;
+                    }
+                }
+            } else if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                if (root.x-pulling) {
+                    root.x-pulling = false;
+                    root.x-open = root.x-pull >= root.x-panel-h / 2;
+                    root.x-pull = 0px;
+                    // A fast release glides (simulated Flickable inertia); a
+                    // slow one stops dead, like the native Flickable.
+                    if (e.kind == PointerEventKind.up && Math.abs(root.x-vel) >= 2px) {
+                        root.x-momentum = true;
+                    } else {
+                        root.x-vel = 0px;
+                    }
+                    // A tap (press + release without dragging) re-dispatches the
+                    // click the cards' TouchAreas would have received natively.
+                    if (root.x-tap && e.kind == PointerEventKind.up) {
+                        root.x-tap = false;
+                        root.dispatch-tap(pull-layer.pressed-x, pull-layer.pressed-y);
+                    }
+                }
+            }
+        }
+        scroll-event => {
+            root.x-momentum = false; // wheel takes over from any glide
+            root.x-vel = 0px;
+            reject
         }
     }
 }
