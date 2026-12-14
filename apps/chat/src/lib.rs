@@ -6230,7 +6230,11 @@ async fn push_reaction_to_owner(key: i32, reaction: chatx_core::moment::Reaction
     let backend = BACKEND.lock().unwrap().clone();
     let Some(backend) = backend else { return };
     let (owner_peer, post_uid) = {
-        let g = backend.blocking_read();
+        // `.read().await` (not `blocking_read`): this async fn is awaited
+        // from tasks on the tokio runtime, and blocking the worker thread to
+        // acquire the lock panics ("Cannot block the current thread from
+        // within a runtime").
+        let g = backend.read().await;
         match g.discover.iter().find(|r| r.key == key) {
             Some(r) => (r.source_peer_id.clone(), r.post_uid),
             None => return,
@@ -6899,11 +6903,6 @@ fn publish_moment(weak: slint::Weak<MainWindow>) {
         }
         let _ = slint::invoke_from_event_loop(move || {
             // Insert the new row at the front of discover.
-            let my_nickname = if let Some(ui) = weak2.upgrade() {
-                ui.global::<AppState>().get_nickname().to_string()
-            } else {
-                String::new()
-            };
             {
                 let mut g = backend.blocking_write();
                 let key = g.key_for_post(created.id);
@@ -6918,7 +6917,11 @@ fn publish_moment(weak: slint::Weak<MainWindow>) {
                     key,
                     post_id: created.id,
                     title: body,
-                    author: my_nickname,
+                    // Use the resolved display name (nickname → username →
+                    // account), NOT `AppState.nickname` — the latter is empty
+                    // for accounts without a nickname, which left the feed
+                    // card / detail author line blank after publishing.
+                    author: my_name,
                     likes: 0,
                     liked: false,
                     recommends: 0,
@@ -10669,6 +10672,12 @@ fn load_post_detail(weak: slint::Weak<MainWindow>, key: i32) {
                     name: SharedString::from(
                         c.author_nickname
                             .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| {
+                                c.author_username
+                                    .clone()
+                                    .filter(|s| !s.trim().is_empty())
+                            })
                             .unwrap_or_else(|| c.author_id.to_string()),
                     ),
                     text: SharedString::from(c.content.clone()),
@@ -10805,8 +10814,11 @@ fn reconcile_post_counts(weak: slint::Weak<MainWindow>, key: i32, post_id: i64) 
             };
 
         // In-memory feed row (the discover card badge + counts).
+        // `.write().await` (not `blocking_write`): this runs inside an
+        // `rt.spawn` task on a tokio worker thread, where blocking the
+        // thread to acquire the lock panics.
         {
-            let mut g = backend.blocking_write();
+            let mut g = backend.write().await;
             if let Some(r) = g.discover.iter_mut().find(|r| r.key == key) {
                 r.liked = i_liked;
                 r.likes = likes;
@@ -10905,8 +10917,11 @@ fn add_post_comment(weak: slint::Weak<MainWindow>, key: i32, body: String) {
                 // Bump the in-memory feed row so the discover card badge stays in
                 // lock-step with the detail page (DB `comment_count` is bumped by
                 // `add_comment` above; this keeps the two views consistent).
+                // `.write().await` (not `blocking_write`): this runs inside an
+                // `rt.spawn` task on a tokio worker thread, where blocking the
+                // thread to acquire the lock panics.
                 {
-                    let mut g = backend.blocking_write();
+                    let mut g = backend.write().await;
                     if let Some(r) = g.discover.iter_mut().find(|r| r.key == key) {
                         r.comments += 1;
                     }

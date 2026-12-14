@@ -519,6 +519,16 @@ pub async fn load(pool: &SqlitePool, me: &str) -> anyhow::Result<(DataBackend, S
         .await?
         .ok_or_else(|| anyhow::anyhow!("no user row for {me}; run login to create one"))?
         .id;
+    // Collapse duplicate post rows left by the moment pull-back loop: a post we
+    // authored can loop back to us (friend syncs it → friend reacts → their
+    // copy's ts bumps → our next round pulls it back from the friend), and the
+    // pull path's identity-keyed dedup used to insert it as a second row.
+    // Idempotent; a failure here must not block the login load.
+    match sqlite::social_feed::dedupe_posts_by_uid(pool, me_id).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("[moment] removed {n} duplicate post row(s) sharing a post_uid"),
+        Err(e) => tracing::warn!("[moment] dedupe_posts_by_uid failed: {e}"),
+    }
     let my_nickname = sqlite::users::get(pool, me_id)
         .await?
         .and_then(|u| u.nickname)

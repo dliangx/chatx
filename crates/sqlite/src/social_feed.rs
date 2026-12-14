@@ -540,6 +540,132 @@ pub async fn get_post_by_uid(pool: &Pool, uid: i64) -> anyhow::Result<Option<Soc
     Ok(row)
 }
 
+/// Collapse duplicate rows that share the same `post_uid`.
+///
+/// A post can loop back to its author: a friend syncs it, reacts to it (which
+/// bumps the friend's copy's timestamp), and the author's next sync round
+/// pulls the friend's copy back down. The pull path's identity-keyed dedup
+/// keys on the *friend's* `author_id`, so such a loop used to land as a second
+/// row for the author's own post (the pull path now also matches on
+/// `post_uid`, but rows created before that fix remain on disk).
+///
+/// For every `post_uid` with more than one row this keeps a single row —
+/// preferring the one authored by `me_id` (the canonical original on this
+/// device), else the oldest — re-points its likes / recommends / comments from
+/// the removed rows, drops them, and recomputes the keeper's denormalized
+/// counters. Idempotent; returns the number of rows removed.
+pub async fn dedupe_posts_by_uid(pool: &Pool, me_id: i64) -> anyhow::Result<u64> {
+    // Group the rows by post_uid (id-ascending) and pick each group's keeper.
+    let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT id, post_uid, author_id FROM social_posts
+          WHERE post_uid IS NOT NULL AND post_uid != 0
+          ORDER BY post_uid, id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut mapping: Vec<(i64, i64)> = Vec::new(); // (removed id, keeper id)
+    let mut keepers: Vec<i64> = Vec::new();
+    let mut i = 0;
+    while i < rows.len() {
+        let uid = rows[i].1;
+        let mut j = i + 1;
+        while j < rows.len() && rows[j].1 == uid {
+            j += 1;
+        }
+        if j - i > 1 {
+            // Prefer the row authored by me; `rows` is id-ascending, so the
+            // first match wins, else keep the oldest row of the group.
+            let keeper = rows[i..j]
+                .iter()
+                .find(|r| r.2 == me_id)
+                .map(|r| r.0)
+                .unwrap_or(rows[i].0);
+            keepers.push(keeper);
+            for r in &rows[i..j] {
+                if r.0 != keeper {
+                    mapping.push((r.0, keeper));
+                }
+            }
+        }
+        i = j;
+    }
+    if mapping.is_empty() {
+        return Ok(0);
+    }
+    let mut tx = pool.begin().await?;
+    for (old, keep) in &mapping {
+        // Likes / recommends are keyed (post_id, user_id): OR IGNORE merges
+        // the removed row's reactions into the keeper without duplicating,
+        // then the removed row's own reaction rows are dropped (they would
+        // otherwise dangle off a deleted post).
+        sqlx::query(
+            "INSERT OR IGNORE INTO social_likes (post_id, user_id, created_at)
+             SELECT ?1, user_id, created_at FROM social_likes WHERE post_id = ?2",
+        )
+        .bind(keep)
+        .bind(old)
+        .execute(tx.as_mut())
+        .await?;
+        sqlx::query("DELETE FROM social_likes WHERE post_id = ?1")
+            .bind(old)
+            .execute(tx.as_mut())
+            .await?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO social_recommends (post_id, user_id, created_at)
+             SELECT ?1, user_id, created_at FROM social_recommends WHERE post_id = ?2",
+        )
+        .bind(keep)
+        .bind(old)
+        .execute(tx.as_mut())
+        .await?;
+        sqlx::query("DELETE FROM social_recommends WHERE post_id = ?1")
+            .bind(old)
+            .execute(tx.as_mut())
+            .await?;
+        // Comments carry their own ids: re-point them, then drop any exact
+        // duplicates the re-point created (same author/content/ts on the
+        // keeper).
+        sqlx::query("UPDATE social_comments SET post_id = ?1 WHERE post_id = ?2")
+            .bind(keep)
+            .bind(old)
+            .execute(tx.as_mut())
+            .await?;
+        sqlx::query(
+            "DELETE FROM social_comments
+              WHERE post_id = ?1
+                AND id NOT IN (
+                    SELECT MIN(id) FROM social_comments
+                     WHERE post_id = ?1
+                     GROUP BY author_id, content, created_at
+                )",
+        )
+        .bind(keep)
+        .execute(tx.as_mut())
+        .await?;
+        // Drop the duplicate post row (after its reactions moved to the keeper,
+        // so the `social_comments` FK stays satisfied).
+        sqlx::query("DELETE FROM social_posts WHERE id = ?1")
+            .bind(old)
+            .execute(tx.as_mut())
+            .await?;
+    }
+    // Recompute the keeper's denormalized counters from the reaction tables.
+    for keep in &keepers {
+        sqlx::query(
+            "UPDATE social_posts SET
+                like_count = (SELECT COUNT(*) FROM social_likes WHERE post_id = social_posts.id),
+                recommend_count = (SELECT COUNT(*) FROM social_recommends WHERE post_id = social_posts.id),
+                comment_count = (SELECT COUNT(*) FROM social_comments WHERE post_id = social_posts.id)
+             WHERE id = ?1",
+        )
+        .bind(keep)
+        .execute(tx.as_mut())
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(mapping.len() as u64)
+}
+
 /// Trust check for the `React` path: returns `true` when the peer id
 /// (base58) of the device dialing in matches any device row of a user that
 /// has an active friendship with `owner_user_id`. This prevents a non-friend
@@ -856,5 +982,98 @@ mod tests {
         let back = get_post(&pool, post.id).await.unwrap().unwrap();
         assert_eq!(back.preview_urls, post.preview_urls);
         assert_eq!(back.media_urls.as_deref(), Some(media));
+    }
+
+    #[tokio::test]
+    async fn dedupe_posts_by_uid_collapses_loopback_duplicates() {
+        let pool = open_memory().await.unwrap();
+        let me = 6295_i64; // my local user id
+        let friend = 1039_i64; // a friend's local user id
+
+        // My original post (author = me) with its cross-device identity.
+        let orig = create_post(&pool, me, Some("me"), Some("星空"), None, None, 0, 100)
+            .await
+            .unwrap();
+        set_post_uid(&pool, orig.id, 7777).await.unwrap();
+        like(&pool, orig.id, friend).await.unwrap();
+
+        // The loop-back duplicate: same post_uid, but authored by the
+        // *friend* (the pull path stamps `f.local_users_id`), ts bumped.
+        let dup = create_post(&pool, friend, Some("me"), Some("星空"), None, None, 0, 200)
+            .await
+            .unwrap();
+        set_post_uid(&pool, dup.id, 7777).await.unwrap();
+        like(&pool, dup.id, friend).await.unwrap();
+        // The same incoming comment landed on both rows (identical wire
+        // identity) — inserted directly so created_at matches exactly.
+        for pid in [orig.id, dup.id] {
+            sqlx::query(
+                "INSERT INTO social_comments (id, post_id, author_id, content, reply_to, created_at)
+                 VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+            )
+            .bind(crate::new_id())
+            .bind(pid)
+            .bind(friend)
+            .bind("nice")
+            .bind(555_i64)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        // An unrelated post with a different uid must survive untouched.
+        let other = create_post(&pool, me, Some("me"), Some("花卉"), None, None, 0, 300)
+            .await
+            .unwrap();
+        set_post_uid(&pool, other.id, 8888).await.unwrap();
+
+        let removed = dedupe_posts_by_uid(&pool, me).await.unwrap();
+        assert_eq!(removed, 1);
+
+        // Only the keeper survives for post_uid 7777 — and it's my original
+        // row (author = me), not the friend-attributed duplicate.
+        let kept = get_post_by_uid(&pool, 7777).await.unwrap().unwrap();
+        assert_eq!(kept.id, orig.id);
+        assert_eq!(kept.author_id, me);
+        // Counters recomputed from the merged reaction tables: the friend's
+        // like collapses via the (post_id, user_id) PK, and the two identical
+        // comment rows via the exact-identity collapse.
+        assert_eq!(kept.like_count, 1);
+        assert_eq!(kept.comment_count, 1);
+        assert_eq!(likers(&pool, kept.id).await.unwrap(), vec![friend]);
+        // The unrelated post is untouched.
+        assert!(get_post(&pool, other.id).await.unwrap().is_some());
+
+        // Idempotent: a second pass removes nothing.
+        assert_eq!(dedupe_posts_by_uid(&pool, me).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn dedupe_posts_by_uid_keeps_oldest_when_none_is_mine() {
+        let pool = open_memory().await.unwrap();
+        let me = 1_i64;
+        let a = 2_i64;
+        let b = 3_i64;
+
+        // Two duplicate rows, neither authored by me: keep the oldest (lowest
+        // id), which is the first-created row.
+        let first = create_post(&pool, a, Some("x"), Some("hi"), None, None, 0, 10)
+            .await
+            .unwrap();
+        set_post_uid(&pool, first.id, 42).await.unwrap();
+        let second = create_post(&pool, b, Some("x"), Some("hi"), None, None, 0, 20)
+            .await
+            .unwrap();
+        set_post_uid(&pool, second.id, 42).await.unwrap();
+        like(&pool, second.id, me).await.unwrap(); // my like sits on the removed row
+
+        assert_eq!(dedupe_posts_by_uid(&pool, me).await.unwrap(), 1);
+        let kept = get_post_by_uid(&pool, 42).await.unwrap().unwrap();
+        // None of the rows is mine, so the deterministic tie-break keeps the
+        // lowest row id (ids are random, so this is arbitrary but stable).
+        assert_eq!(kept.id, first.id.min(second.id));
+        // My like was re-pointed onto the keeper.
+        assert_eq!(kept.like_count, 1);
+        assert!(has_liked(&pool, kept.id, me).await.unwrap());
     }
 }

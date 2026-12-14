@@ -236,15 +236,34 @@ async fn run_round(weak: Weak<MainWindow>) -> anyhow::Result<()> {
             // so a re-pull after a friend's `add_post_comment` /
             // `toggle_detail_like` refreshes the receiver's local copy without
             // re-fetching media or re-inserting the row.
-            let existing = sqlite::social_feed::get_post_by_identity(
-                &pool,
-                f.local_users_id,
-                user_name,
-                meta.content.as_deref(),
-            )
-            .await
-            .ok()
-            .flatten();
+            //
+            // Match on the immutable cross-device `post_uid` first: a post can
+            // loop back to its author (friend syncs it → friend reacts → the
+            // friend's copy's ts bumps → our next round pulls it back down
+            // from the friend). The identity check below keys on the *friend's*
+            // `author_id`, so it cannot see that case and used to insert a
+            // second row for our own post. Fall back to identity for
+            // pre-feature senders that carry no post_uid.
+            let existing = if meta.post_uid != 0 {
+                sqlite::social_feed::get_post_by_uid(&pool, meta.post_uid)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            let existing = match existing {
+                Some(p) => Some(p),
+                None => sqlite::social_feed::get_post_by_identity(
+                    &pool,
+                    f.local_users_id,
+                    user_name,
+                    meta.content.as_deref(),
+                )
+                .await
+                .ok()
+                .flatten(),
+            };
             if let Some(existing) = existing {
                 // Apply any likers / recommenders / comments that arrived with
                 // this re-pull (idempotent upserts; safe if already present).
@@ -255,26 +274,40 @@ async fn run_round(weak: Weak<MainWindow>) -> anyhow::Result<()> {
                     || existing.comment_count != meta.comment_count
                     || any_new_reactions;
                 if dirty {
-                    if let Err(e) = sqlite::social_feed::set_counts(
-                        &pool,
-                        existing.id,
-                        meta.like_count,
-                        meta.recommend_count,
-                        meta.comment_count,
-                    )
-                    .await
-                    {
-                        tracing::warn!(
-                            "[moment] set_counts for post id={} failed: {e}",
-                            existing.id
-                        );
+                    // A post I authored: this device is the canonical owner, so
+                    // keep my denormalized counters authoritative — a friend's
+                    // wire view can be staler and must not overwrite mine.
+                    // (Reactions themselves still merge additively above.)
+                    if existing.author_id != me_id {
+                        if let Err(e) = sqlite::social_feed::set_counts(
+                            &pool,
+                            existing.id,
+                            meta.like_count,
+                            meta.recommend_count,
+                            meta.comment_count,
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                "[moment] set_counts for post id={} failed: {e}",
+                                existing.id
+                            );
+                        }
                     }
                     // Refresh the in-memory feed row so the discover card
-                    // reflects the new counts without a re-enter.
-                    if let Some(ui) = weak.upgrade() {
-                        let state = ui.global::<AppState>();
-                        crate::publish_to_views(&state, backend.clone());
-                    }
+                    // reflects the new counts without a re-enter. This runs
+                    // on a tokio worker thread, so hop onto the Slint event
+                    // loop first: UI access must happen there, and
+                    // `publish_to_views` blocking-reads the backend lock,
+                    // which panics on a runtime thread.
+                    let weak2 = weak.clone();
+                    let backend2 = backend.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = weak2.upgrade() {
+                            let state = ui.global::<AppState>();
+                            crate::publish_to_views(&state, backend2);
+                        }
+                    });
                 }
                 continue;
             }

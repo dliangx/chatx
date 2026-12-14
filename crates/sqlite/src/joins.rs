@@ -320,6 +320,10 @@ pub struct CommentWithAuthor {
     pub reply_to: Option<i64>,
     pub created_at: i64,
     pub author_nickname: Option<String>,
+    /// The commenter's username (from their local `users` row when one
+    /// exists). Commenters without a nickname set have `author_nickname`
+    /// NULL, so callers fall back to this before resorting to the raw id.
+    pub author_username: Option<String>,
     pub author_avatar: Option<String>,
 }
 
@@ -333,6 +337,7 @@ pub async fn post_comments(
         "SELECT
             sc.id, sc.post_id, sc.author_id, sc.content, sc.reply_to, sc.created_at,
             u.nickname    AS author_nickname,
+            u.username    AS author_username,
             u.avatar_path AS author_avatar
          FROM social_comments sc
          LEFT JOIN users u ON u.id = sc.author_id
