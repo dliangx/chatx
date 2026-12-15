@@ -71,8 +71,7 @@ fn ai_conv_name() -> String {
 
 /// A weak UI handle, kept so background threads (the voice loop) can persist AI
 /// turns on the UI thread without owning a strong reference.
-static AI_WEAK_UI: std::sync::Mutex<Option<slint::Weak<MainWindow>>> =
-    std::sync::Mutex::new(None);
+static AI_WEAK_UI: std::sync::Mutex<Option<slint::Weak<MainWindow>>> = std::sync::Mutex::new(None);
 
 /// Persist a user (transcript) turn for the voice loop: mint the conversation
 /// on first use and save the user line. Called from the voice loop thread; hops
@@ -669,7 +668,10 @@ async fn handle_group_meta(weak: slint::Weak<MainWindow>, group_id: String) {
     // nicknames, and any newly-added members), and persist.
     client.apply_group_meta(&group_id, &name, &nicknames, &members);
     // Persist locally.
-    if let Some(num) = group_id.strip_prefix("grp-").and_then(|n| n.parse::<i64>().ok()) {
+    if let Some(num) = group_id
+        .strip_prefix("grp-")
+        .and_then(|n| n.parse::<i64>().ok())
+    {
         if !name.is_empty() {
             let me_id = sqlite::users::get_by_username(&pool, &current_me())
                 .await
@@ -681,8 +683,7 @@ async fn handle_group_meta(weak: slint::Weak<MainWindow>, group_id: String) {
         }
         for (peer_id, nick) in &nicknames {
             if !peer_id.is_empty() {
-                let _ =
-                    sqlite::groups::set_member_nickname(&pool, num, peer_id, Some(nick)).await;
+                let _ = sqlite::groups::set_member_nickname(&pool, num, peer_id, Some(nick)).await;
             }
         }
         // Mirror the authoritative member set into the local `group_members`
@@ -875,7 +876,8 @@ fn friendly_auth_error(err: &anyhow::Error) -> String {
             .to_string();
     }
     if lower.contains("password must be at least 6 characters") {
-        return "Password must be at least 6 characters, using letters, numbers or symbols.".to_string();
+        return "Password must be at least 6 characters, using letters, numbers or symbols."
+            .to_string();
     }
     if lower.contains("timed out")
         || lower.contains("timeout")
@@ -1418,8 +1420,12 @@ pub fn run_app() {
             a.set_selected_model_name(name);
         }
         a.set_models(slint::ModelRc::new(slint::VecModel::from(rows)));
-        a.set_stt_models(slint::ModelRc::new(slint::VecModel::from(models::stt_rows())));
-        a.set_tts_models(slint::ModelRc::new(slint::VecModel::from(models::tts_rows())));
+        a.set_stt_models(slint::ModelRc::new(slint::VecModel::from(
+            models::stt_rows(),
+        )));
+        a.set_tts_models(slint::ModelRc::new(slint::VecModel::from(
+            models::tts_rows(),
+        )));
     }
     {
         ui.global::<AiAssistantState>().on_model_select(|name| {
@@ -1687,7 +1693,6 @@ pub fn run_app() {
                 tracing::warn!("[doc] file picker failed to present: {e}");
             }
         });
-
     }
 
     {
@@ -1734,9 +1739,7 @@ pub fn run_app() {
             }
             let rt = runtime();
             rt.spawn(async move {
-                if pass.chars().count() < 6
-                    || !pass.chars().all(|c| c.is_ascii_graphic())
-                {
+                if pass.chars().count() < 6 || !pass.chars().all(|c| c.is_ascii_graphic()) {
                     let res = Err(anyhow::anyhow!(
                         "password must be at least 6 characters of letters, numbers or symbols"
                     ));
@@ -5359,29 +5362,28 @@ fn load_chat_messages(ui_weak: slint::Weak<MainWindow>, chat_key: i32) {
         // new inbound message lands) marks every pending message read: clear
         // the counter in SQLite AND in the in-memory row so the chat list's
         // red dot drops immediately without a republish.
-        let cleared_unread = if let Ok(Some(conv_id)) =
-            sqlite::conversations::resolve_id(&pool, &chat_id).await
-        {
-            let _ = sqlite::messages::clear_unread_for(&pool, conv_id).await;
-            let b = BACKEND.lock().unwrap().clone();
-            let mut had = false;
-            if let Some(b) = b {
-                let mut g = b.write().await;
-                had = g
-                    .chats
-                    .iter_mut()
-                    .find(|r| r.chat_id == chat_id)
-                    .map(|r| {
-                        let was = r.unread > 0;
-                        r.unread = 0;
-                        was
-                    })
-                    .unwrap_or(false);
-            }
-            had
-        } else {
-            false
-        };
+        let cleared_unread =
+            if let Ok(Some(conv_id)) = sqlite::conversations::resolve_id(&pool, &chat_id).await {
+                let _ = sqlite::messages::clear_unread_for(&pool, conv_id).await;
+                let b = BACKEND.lock().unwrap().clone();
+                let mut had = false;
+                if let Some(b) = b {
+                    let mut g = b.write().await;
+                    had = g
+                        .chats
+                        .iter_mut()
+                        .find(|r| r.chat_id == chat_id)
+                        .map(|r| {
+                            let was = r.unread > 0;
+                            r.unread = 0;
+                            was
+                        })
+                        .unwrap_or(false);
+                }
+                had
+            } else {
+                false
+            };
         // The inbound path publishes the list row *before* this async clear
         // runs, so without a follow-up publish the freshly-cleared dot would
         // stay painted until the next unrelated refresh.
@@ -6139,7 +6141,9 @@ fn toggle_discover_like(weak: slint::Weak<MainWindow>, key: i32) {
                 // B path: push my like back to the post's canonical owner.
                 push_reaction_to_owner(
                     key,
-                    chatx_core::moment::ReactionWire::Like { username: me_username },
+                    chatx_core::moment::ReactionWire::Like {
+                        username: me_username,
+                    },
                 )
                 .await;
             }
@@ -6206,7 +6210,9 @@ async fn bump_ts_and_notify(post_id: i64) {
         let my_peer = client.peer_base58().to_string();
         let my_user = client.user_id().to_string();
         if let Err(e) = client.dir().notify_post(&my_user, &my_peer, new_ts) {
-            tracing::warn!("[moment] notify_post failed: {e} (user={my_user}, peer={my_peer}, ts={new_ts})");
+            tracing::warn!(
+                "[moment] notify_post failed: {e} (user={my_user}, peer={my_peer}, ts={new_ts})"
+            );
             return;
         }
         tracing::debug!("[moment] notify -> server: user={my_user} peer={my_peer} ts={new_ts}");
@@ -6240,15 +6246,21 @@ async fn push_reaction_to_owner(key: i32, reaction: chatx_core::moment::Reaction
             None => return,
         }
     };
-    let Some(owner_peer) = owner_peer.filter(|p| !p.is_empty()) else { return };
+    let Some(owner_peer) = owner_peer.filter(|p| !p.is_empty()) else {
+        return;
+    };
     if post_uid == 0 {
         return;
     }
-    let Some(client) = crate::CLIENT.lock().unwrap().clone() else { return };
+    let Some(client) = crate::CLIENT.lock().unwrap().clone() else {
+        return;
+    };
     if client.peer_base58() == owner_peer {
         return; // I'm the canonical owner — nothing to push back.
     }
-    let _ = client.request_post_react(&owner_peer, post_uid, reaction).await;
+    let _ = client
+        .request_post_react(&owner_peer, post_uid, reaction)
+        .await;
 }
 
 /// Build the core-layer React handler. Invoked from `chatx_core::moment` when
@@ -6258,18 +6270,22 @@ async fn push_reaction_to_owner(key: i32, reaction: chatx_core::moment::Reaction
 fn react_handler(weak: slint::Weak<MainWindow>) -> chatx_core::moment::ReactHandler {
     use std::future::Future;
     use std::pin::Pin;
-    Arc::new(move |post_id: i64, _username: &str| -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        let weak2 = weak.clone();
-        Box::pin(async move {
-            bump_ts_and_notify(post_id).await;
-            let _ = slint::invoke_from_event_loop(move || {
-                let Some(ui) = weak2.upgrade() else { return };
-                let Some(backend) = BACKEND.lock().unwrap().clone() else { return };
-                let state = ui.global::<AppState>();
-                publish_to_views(&state, backend);
-            });
-        })
-    })
+    Arc::new(
+        move |post_id: i64, _username: &str| -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            let weak2 = weak.clone();
+            Box::pin(async move {
+                bump_ts_and_notify(post_id).await;
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = weak2.upgrade() else { return };
+                    let Some(backend) = BACKEND.lock().unwrap().clone() else {
+                        return;
+                    };
+                    let state = ui.global::<AppState>();
+                    publish_to_views(&state, backend);
+                });
+            })
+        },
+    )
 }
 
 fn layout_my_notes(notes: &[data::NoteRowData]) -> Vec<NoteRow> {
@@ -6879,7 +6895,11 @@ fn publish_moment(weak: slint::Weak<MainWindow>) {
         // canonical owner (our own device) so viewers can later dial us back
         // for a `React`. Both are carried on the wire to every friend.
         let post_uid = sqlite::new_id();
-        let my_peer = crate::CLIENT.lock().unwrap().as_ref().map(|c| c.peer_base58().to_string());
+        let my_peer = crate::CLIENT
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.peer_base58().to_string());
         if let Err(e) = sqlite::social_feed::set_post_uid(&pool, created.id, post_uid).await {
             tracing::warn!("[moment] set_post_uid on publish failed: {e}");
         }
@@ -9406,7 +9426,8 @@ fn begin_voice_call(weak: slint::Weak<MainWindow>, key: i32) {
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = wk.upgrade() {
                     ui.global::<CallState>().set_mic_available(mic_available);
-                    ui.global::<CallState>().set_speaker_available(speaker_available);
+                    ui.global::<CallState>()
+                        .set_speaker_available(speaker_available);
                 }
             });
             show_call_overlay(weak, GlobalOverlayType::AudioCall);
@@ -9463,7 +9484,8 @@ fn begin_video_call(weak: slint::Weak<MainWindow>, key: i32) {
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(ui) = wk.upgrade() {
             ui.global::<CallState>().set_mic_available(mic_available);
-            ui.global::<CallState>().set_speaker_available(speaker_available);
+            ui.global::<CallState>()
+                .set_speaker_available(speaker_available);
             ui.global::<CallState>().set_cam_available(cam_available);
         }
     });
@@ -9549,7 +9571,8 @@ fn begin_screen_share(weak: slint::Weak<MainWindow>, key: i32) {
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(ui) = wk.upgrade() {
             ui.global::<CallState>().set_mic_available(mic_available);
-            ui.global::<CallState>().set_speaker_available(speaker_available);
+            ui.global::<CallState>()
+                .set_speaker_available(speaker_available);
         }
     });
     let wk = weak.clone();
@@ -10673,11 +10696,7 @@ fn load_post_detail(weak: slint::Weak<MainWindow>, key: i32) {
                         c.author_nickname
                             .clone()
                             .filter(|s| !s.trim().is_empty())
-                            .or_else(|| {
-                                c.author_username
-                                    .clone()
-                                    .filter(|s| !s.trim().is_empty())
-                            })
+                            .or_else(|| c.author_username.clone().filter(|s| !s.trim().is_empty()))
                             .unwrap_or_else(|| c.author_id.to_string()),
                     ),
                     text: SharedString::from(c.content.clone()),
@@ -10727,7 +10746,9 @@ fn toggle_detail_like(weak: slint::Weak<MainWindow>, key: i32) {
                 // is aggregated into their canonical copy.
                 push_reaction_to_owner(
                     key,
-                    chatx_core::moment::ReactionWire::Like { username: me_username },
+                    chatx_core::moment::ReactionWire::Like {
+                        username: me_username,
+                    },
                 )
                 .await;
             }
@@ -10795,23 +10816,29 @@ fn reconcile_post_counts(weak: slint::Weak<MainWindow>, key: i32, post_id: i64) 
     let Some(backend) = backend else { return };
     let rt = runtime();
     rt.spawn(async move {
-        let me_id = match sqlite::users::get_by_username(&pool, &me).await.ok().flatten() {
+        let me_id = match sqlite::users::get_by_username(&pool, &me)
+            .await
+            .ok()
+            .flatten()
+        {
             Some(u) => u.id,
             None => return,
         };
-        let (i_liked, i_recommended) =
-            match (
-                sqlite::social_feed::has_liked(&pool, post_id, me_id).await,
-                sqlite::social_feed::has_recommended(&pool, post_id, me_id).await,
-            ) {
-                (Ok(a), Ok(b)) => (a, b),
-                _ => return,
-            };
-        let (likes, recs, comments) =
-            match sqlite::social_feed::get_post(&pool, post_id).await.ok().flatten() {
-                Some(p) => (p.like_count, p.recommend_count, p.comment_count),
-                None => return,
-            };
+        let (i_liked, i_recommended) = match (
+            sqlite::social_feed::has_liked(&pool, post_id, me_id).await,
+            sqlite::social_feed::has_recommended(&pool, post_id, me_id).await,
+        ) {
+            (Ok(a), Ok(b)) => (a, b),
+            _ => return,
+        };
+        let (likes, recs, comments) = match sqlite::social_feed::get_post(&pool, post_id)
+            .await
+            .ok()
+            .flatten()
+        {
+            Some(p) => (p.like_count, p.recommend_count, p.comment_count),
+            None => return,
+        };
 
         // In-memory feed row (the discover card badge + counts).
         // `.write().await` (not `blocking_write`): this runs inside an
@@ -10892,18 +10919,12 @@ fn add_post_comment(weak: slint::Weak<MainWindow>, key: i32, body: String) {
             }
         };
         match sqlite::social_feed::add_comment(&pool, post_id, me_id, &body, None).await {
-            Ok(_) => {
-                // Re-share this post so friends who have already pulled it
-                // re-pull it and pick up the new comment (full comment text,
-                // not just the count). Bumps the local row's timestamp and
-                // notifies the signal server under our peer/user.
+            Ok(row) => {
                 bump_ts_and_notify(post_id).await;
-                // B path: push my comment back to the post's canonical owner so
-                // it's aggregated into their canonical copy (their friends then
-                // pull it on their next round).
                 {
                     let my_username = crate::current_me();
-                    let created_at = sqlite::now_ms();
+
+                    let created_at = row.created_at;
                     push_reaction_to_owner(
                         key,
                         chatx_core::moment::ReactionWire::Comment {

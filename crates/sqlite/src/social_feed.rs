@@ -666,6 +666,61 @@ pub async fn dedupe_posts_by_uid(pool: &Pool, me_id: i64) -> anyhow::Result<u64>
     Ok(mapping.len() as u64)
 }
 
+/// Time window (ms) used by [`dedupe_comments`] to recognize race duplicates.
+/// The double-timestamp race produced copies milliseconds apart (observed
+/// 30-42ms); genuinely retyped identical comments are seconds apart. 2 s keeps
+/// the two regimes clearly separated.
+pub const COMMENT_DEDUPE_WINDOW_MS: i64 = 2_000;
+
+/// Collapse duplicate comment rows left by the double-timestamp race.
+///
+/// Before the sender-side fix, one comment reached the post owner twice —
+/// once via the React push (created_at = T2, minted in `add_post_comment`)
+/// and once via the pull-back loop (created_at = T1, the row the commenter's
+/// device stored) — and the millisecond-different timestamps defeated
+/// `upsert_incoming_comment`'s exact-match dedup, leaving two rows.
+///
+/// This heals rows that accumulated before that fix. Within each
+/// `(post_id, author_id, content)` group it keeps the earliest row and drops
+/// every later row created within `COMMENT_DEDUPE_WINDOW_MS` of an earlier
+/// one in the group, then recomputes the denormalized `comment_count` of
+/// every post. Idempotent; returns the number of rows removed.
+pub async fn dedupe_comments(pool: &Pool) -> anyhow::Result<u64> {
+    let n = sqlx::query(
+        "DELETE FROM social_comments
+          WHERE id IN (
+              SELECT c.id FROM social_comments c
+               WHERE EXISTS (
+                   SELECT 1 FROM social_comments k
+                    WHERE k.post_id   = c.post_id
+                      AND k.author_id = c.author_id
+                      AND k.content   = c.content
+                      AND k.id        != c.id
+                      AND (k.created_at < c.created_at
+                           OR (k.created_at = c.created_at AND k.id < c.id))
+                      AND c.created_at - k.created_at <= ?1
+               )
+          )",
+    )
+    .bind(COMMENT_DEDUPE_WINDOW_MS)
+    .execute(pool)
+    .await?;
+    let deleted = n.rows_affected();
+    if deleted > 0 {
+        // Recompute the denormalized counters from the reaction tables (same
+        // pattern as `dedupe_posts_by_uid`).
+        sqlx::query(
+            "UPDATE social_posts SET comment_count = (
+                 SELECT COUNT(*) FROM social_comments
+                  WHERE social_comments.post_id = social_posts.id
+             )",
+        )
+        .execute(pool)
+        .await?;
+    }
+    Ok(deleted)
+}
+
 /// Trust check for the `React` path: returns `true` when the peer id
 /// (base58) of the device dialing in matches any device row of a user that
 /// has an active friendship with `owner_user_id`. This prevents a non-friend
@@ -1075,5 +1130,79 @@ mod tests {
         // My like was re-pointed onto the keeper.
         assert_eq!(kept.like_count, 1);
         assert!(has_liked(&pool, kept.id, me).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn dedupe_comments_collapses_race_duplicates() {
+        let pool = open_memory().await.unwrap();
+        let daniel = 1039_i64; // the commenter's local user id on MY device
+        let post = create_post(&pool, 2, Some("mine"), Some("花卉"), None, None, 0, 100)
+            .await
+            .unwrap();
+
+        // The race signature: the same comment arrived twice (React push +
+        // pull-back loop) with millisecond-different created_at values.
+        sqlx::query(
+            "INSERT INTO social_comments (id, post_id, author_id, content, reply_to, created_at)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+        )
+        .bind(crate::new_id())
+        .bind(post.id)
+        .bind(daniel)
+        .bind("大家好")
+        .bind(1797317449567_i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO social_comments (id, post_id, author_id, content, reply_to, created_at)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+        )
+        .bind(crate::new_id())
+        .bind(post.id)
+        .bind(daniel)
+        .bind("大家好")
+        .bind(1797317449609_i64) // 42ms later — the race twin
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // A genuinely retyped identical comment (10 s apart) must survive.
+        sqlx::query(
+            "INSERT INTO social_comments (id, post_id, author_id, content, reply_to, created_at)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+        )
+        .bind(crate::new_id())
+        .bind(post.id)
+        .bind(daniel)
+        .bind("大家好")
+        .bind(1797317460000_i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // A different author with the same text must survive.
+        sqlx::query(
+            "INSERT INTO social_comments (id, post_id, author_id, content, reply_to, created_at)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+        )
+        .bind(crate::new_id())
+        .bind(post.id)
+        .bind(7_i64)
+        .bind("大家好")
+        .bind(1797317449600_i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(dedupe_comments(&pool).await.unwrap(), 1);
+        let rows = list_comments(&pool, post.id, 10, 0).await.unwrap();
+        assert_eq!(rows.len(), 3, "race twin collapsed; legit rows kept");
+        assert_eq!(
+            get_post(&pool, post.id).await.unwrap().unwrap().comment_count,
+            3
+        );
+
+        // Idempotent: a second pass removes nothing.
+        assert_eq!(dedupe_comments(&pool).await.unwrap(), 0);
     }
 }

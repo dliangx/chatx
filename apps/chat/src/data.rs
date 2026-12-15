@@ -529,6 +529,15 @@ pub async fn load(pool: &SqlitePool, me: &str) -> anyhow::Result<(DataBackend, S
         Ok(n) => tracing::info!("[moment] removed {n} duplicate post row(s) sharing a post_uid"),
         Err(e) => tracing::warn!("[moment] dedupe_posts_by_uid failed: {e}"),
     }
+    // Collapse duplicate comment rows left by the double-timestamp race (the
+    // same comment arrived via the React push AND the pull-back loop with
+    // millisecond-different created_at values). Idempotent; a failure here
+    // must not block the login load.
+    match sqlite::social_feed::dedupe_comments(pool).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("[moment] collapsed {n} duplicate comment row(s)"),
+        Err(e) => tracing::warn!("[moment] dedupe_comments failed: {e}"),
+    }
     let my_nickname = sqlite::users::get(pool, me_id)
         .await?
         .and_then(|u| u.nickname)
