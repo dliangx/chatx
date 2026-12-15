@@ -758,10 +758,21 @@ pub async fn boot(
         [(TEXT_PROTOCOL, ProtocolSupport::Full)],
         RrConfig::default(),
     );
-    let blob: Blob<PostRequest, PostResponse> = Blob::new(
-        [(MOMENT_PROTOCOL, ProtocolSupport::Full)],
-        RrConfig::default(),
-    );
+    // Binary (CBOR) moment channel. The stock codec caps requests at 1 MiB and
+    // responses at 10 MiB, and `read_response` truncates silently at the cap —
+    // a post image larger than the cap arrives truncated and fails to decode
+    // (`Eof { name: "u64" }` on every endpoint, deterministically). Post photos
+    // can be as large as chat photos (the app caps those at 50 MiB), so raise
+    // both caps to IMAGE_REQ_MAX (64 MiB) — mirroring the DM image channel —
+    // and give large uploads a generous round-trip budget like the file channel
+    // (the stock 10 s request timeout trips on slow/relay paths).
+    let blob: Blob<PostRequest, PostResponse> = {
+        let codec = cbor::codec::Codec::<PostRequest, PostResponse>::default()
+            .set_request_size_maximum(IMAGE_REQ_MAX)
+            .set_response_size_maximum(IMAGE_REQ_MAX);
+        let cfg = RrConfig::default().with_request_timeout(std::time::Duration::from_secs(120));
+        Blob::with_codec(codec, [(MOMENT_PROTOCOL, ProtocolSupport::Full)], cfg)
+    };
     // Binary (CBOR) voice channel. `Vec<u8>` serializes as a compact byte-string
     // (no base64 / JSON), and we raise the request cap to fit a full clip — the
     // stock 1 MiB default would truncate longer recordings and drop the stream.

@@ -1566,9 +1566,16 @@ impl<D: DirectoryClient + ?Sized + 'static> Client<D> {
         };
         if should_reset {
             tracing::warn!(%peer, "[dm] send-ack reset threshold crossed — force-resetting wedged link");
-            let _ = self.running.cmd_tx.send(sw::Cmd::Disconnect { peer: *peer });
+            let _ = self
+                .running
+                .cmd_tx
+                .send(sw::Cmd::Disconnect { peer: *peer });
             self.running.known_addrs.lock().unwrap().remove(peer);
-            self.running.dial_backoff.lock().unwrap().remove(&peer.to_base58());
+            self.running
+                .dial_backoff
+                .lock()
+                .unwrap()
+                .remove(&peer.to_base58());
         }
     }
 
@@ -2631,7 +2638,7 @@ impl<D: DirectoryClient + ?Sized + 'static> Client<D> {
             .dial_and_send_blob(
                 peer_base58,
                 crate::moment::PostReqOp::Image { ts, which, kind },
-                std::time::Duration::from_secs(20),
+                std::time::Duration::from_secs(120),
             )
             .await?;
         match resp.payload {
@@ -2659,10 +2666,7 @@ impl<D: DirectoryClient + ?Sized + 'static> Client<D> {
         let resp = self
             .dial_and_send_blob(
                 peer_base58,
-                crate::moment::PostReqOp::React {
-                    post_uid,
-                    reaction,
-                },
+                crate::moment::PostReqOp::React { post_uid, reaction },
                 std::time::Duration::from_secs(10),
             )
             .await?;
@@ -3151,11 +3155,7 @@ impl<D: DirectoryClient + ?Sized + 'static> Client<D> {
             }
             tracing::debug!(%peer, ?prio, n = tier_addrs.len(), "[dm] dial tier fan-out");
             for addr in tier_addrs {
-                if let Err(e) = self
-                    .running
-                    .cmd_tx
-                    .send(Cmd::Connect { peer: *peer, addr })
-                {
+                if let Err(e) = self.running.cmd_tx.send(Cmd::Connect { peer: *peer, addr }) {
                     tracing::warn!(%peer, err = %e, "[dm] Cmd::Connect dropped (channel closed)");
                     return self.peer_connected(peer);
                 }
@@ -5643,7 +5643,9 @@ mod endpoint_priority_tests {
         // RFC 6598 carrier-grade NAT: looks public, is not globally routable,
         // so it must sort as the cheap LAN tier (not the cross-network Public tier).
         let cgnat = "/ip4/100.64.0.17/tcp/4001".parse::<Multiaddr>().unwrap();
-        let cgnat2 = "/ip4/100.127.255.255/tcp/4001".parse::<Multiaddr>().unwrap();
+        let cgnat2 = "/ip4/100.127.255.255/tcp/4001"
+            .parse::<Multiaddr>()
+            .unwrap();
         let edge_outside = "/ip4/99.64.0.17/tcp/4001".parse::<Multiaddr>().unwrap();
         let edge_outside2 = "/ip4/101.64.0.17/tcp/4001".parse::<Multiaddr>().unwrap();
         assert_eq!(endpoint_priority(&cgnat), EndpointPriority::Lan);
