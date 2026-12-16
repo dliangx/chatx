@@ -1,0 +1,4 @@
+# Shell scripts must carry LF endings so they run on Linux/macOS/WSL hosts even
+# when a Windows checkout has core.autocrlf=true (which would otherwise rewrite
+# them to CRLF and break the shebang / produce `\r` errors).
+*.sh text eol=lf

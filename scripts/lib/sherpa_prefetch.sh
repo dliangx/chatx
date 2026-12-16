@@ -52,8 +52,9 @@ download_parallel() {
 }
 
 # Echo the sherpa-onnx archive name for (os, arch), matching
-# sherpa-onnx-sys's build.rs `archive_name()` (static lib for desktop, shared
-# xcframework for iOS, single android bundle).
+# sherpa-onnx-sys's build.rs `archive_name()` (static lib for Linux/macOS
+# desktop, shared DLLs on Windows, shared xcframework for iOS, single android
+# bundle).
 sherpa_archive_name() {
   local os="$1" arch="$2" ver="$3"
   case "$os" in
@@ -70,7 +71,11 @@ sherpa_archive_name() {
         echo "sherpa-onnx-v${ver}-osx-x64-static-lib.tar.bz2"
       fi ;;
     windows)
-      echo "sherpa-onnx-v${ver}-win-x64-static-MT-Release-lib.tar.bz2" ;;
+      # crates/voice links sherpa-onnx in *shared* posture on Windows (the
+      # static prebuilt uses the static CRT /MT and clashes with Rust's /MD),
+      # so the shared archive is the one that must be present — the same file
+      # build_windows.ps1 fetches inline.
+      echo "sherpa-onnx-v${ver}-win-x64-shared-MT-Release-lib.tar.bz2" ;;
     ios)
       echo "sherpa-onnx-v${ver}-ios-shared-onnxruntime-static.xcframework.zip" ;;
     android)
@@ -95,8 +100,14 @@ sherpa_prefetch() {
   ver="$(grep -A1 '^name = "sherpa-onnx-sys"' "$root/Cargo.lock" 2>/dev/null \
       | grep '^version' | sed -E 's/.*"(.*)".*/\1/')"
   ver="${ver:-2.0.3}"
-  dir="$(grep -E '^[[:space:]]*SHERPA_ONNX_ARCHIVE_DIR' "$root/.cargo/config.toml" 2>/dev/null \
-      | sed -E 's/.*"(.*)".*/\1/' | tail -n1)"
+  # An explicitly exported SHERPA_ONNX_ARCHIVE_DIR wins over the repo config —
+  # build_linux.sh uses this to override the macOS path baked into
+  # .cargo/config.toml on Linux hosts (where /Users/... can't be created).
+  dir="${SHERPA_ONNX_ARCHIVE_DIR:-}"
+  if [ -z "$dir" ]; then
+    dir="$(grep -E '^[[:space:]]*SHERPA_ONNX_ARCHIVE_DIR' "$root/.cargo/config.toml" 2>/dev/null \
+        | sed -E 's/.*"(.*)".*/\1/' | tail -n1)"
+  fi
   dir="${dir:-$HOME/Downloads}"
   name="$(sherpa_archive_name "$target_os" "$target_arch" "$ver")" || {
     echo "✗ no sherpa-onnx archive mapping for $target_os/$target_arch" >&2; return 1; }

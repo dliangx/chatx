@@ -37,9 +37,14 @@ sherpa-onnx = { version = "2.0.3", optional = true }
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 transcribe-cpp = { version = "0.6", optional = true }
 
-# Linux: Vulkan GPU
+# Linux: Vulkan GPU. `shared` — same reason as Windows (see below): the agent's
+# llama-cpp-sys-2 (LLM) and transcribe-cpp (STT) each vendor a *different* ggml
+# revision; linking both static copies yields duplicate symbols in the final
+# binary (rust-lld: ggml_backend_*). Shared keeps transcribe's ggml out of the
+# app's static link; scripts/build_linux.sh bundles its runtime .so files next
+# to the binary (with an $ORIGIN runpath).
 [target.'cfg(target_os = "linux")'.dependencies]
-transcribe-cpp = { version = "0.6", optional = true, default-features = false, features = ["vulkan"] }
+transcribe-cpp = { version = "0.6", optional = true, default-features = false, features = ["vulkan", "shared"] }
 
 # Windows: sherpa-onnx takes the shared (DLL) prebuilt (static-CRT clash — see
 # above); transcribe-cpp builds libtranscribe + ggml as shared libraries: the
