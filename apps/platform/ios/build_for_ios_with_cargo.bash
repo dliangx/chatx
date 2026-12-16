@@ -43,6 +43,31 @@ else
 fi
 echo "==> rust target: ${TRIPLE}   clang target: ${CLANG_TRIPLE}  (SDK_NAME=${SDK_FAMILY}, ARCHS=${ARCHS:-arm64})"
 
+# ── stale-CMake-cache guard (survives Xcode / SDK upgrades) ────────────────
+# When Xcode is upgraded the versioned iOS SDK dir is replaced (e.g.
+# iPhoneSimulator27.2.sdk is deleted the moment 27.3 is installed). The
+# vendored llama.cpp / whisper.cpp are built by CMake, which caches the
+# sysroot it detected at configure time as CMAKE_OSX_SYSROOT=<versioned path>
+# in CMakeCache.txt. CMake trusts that cache on every later build, so after an
+# SDK upgrade the cached path points at a directory that no longer exists and
+# clang is handed `-isysroot <gone>` → it cannot find *any* system header and
+# dies with `fatal error: 'stdio.h' file not found`. (Host/macOS builds are
+# unaffected: they resolve to the stable CommandLineTools MacOSX.sdk.)
+#
+# Fix: before invoking cargo, wipe any cached CMake tree whose recorded sysroot
+# is gone so CMake re-configures against the current SDK. This is a no-op on
+# every normal build (the sysroot exists) and only fires after an SDK upgrade.
+if [ -d "$ROOT/target/$TRIPLE" ]; then
+  while IFS= read -r _stale_cache; do
+    [ -n "$_stale_cache" ] || continue
+    _stale_sysroot="$(sed -n 's/^CMAKE_OSX_SYSROOT:PATH=//p' "$_stale_cache" | head -n1)"
+    if [ -n "$_stale_sysroot" ] && [ ! -d "$_stale_sysroot" ]; then
+      echo "==> wiping stale CMake cache (SDK upgraded; sysroot gone: $_stale_sysroot)"
+      rm -rf "$(dirname "$_stale_cache")"
+    fi
+  done < <(find "$ROOT/target/$TRIPLE" -name CMakeCache.txt 2>/dev/null)
+fi
+
 # ── mode ─────────────────────────────────────────────────────────────────────
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 if [ "${CONFIGURATION}" = "Release" ]; then
