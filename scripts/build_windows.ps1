@@ -259,8 +259,8 @@ Copy-Item $Bin (Join-Path $OutDir "chatx.exe") -Force
 # statically linked into the exe by llama-cpp-sys-2.)
 # Their build scripts stage the DLLs next to the exe (the cargo profile dir);
 # bundle them so the packaged app runs on machines without the toolchains.
-# (The CUDA runtime DLLs and the MSVC runtime are system prerequisites —
-#  they come from the CUDA toolkit / VC++ redist, not from this build.)
+# (The MSVC runtime is a system prerequisite — it comes from the VC++ redist,
+#  not from this build. The ggml/vulkan STT+LLM libs are statically linked.)
 $BinDir = Split-Path $Bin
 # Exclude chatx.dll — that's the app's own cdylib artifact, not a runtime dep.
 $RuntimeDlls = @(Get-ChildItem $BinDir -Filter *.dll -File -ErrorAction SilentlyContinue |

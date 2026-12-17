@@ -52,6 +52,7 @@ llama-cpp-2 = { version = "0.1", optional = true, features = ["mtmd", "vulkan"] 
 sherpa-onnx = { version = "2.0.3", optional = true, default-features = false, features = ["shared"] }
 llama-cpp-2 = { version = "0.1", optional = true, features = ["mtmd", "vulkan"] }
 
-# Android: CPU
+# Android: CPU. `mtmd` is required on every platform — it gates the
+# `llama_cpp_2::mtmd` module (Qwen3-ASR audio encoder) that stt.rs imports.
 [target.'cfg(target_os = "android")'.dependencies]
-llama-cpp-2 = { version = "0.1", optional = true }
+llama-cpp-2 = { version = "0.1", optional = true, features = ["mtmd"] }
