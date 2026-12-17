@@ -1,5 +1,6 @@
 //! A safe wrapper around `llama_model_params`.
 
+#[cfg(feature = "common")]
 use crate::context::params::LlamaContextParams;
 use crate::model::params::kv_overrides::KvOverrides;
 use crate::LlamaCppError;
