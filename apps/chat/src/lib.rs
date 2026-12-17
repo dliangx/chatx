@@ -1352,7 +1352,7 @@ pub fn run_app() {
         // drives `on_voice_start` / `on_voice_finish` (bound just below the model
         // handlers); `voice_loop` owns the mic → endpoint → Qwen3-ASR STT →
         // assistant turn → Qwen3-TTS TTS → speaker pipeline on its own thread.
-        // Engines are the Candle-backed backends in `crates/voice` (feature
+        // Engines are the native backends in `crates/voice` (feature
         // `stt`/`tts`/`vad`), with mock fallbacks when no model is downloaded.
     }
 

@@ -17,7 +17,7 @@ A cross-platform P2P chat application written in Rust. Private messaging, group 
 - **Moments / Discover** — a post feed with photos, likes, comments and recommendations
 - **Accounts & devices** — a local sealed keystore, device approval, multi-profile and autologin
  - **AI assistant** — local, on-device LLM copilot (no network) via `llama.cpp`/GGUF: a built-in assistant page with **persistent conversation history**, an in-chat **`@bot`** question that answers from the conversation's context and posts the reply, and a **model download manager** (resumable, pulls from the Ollama registry) — details in [`apps/bot/README.md`](apps/bot/README.md)
- - **Voice conversation** — fully on-device voice I/O for the AI assistant (no network): tap the mic to talk, and each utterance is segmented by **Silero VAD**, transcribed by **Qwen3-ASR**, answered by the local LLM, and spoken back by **Qwen3-TTS** — all Candle-backed (Metal on Apple Silicon), with the STT/TTS/VAD models downloaded on demand and mock fallbacks when none are loaded
+ - **Voice conversation** — fully on-device voice I/O for the AI assistant (no network): tap the mic to talk, and each utterance is segmented by **Silero VAD**, transcribed by **Qwen3-ASR** (llama.cpp/GGUF — Metal on Apple Silicon, Vulkan on Linux/Windows, CPU on Android), answered by the local LLM, and spoken back by **matcha** (sherpa-onnx) — with the STT/TTS/VAD models downloaded on demand and mock fallbacks when none are loaded
 - **UI** — Slint, light/dark themes, and i18n (English, 中文, 日本語, Español, Français, Русский…)
 - **Storage** — local SQLite database; log file under the user's home directory
 

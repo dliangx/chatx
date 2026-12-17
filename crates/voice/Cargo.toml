@@ -10,7 +10,7 @@ name = "voice"
 
 [features]
 default = []
-stt = ["dep:transcribe-cpp"]
+stt = ["dep:llama-cpp-2", "dep:encoding_rs"]
 tts = ["dep:sherpa-onnx"]
 vad = ["dep:extract-speech"]
 speaker = ["dep:sherpa-onnx"]
@@ -20,6 +20,10 @@ thiserror.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
+
+# Incremental UTF-8 decoding of token pieces (STT): a multi-byte character
+# (e.g. Chinese) can be split across tokens; the decoder reassembles it.
+encoding_rs = { version = "0.8", optional = true }
 
 # VAD — Silero via Candle (tiny, CPU-bound).
 extract-speech = { version = "0.9.1", default-features = false, features = ["candle"], optional = true }
@@ -32,24 +36,22 @@ extract-speech = { version = "0.9.1", default-features = false, features = ["can
 [target.'cfg(not(windows))'.dependencies]
 sherpa-onnx = { version = "2.0.3", optional = true }
 
-# STT — Qwen3-ASR via transcribe.cpp (ggml, GGUF).
-# macOS / iOS: Metal GPU (default feature)
+# STT — Qwen3-ASR via llama.cpp (GGUF: main model + mmproj audio encoder).
+#
+# macOS / iOS: Metal GPU (llama.cpp's CMake enables GGML_METAL on Apple).
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
-transcribe-cpp = { version = "0.6", optional = true }
+llama-cpp-2 = { version = "0.1", optional = true, features = ["mtmd"] }
 
 # Linux: Vulkan GPU
 [target.'cfg(target_os = "linux")'.dependencies]
-transcribe-cpp = { version = "0.6", optional = true, default-features = false, features = ["vulkan"] }
+llama-cpp-2 = { version = "0.1", optional = true, features = ["mtmd", "vulkan"] }
 
-# Windows: sherpa-onnx takes the shared (DLL) prebuilt (static-CRT clash — see
-# above); transcribe-cpp builds libtranscribe + ggml as shared libraries: the
-# agent's llama-cpp-sys-2 (LLM) and transcribe-cpp (STT) each vendor a
-# *different* ggml revision, and linking both static ggml copies yields duplicate
-# symbols (LNK2005: quantize_row_*). Shared keeps them out of the exe's static link.
+# Windows: Vulkan GPU. sherpa-onnx still takes the shared (DLL) prebuilt
+# (static-CRT clash — see above).
 [target.'cfg(windows)'.dependencies]
 sherpa-onnx = { version = "2.0.3", optional = true, default-features = false, features = ["shared"] }
-transcribe-cpp = { version = "0.6", optional = true, default-features = false, features = ["vulkan", "shared"] }
+llama-cpp-2 = { version = "0.1", optional = true, features = ["mtmd", "vulkan"] }
 
-# Android: CPU (openmp)
+# Android: CPU
 [target.'cfg(target_os = "android")'.dependencies]
-transcribe-cpp = { version = "0.6", optional = true, default-features = false, features = ["openmp"] }
+llama-cpp-2 = { version = "0.1", optional = true }

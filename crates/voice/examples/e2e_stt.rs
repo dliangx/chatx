@@ -1,5 +1,5 @@
 //! End-to-end STT test: reads a WAV file, runs it through the voice crate's
-//! QwenStt (transcribe.cpp), and prints the result.
+//! QwenStt (llama.cpp), and prints the result.
 //!
 //! Run: cargo run -p chatx-voice --features stt --example e2e_stt -- <wav-path>
 
@@ -63,7 +63,7 @@ fn main() {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
             let home = std::env::var("HOME").unwrap();
-            std::path::PathBuf::from(home).join(".chatx/default/models/handy-computer--Qwen3-ASR-0.6B-gguf")
+            std::path::PathBuf::from(home).join(".chatx/default/models/ggml-org--Qwen3-ASR-0.6B-GGUF")
         });
 
     let samples = read_wav_16k_mono(wav);

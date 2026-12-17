@@ -12,6 +12,13 @@ members = [
     "apps/nat-probe",
 ]
 
+# Use the vendored llama.cpp source + bindings (latest upstream) for BOTH the
+# agent's LLM backend (chatx-agent) and the STT backend (chatx-voice). One
+# patched source tree = one ggml copy in the binary (no duplicate symbols).
+[patch.crates-io]
+llama-cpp-2 = { path = "vendor/llama-cpp-2" }
+llama-cpp-sys-2 = { path = "vendor/llama-cpp-sys-2" }
+
 [workspace.package]
 version = "0.9.0"
 edition = "2024"

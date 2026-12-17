@@ -16,7 +16,8 @@
 //!   trim its own history to fit a context window, so long chats don't
 //!   silently overflow a local model's `n_ctx`.
 //! * **Voice I/O**: the STT/TTS/VAD *inference* lives in the separate
-//!   `chatx-voice` crate (Candle-backed: Qwen3-ASR, Qwen3-TTS, Silero VAD).
+//!   `chatx-voice` crate (Qwen3-ASR via llama.cpp/GGUF, Qwen3-TTS via
+//!   sherpa-onnx, Silero VAD via Candle).
 //!   This crate keeps the *selected model* placeholders ([`SttModel`] /
 //!   [`TtsVoice`]) so the in-app download manager can register a downloaded
 //!   voice and the `voice` crate / the voice loop can read its directory.

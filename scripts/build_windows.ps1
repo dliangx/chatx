@@ -104,7 +104,7 @@ No Visual Studio instance with C++ Build Tools (VC.Tools.x86.x64) found.
 }
 
 # ── Vulkan SDK linker path (vulkan-1.lib) ─────────────────────────────────────
-# The ggml-vulkan backend (transcribe-cpp STT) links `vulkan-1.lib`, which
+# The ggml-vulkan backend (llama.cpp STT) links `vulkan-1.lib`, which
 # lives in the Vulkan SDK's Lib dir. The LunarG installer sets VULKAN_SDK but
 # does not add its Lib dir to LIB — do that for this build session.
 if ($env:VULKAN_SDK) {
@@ -255,7 +255,8 @@ New-Item -ItemType Directory -Force $OutDir | Out-Null
 Copy-Item $Bin (Join-Path $OutDir "chatx.exe") -Force
 
 # Runtime DLLs — on Windows the voice backends link in shared posture:
-# sherpa-onnx (TTS/speaker) + onnxruntime, and transcribe/ggml* (STT).
+# sherpa-onnx (TTS/speaker) + onnxruntime. (The STT ggml/vulkan libs are
+# statically linked into the exe by llama-cpp-sys-2.)
 # Their build scripts stage the DLLs next to the exe (the cargo profile dir);
 # bundle them so the packaged app runs on machines without the toolchains.
 # (The CUDA runtime DLLs and the MSVC runtime are system prerequisites —

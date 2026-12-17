@@ -59,36 +59,40 @@ signal_url = "http://139.159.201.87:8080"
 "Gemma-3-4B" = "https://registry.ollama.ai/v2/library/gemma3/blobs/sha256:f06e91e18fc74295d0c781bf91622508c75655e2c18ed869d52447ffe1e667e1"
 
 # ── Voice input (speech-to-text) ─────────────────────────────────────────────
-# Qwen3-ASR-0.6B via transcribe.cpp (ggml / GGUF).
-# Metal (macOS/iOS), Vulkan (Linux/Windows), CPU openmp (Android).
+# Qwen3-ASR-0.6B via llama.cpp (the vendored latest source in `vendor/`,
+# patched in through the workspace `[patch.crates-io]`).
+# Metal (macOS/iOS), Vulkan (Linux/Windows), CPU (Android).
 #
-#   Single GGUF file: model.gguf (Qwen3-ASR-0.6B-Q8_0.gguf, 850 MB)
+#   GGUF pair: model.gguf (Qwen3 backbone) + mmproj.gguf (audio encoder)
 #
-#   Repo: https://hf-mirror.com/handy-computer/Qwen3-ASR-0.6B-gguf
+#   Repo: https://hf-mirror.com/ggml-org/Qwen3-ASR-0.6B-GGUF
 
 [stt.desktop.qwen3-asr-06b]
-id = "handy-computer/Qwen3-ASR-0.6B-gguf"
+id = "ggml-org/Qwen3-ASR-0.6B-GGUF"
 
 [stt.desktop.qwen3-asr-06b.files]
-"model.gguf" = "https://hf-mirror.com/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/main/Qwen3-ASR-0.6B-Q8_0.gguf"
+"model.gguf" = "https://hf-mirror.com/ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/main/Qwen3-ASR-0.6B-Q8_0.gguf"
+"mmproj.gguf" = "https://hf-mirror.com/ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/main/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf"
 # Companion voice models, downloaded WITH the ASR (same progress bar) since
 # they serve the same voice loop. Loaded from this dir at runtime.
 "vad/model.onnx" = "https://hf-mirror.com/onnx-community/silero-vad/resolve/ddc9a7e80d6758f6fc795a1e8a04b798eb929d3a/onnx/model.onnx"
 "speaker/campplus.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
 
 [stt.ios.qwen3-asr-06b]
-id = "handy-computer/Qwen3-ASR-0.6B-gguf"
+id = "ggml-org/Qwen3-ASR-0.6B-GGUF"
 
 [stt.ios.qwen3-asr-06b.files]
-"model.gguf" = "https://hf-mirror.com/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/main/Qwen3-ASR-0.6B-Q8_0.gguf"
+"model.gguf" = "https://hf-mirror.com/ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/main/Qwen3-ASR-0.6B-Q8_0.gguf"
+"mmproj.gguf" = "https://hf-mirror.com/ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/main/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf"
 "vad/model.onnx" = "https://hf-mirror.com/onnx-community/silero-vad/resolve/ddc9a7e80d6758f6fc795a1e8a04b798eb929d3a/onnx/model.onnx"
 "speaker/campplus.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
 
 [stt.android.qwen3-asr-06b]
-id = "handy-computer/Qwen3-ASR-0.6B-gguf"
+id = "ggml-org/Qwen3-ASR-0.6B-GGUF"
 
 [stt.android.qwen3-asr-06b.files]
-"model.gguf" = "https://hf-mirror.com/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/main/Qwen3-ASR-0.6B-Q8_0.gguf"
+"model.gguf" = "https://hf-mirror.com/ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/main/Qwen3-ASR-0.6B-Q8_0.gguf"
+"mmproj.gguf" = "https://hf-mirror.com/ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/main/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf"
 "vad/model.onnx" = "https://hf-mirror.com/onnx-community/silero-vad/resolve/ddc9a7e80d6758f6fc795a1e8a04b798eb929d3a/onnx/model.onnx"
 "speaker/campplus.onnx" = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
 

@@ -1,7 +1,7 @@
 //! The live voice assistant loop: mic → VAD (endpointing) → STT → LLM → TTS → speaker.
 //!
-//! Runs on a **dedicated thread** that owns all the (thread-confined, `!Send`)
-//! Candle engines plus the cpal mic/speaker streams. The UI never touches the
+//! Runs on a **dedicated thread** that owns all the (thread-confined) voice
+//! engines plus the cpal mic/speaker streams. The UI never touches the
 //! engines directly — it calls [`start`] / [`stop`]; the loop thread then:
 //!
 //! 1. captures mic frames (driver rate/channels) into a shared buffer;

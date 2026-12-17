@@ -5,14 +5,14 @@
 //!
 //! | Role | Feature | Crate            | Model                                        |
 //! |------|---------|------------------|----------------------------------------------|
-//! | STT  | `stt`   | `sherpa-onnx`    | Qwen3-ASR int8 (ONNX)                        |
+//! | STT  | `stt`   | `llama-cpp-2`    | Qwen3-ASR (GGUF: backbone + mmproj encoder)  |
 //! | TTS  | `tts`   | `sherpa-onnx`    | Matcha (non-autoregressive)                  |
 //! | VAD  | `vad`   | `extract-speech` | Silero VAD (1.2 MB, CPU)                     |
 //!
 //! **Local-first**: all inference runs on-device so speech never leaves the
-//! machine — consistent with chatx's E2E / no-network privacy model. STT and
-//! TTS both run on the sherpa-onnx / ONNX runtime (int8 weights), VAD on a
-//! tiny Candle graph (CPU).
+//! machine — consistent with chatx's E2E / no-network privacy model. STT runs
+//! on the vendored llama.cpp (GGUF weights, same backend as the agent's LLM),
+//! TTS on the sherpa-onnx / ONNX runtime, VAD on a tiny Candle graph (CPU).
 //!
 //! ## Trait design
 //!

@@ -27,7 +27,7 @@ source "$ROOT/.cargo/env-android.sh"
 # target build (scoped by RUSTFLAGS here, not the host dev build).
 export RUSTFLAGS="${RUSTFLAGS:-} -C link-args=-Wl,-z,max-page-size=16384"
 
-# transcribe-cpp-sys's CMake classifies Android as generic UNIX and appends
+# llama-cpp-sys-2's CMake may classify Android as generic UNIX and append
 # `-lpthread` to the link line, but Bionic has no standalone libpthread (pthread
 # is merged into libc.so), so ld.lld aborts with "unable to find library
 # -lpthread". Ship an empty libpthread.a stub and put its dir on the linker
@@ -41,11 +41,10 @@ if [ ! -f "$STUB_LIBS/libpthread.a" ]; then
 fi
 export RUSTFLAGS="${RUSTFLAGS} -C link-arg=-L${STUB_LIBS}"
 
-# llama-cpp-sys-2 and transcribe-cpp-sys each vendor their own ggml snapshot
-# and both export the ggml_backend_* registry symbols; ld.lld aborts on the
-# duplicate definitions ("duplicate symbol: ggml_backend_register"). Apple's
-# ld64 keeps the first definition instead — which is why the iOS/macOS builds
-# link fine — so tell lld to do the same and Android matches Apple behaviour.
+# STT and the LLM now share ONE vendored llama.cpp/ggml (workspace
+# `[patch.crates-io]`), so the old duplicate-ggml-symbol clash is gone; keep
+# --allow-multiple-definition as a safety net (Apple's ld64 keeps the first
+# definition, lld would abort on duplicates).
 export RUSTFLAGS="${RUSTFLAGS} -C link-arg=-Wl,--allow-multiple-definition"
 
 MODE="release"

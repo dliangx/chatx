@@ -1639,12 +1639,13 @@ name = "chatx-voice"
 version = "0.9.0"
 dependencies = [
  "anyhow",
+ "encoding_rs",
  "extract-speech",
+ "llama-cpp-2",
  "serde_json",
  "sherpa-onnx",
  "thiserror 2.0.20",
  "tracing",
- "transcribe-cpp",
 ]
 
 [[package]]
@@ -5937,8 +5938,6 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 [[package]]
 name = "llama-cpp-2"
 version = "0.1.161"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e5249e590eab4a5015ba35cf078a4548b941e841ef8024310c3a10b2edb7179"
 dependencies = [
  "enumflags2",
  "llama-cpp-sys-2",
@@ -5950,8 +5949,6 @@ dependencies = [
 [[package]]
 name = "llama-cpp-sys-2"
 version = "0.1.161"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9bea77fde41bbc15a278891cd5edd2ba07c5260d162614b41080ba1f100b39b"
 dependencies = [
  "bindgen 0.72.1",
  "cc",
@@ -10917,34 +10914,6 @@ dependencies = [
  "tracing-core",
  "tracing-log",
 ]
-
-[[package]]
-name = "transcribe-cpp"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed958c9cb5e615db6d234747d45c02d20dafd7f61a67a89fde9c4cba4523ebba"
-dependencies = [
- "log",
- "thiserror 2.0.20",
- "transcribe-cpp-sys",
- "transcribe-cpp-types",
-]
-
-[[package]]
-name = "transcribe-cpp-sys"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f20aca77f01e07a7080ee850286b03518e65514b7478348287d2c7a7c69473e"
-dependencies = [
- "cmake",
- "serde_json",
-]
-
-[[package]]
-name = "transcribe-cpp-types"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e7f97482b15eaef61f3233de7ddbf6b0fcef437e87df2f714408c4b79112d91"
 
 [[package]]
 name = "transpose"
