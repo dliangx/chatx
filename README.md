@@ -151,43 +151,6 @@ Mini-programs (document viewers, map & location, later games) run in a WebAssemb
   - capability/permission scoping on the core and the native bridge (an allowlist of what a plugin may call)
   - signed plugin distribution via `x/x-m`
 
-## Quick start
-
-### GUI client (macOS)
-
-```sh
-./scripts/build_osx.sh              # debug build
-./scripts/build_osx.sh --release --dmg   # release, produces build/macos/Chatx.app + Chatx.dmg
-```
-
-### Other platforms
-
-```sh
-./scripts/build_linux.sh            # native Linux, or cross from macOS
-./scripts/build_windows.ps1         # on Windows host → build\windows\chatx-x64-release-{cuda,vulkan}-windows.zip
-./scripts/build_android.sh          # Android APK (native shell)
-./scripts/build_ios.sh              # iOS Simulator / device
-```
-
-### Signaling server (optional)
-
-The client can run against the default built-in directory, or a self-hosted one:
-
-```sh
-cargo run -p chatx-signal
-```
-
-## Development
-
-```sh
-cargo build -p chatx                # build the GUI client
-cargo test                          # run tests
-```
-
-- **Toolchain**: Rust; add the target for each platform you build
-- **UI**: the interface is written in Slint's declarative language (one shared source across all platforms)
-- **Data**: keys, logs, the message database and media all live under the user's home directory, separated per profile
-
 ## License
 
-MIT OR Apache-2.0
+GPL-3.0-only — see [LICENSE](LICENSE).
