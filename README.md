@@ -164,7 +164,7 @@ Mini-programs (document viewers, map & location, later games) run in a WebAssemb
 
 ```sh
 ./scripts/build_linux.sh            # native Linux, or cross from macOS
-./scripts/build_windows.ps1         # on Windows host
+./scripts/build_windows.ps1         # on Windows host → build\windows\chatx-x64-release-{cuda,vulkan}-windows.zip
 ./scripts/build_android.sh          # Android APK (native shell)
 ./scripts/build_ios.sh              # iOS Simulator / device
 ```

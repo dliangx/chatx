@@ -31,8 +31,9 @@ extract-speech = { version = "0.9.1", default-features = false, features = ["can
 # TTS — Matcha via sherpa-onnx / ONNX runtime.
 # Windows: the prebuilt *static* libs are compiled with the static CRT (/MT),
 # which collides with Rust's dynamic CRT (/MD) at link time (LNK2005/LNK2038:
-# libcpmt vs msvcprt duplicate symbols). Use the shared (DLL) prebuilt there;
-# every other platform keeps the static prebuilt (no CRT model clash).
+# libcpmt vs msvcprt duplicate symbols — confirmed against the current graph:
+# skia's prebuilt is /MD too, so the whole exe is /MD and sherpa must ship as
+# shared DLLs). Every other platform keeps the static prebuilt (no CRT clash).
 [target.'cfg(not(windows))'.dependencies]
 sherpa-onnx = { version = "2.0.3", optional = true }
 
@@ -46,11 +47,14 @@ llama-cpp-2 = { version = "0.1", optional = true, features = ["mtmd"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 llama-cpp-2 = { version = "0.1", optional = true, features = ["mtmd", "vulkan"] }
 
-# Windows: Vulkan GPU. sherpa-onnx still takes the shared (DLL) prebuilt
-# (static-CRT clash — see above).
+# Windows: CUDA GPU — the Tesla V100s run in TCC mode (data-center driver
+# default), which is invisible to Vulkan; only CUDA sees TCC devices (see
+# crates/agent/Cargo.toml). scripts\build_windows.ps1 additionally produces a
+# Vulkan-posture package via CX_GPU_BACKEND=vulkan (for WDDM-mode GPUs).
+# sherpa-onnx takes the shared (DLL) prebuilt (static-CRT clash — see above).
 [target.'cfg(windows)'.dependencies]
 sherpa-onnx = { version = "2.0.3", optional = true, default-features = false, features = ["shared"] }
-llama-cpp-2 = { version = "0.1", optional = true, features = ["mtmd", "vulkan"] }
+llama-cpp-2 = { version = "0.1", optional = true, features = ["mtmd", "cuda"] }
 
 # Android: CPU. `mtmd` is required on every platform — it gates the
 # `llama_cpp_2::mtmd` module (Qwen3-ASR audio encoder) that stt.rs imports.

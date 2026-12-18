@@ -11,21 +11,38 @@ default = []
 # llama.cpp (C++). Kept off by default so the workspace build stays fast and
 # dependency-light; enable with `--features llama` once a .gguf model is
 # available.
-llama = ["dep:llama-cpp-2"]
+llama = ["dep:llama-cpp-2", "dep:llama-cpp-sys-2"]
 
 [dependencies]
 thiserror.workspace = true
 serde.workspace = true
 encoding_rs = "0.8"
+chatx-core = { workspace = true }
+tracing = { workspace = true }
 
 # Local GGUF backend — feature-gated (see `llama` above).
 llama-cpp-2 = { version = "0.1", optional = true }
+# Direct dep for the ggml backend device enumeration (ggml_backend_dev_*)
+# used by the [gpu] config device selection — the bindings don't re-export
+# it. Resolves to the vendored copy via the workspace [patch.crates-io].
+llama-cpp-sys-2 = { version = "0.1", optional = true }
 
-# Linux / Windows: build llama.cpp with Vulkan when the `llama` feature is on.
-# Vulkan covers NVIDIA (and AMD/Intel) GPUs with no CUDA toolkit (nvcc) at
-# build time; `LlamaModelParams` defaults to `n_gpu_layers = -1`, so all
-# layers land on the GPU automatically once GGML_VULKAN is compiled in.
-# Apple builds use Metal (auto-detected by llama.cpp's own build); Android
-# stays on CPU.
-[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+# Windows: build llama.cpp with CUDA when the `llama` feature is on. The
+# machine's Tesla V100s run in TCC mode (the data-center driver default),
+# which is INVISIBLE to Vulkan — only CUDA sees TCC devices — so the Windows
+# backend uses CUDA. Requires the CUDA toolkit (nvcc) at build time.
+# `LlamaModelParams` defaults to `n_gpu_layers = -1`, so all layers land on
+# the GPU automatically once GGML_CUDA is compiled in.
+#
+# scripts\build_windows.ps1 additionally produces a VULKAN-posture exe from the
+# same source tree: it sets CX_GPU_BACKEND=vulkan for one cargo pass, which the
+# vendored llama-cpp-sys-2 build.rs honours (GGML_VULKAN=ON, GGML_CUDA=OFF,
+# link vulkan-1) — for machines whose GPUs run in WDDM mode.
+[target.'cfg(target_os = "windows")'.dependencies]
+llama-cpp-2 = { version = "0.1", optional = true, features = ["cuda"] }
+
+# Linux: build llama.cpp with Vulkan — covers NVIDIA (and AMD/Intel) GPUs
+# with no CUDA toolkit (nvcc) at build time. Apple builds use Metal
+# (CMake auto-detect); Android stays on CPU.
+[target.'cfg(target_os = "linux")'.dependencies]
 llama-cpp-2 = { version = "0.1", optional = true, features = ["vulkan"] }

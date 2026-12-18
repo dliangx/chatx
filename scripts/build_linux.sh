@@ -29,7 +29,6 @@
 #   CX_ARCH=aarch64 ./scripts/build_linux.sh # Cross arch on a Linux that has the toolchain
 #
 # Set CC / CXX / AR in the environment to force a specific compiler.
-# python -c "with open('scripts/build_linux.sh', 'rb') as f: content = f.read(); open('scripts/build_linux.sh', 'wb').write(content.replace(b'\r\n', b'\n'))"
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -138,6 +137,12 @@ EOF
 fi
 
 # ── rustup target ───────────────────────────────────────────────────────────
+# Non-interactive shells (cron, `wsl -e bash script.sh`) don't load ~/.profile,
+# so ~/.cargo/bin can be missing from PATH even though Rust is installed.
+if ! command -v cargo >/dev/null 2>&1 && [ -f "$HOME/.cargo/env" ]; then
+  # shellcheck disable=SC1091
+  . "$HOME/.cargo/env"
+fi
 command -v cargo >/dev/null || { echo "missing tool: cargo" >&2; exit 1; }
 if ! rustup target list --installed 2>/dev/null | grep -qx "$TARGET"; then
   echo "==> rustup target add $TARGET"

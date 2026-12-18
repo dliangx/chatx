@@ -122,6 +122,83 @@ pub fn model_catalog(platform: &str) -> Vec<ModelEntry> {
     catalog_from_value(&cfg, platform)
 }
 
+/// One GPU device reference from `[gpu] device` in config.toml.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GpuDeviceRef {
+    /// ggml backend device index (enumeration order)
+    Index(usize),
+    /// device-name substring, case-insensitive — ALL matching devices are used
+    Name(String),
+}
+
+/// `[gpu] device` — which GPU(s) the local LLM runs on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GpuDeviceSpec {
+    /// the GPU-type device with the most free memory
+    Auto,
+    /// explicit list of device references
+    Refs(Vec<GpuDeviceRef>),
+}
+
+/// `[gpu] split_mode` — how the model is split across multiple devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuSplitMode {
+    /// single-GPU mode (llama.cpp keeps one device)
+    None,
+    /// split layers + KV cache across devices
+    Layer,
+    /// tensor parallelism (row-split) across devices
+    Row,
+    /// tensor parallelism across devices
+    Tensor,
+}
+
+/// `[gpu] device` from the effective config. Default: [`GpuDeviceSpec::Auto`].
+pub fn gpu_device() -> GpuDeviceSpec {
+    let cfg = load();
+    let Some(v) = cfg.get("gpu").and_then(|g| g.get("device")) else {
+        return GpuDeviceSpec::Auto;
+    };
+    match v {
+        Value::String(s) if s.eq_ignore_ascii_case("auto") => GpuDeviceSpec::Auto,
+        Value::String(s) => GpuDeviceSpec::Refs(vec![GpuDeviceRef::Name(s.clone())]),
+        Value::Integer(n) if *n >= 0 => GpuDeviceSpec::Refs(vec![GpuDeviceRef::Index(*n as usize)]),
+        Value::Array(items) => {
+            let refs: Vec<GpuDeviceRef> = items.iter().filter_map(parse_gpu_ref).collect();
+            if refs.is_empty() {
+                GpuDeviceSpec::Auto
+            } else {
+                GpuDeviceSpec::Refs(refs)
+            }
+        }
+        _ => GpuDeviceSpec::Auto,
+    }
+}
+
+fn parse_gpu_ref(v: &Value) -> Option<GpuDeviceRef> {
+    match v {
+        Value::Integer(n) if *n >= 0 => Some(GpuDeviceRef::Index(*n as usize)),
+        Value::String(s) if !s.eq_ignore_ascii_case("auto") => Some(GpuDeviceRef::Name(s.clone())),
+        _ => None,
+    }
+}
+
+/// `[gpu] split_mode` from the effective config. Default: [`GpuSplitMode::None`].
+pub fn gpu_split_mode() -> GpuSplitMode {
+    let cfg = load();
+    let s = cfg
+        .get("gpu")
+        .and_then(|g| g.get("split_mode"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("none");
+    match s.trim().to_ascii_lowercase().as_str() {
+        "layer" => GpuSplitMode::Layer,
+        "row" => GpuSplitMode::Row,
+        "tensor" => GpuSplitMode::Tensor,
+        _ => GpuSplitMode::None,
+    }
+}
+
 /// One file belonging to a voice model (STT or TTS).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoiceFile {

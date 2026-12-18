@@ -3,24 +3,48 @@
 # Runs on a Windows host under Windows PowerShell 5.1+ or PowerShell 7.
 # Target: x86_64-pc-windows-msvc (auto-detects VS C++ Build Tools via vswhere)
 #
-# Produces:  build\windows\chatx-x64-<mode>-windows.zip
-#            containing  chatx.exe (GUI app with embedded icon, double-click to launch)
+# Produces TWO release packages (release mode), differing only in the compiled-in
+# ggml GPU backend (the CX_GPU_BACKEND env var, consumed by the vendored
+# llama-cpp-sys-2 build.rs — see scripts\build_windows.ps1 and vendor/.../
+# build.rs):
+#   build\windows\chatx-x64-release-cuda-windows.zip
+#   build\windows\chatx-x64-release-vulkan-windows.zip
+# Each contains chatx.exe + the runtime DLLs it imports (sherpa-onnx /
+# onnxruntime). llama.cpp, sqlite3 and skia link statically into the exe;
+# sherpa-onnx ships as shared DLLs on Windows because its static prebuilt uses
+# the /MT CRT, which cannot mix with the /MD exe (see crates/voice/Cargo.toml).
+#
+#   cuda   backend — GGML_CUDA. The ONLY backend that sees TCC-mode Tesla cards
+#                    (the data-center driver default). Needs nvcc on PATH.
+#   vulkan backend — GGML_VULKAN (GGML_CUDA off). Needs the Vulkan SDK
+#                    (VULKAN_SDK). The exe imports vulkan-1.dll and runs on
+#                    WDDM-mode GPUs; on a TCC-only box Vulkan sees no device and
+#                    the LLM falls back to CPU.
+# Both backends honour the app's [gpu] config (crates/core/config.toml):
+# device = "auto" (default) picks the single GPU with the most free memory;
+# a device list + split_mode spreads the model across cards.
 #
 # Usage:
-#   .\scripts\build_windows.ps1                    # Release (default)
-#   .\scripts\build_windows.ps1 -Dev               # Debug build (fast iteration)
-#   .\scripts\build_windows.ps1 -Clean             # wipe the target dir first
+#   .\scripts\build_windows.ps1                    # Release (default): cuda + vulkan
+#   .\scripts\build_windows.ps1 -Backend cuda       # only the CUDA variant
+#   .\scripts\build_windows.ps1 -Backend vulkan     # only the Vulkan variant
+#   .\scripts\build_windows.ps1 -Dev                # Debug build (fast iteration)
+#   .\scripts\build_windows.ps1 -Clean              # wipe the target dir first
 #
 # Pre-reqs:
 #   rust, rustup, and VS C++ Build Tools (auto-detected via vswhere)
 #   Windows 10+ ships Compress-Archive, so no extra zip tool is needed.
 #   Icon is embedded at compile time via winres (app-icon.ico).
+#   CUDA toolkit (nvcc) on PATH — the cuda variant (and the default posture).
+#   Vulkan SDK (VULKAN_SDK set) — only for the vulkan variant.
 
 [CmdletBinding()]
 param(
     [switch]$Release,
     [switch]$Dev,
     [switch]$Clean,
+    [ValidateSet("both", "cuda", "vulkan")]
+    [string]$Backend = "both",
     [string]$Target = "x86_64-pc-windows-msvc"
 )
 
@@ -103,16 +127,53 @@ No Visual Studio instance with C++ Build Tools (VC.Tools.x86.x64) found.
     }
 }
 
-# ── Vulkan SDK linker path (vulkan-1.lib) ─────────────────────────────────────
-# The ggml-vulkan backend (llama.cpp STT) links `vulkan-1.lib`, which
-# lives in the Vulkan SDK's Lib dir. The LunarG installer sets VULKAN_SDK but
-# does not add its Lib dir to LIB — do that for this build session.
+# ── Vulkan SDK linker path ─────────────────────────────────────────────────────
+# The vulkan variant links vulkan-1.lib; the vendored build.rs already adds
+# VULKAN_SDK\Lib via rustc-link-search when CX_GPU_BACKEND=vulkan, and putting
+# it on LIB too is belt-and-suspenders (harmless no-op for the cuda variant).
 if ($env:VULKAN_SDK) {
     $VkLib = Join-Path $env:VULKAN_SDK "Lib"
     if ((Test-Path $VkLib) -and (@($env:LIB -split ';') -notcontains $VkLib)) {
         $env:LIB = if ($env:LIB) { "$env:LIB;$VkLib" } else { $VkLib }
         Say "LIB += $VkLib (Vulkan SDK)"
     }
+}
+
+# ── static CRT (/MT) everywhere — opt-in via CX_STATIC_CRT=1 ─────────────────
+# An all-static-CRT build would yield ONE executable with no DLLs and no VC++
+# redist dependency — but it requires a /MT skia, and rust-skia publishes no
+# static-CRT Windows prebuilt (source-build fallback needs googlesource). The
+# default Windows build therefore stays /MD and ships the sherpa DLLs. Set
+# CX_STATIC_CRT=1 to force the static CRT across the board:
+#   _CL_ = /MT            — cl.exe appends it to EVERY compile (cc-rs-built C:
+#                           libsqlite3-sys's bundled sqlite3.c, ring, …)
+#   +crt-static (RUSTFLAGS) — Rust std links the static CRT to match
+#   LLAMA_STATIC_CRT = 1  — the vendored llama-cpp-sys-2 passes /MT to its
+#                           CMake build as well
+if ($env:CX_STATIC_CRT -eq "1") {
+    $env:_CL_ = "/MT"
+    $Tu = ($Target -replace '[^A-Za-z0-9]', '_').ToUpper()
+    $RustflagsVar = "CARGO_TARGET_${Tu}_RUSTFLAGS"
+    $Cur = [Environment]::GetEnvironmentVariable($RustflagsVar)
+    if (-not $Cur) { $Cur = "" }
+    if ($Cur -notmatch "crt-static") {
+        Set-Item -Path "env:$RustflagsVar" -Value $(if ($Cur) { "$Cur -C target-feature=+crt-static" } else { "-C target-feature=+crt-static" })
+    }
+    $env:LLAMA_STATIC_CRT = "1"
+    Say "static CRT: _CL_=/MT, $RustflagsVar=+crt-static, LLAMA_STATIC_CRT=1"
+}
+
+# ── CMake generator: Ninja ────────────────────────────────────────────────────
+# The vendored llama-cpp-sys-2 builds llama.cpp through cmake-rs, which defaults
+# to the Visual Studio generator on Windows. Its MSBuild custom-build steps run
+# through generated cmd batch scripts, and under heavy parallelism that batch
+# machinery breaks with "系统找不到指定的批处理标签 - VCEnd" / MSB8066 cascades
+# (observed at the default all-cores parallelism). Ninja (shipped with VS, found
+# on PATH via vcvars) builds the same sources without the batch layer. Override
+# by setting CMAKE_GENERATOR in the environment before running this script.
+if (-not $env:CMAKE_GENERATOR) {
+    $env:CMAKE_GENERATOR = "Ninja"
+    Say "CMAKE_GENERATOR = Ninja (MSBuild batch layer avoids VCEnd failures)"
 }
 
 # ── clean (optional) ───────────────────────────────────────────────────────────
@@ -149,9 +210,9 @@ if (Test-Path $CfgPath) {
     if ($CfgMatch -and $CfgMatch.Matches.Count -gt 0) { $SherpaDir = $CfgMatch.Matches[0].Groups[1].Value }
 }
 if (-not $SherpaDir) { $SherpaDir = Join-Path $HOME "Downloads" }
-# Windows voice builds link sherpa-onnx in *shared* posture (crates/voice/Cargo.toml:
-# the static prebuilt uses the static CRT /MT and clashes with Rust's /MD at link
-# time), so the shared archive is the one that must be present.
+# Windows voice builds link sherpa-onnx in *shared* posture (crates/voice/
+# Cargo.toml: the static prebuilt uses the /MT CRT and clashes with the /MD
+# exe), so the shared archive is the one that must be present.
 $SherpaName = "sherpa-onnx-v$SherpaVer-win-x64-shared-MT-Release-lib.tar.bz2"
 $SherpaUrl  = "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/v$SherpaVer/$SherpaName"
 $SherpaPath = Join-Path $SherpaDir $SherpaName
@@ -216,24 +277,82 @@ if (Test-Path $SherpaPath) {
     Ok ("{0}  ({1} MB)" -f $SherpaPath, [math]::Round((Get-Item $SherpaPath).Length / 1MB, 1))
 }
 
-# ── cargo build ────────────────────────────────────────────────────────────────
-if ($Release) {
-    Say "cargo build -p chatx --target $Target --release"
-    cargo build -p chatx --target $Target --release
-}
-else {
-    Say "cargo build -p chatx --target $Target (debug)"
-    cargo build -p chatx --target $Target
-}
-if ($LASTEXITCODE -ne 0) { Err "cargo build failed (exit $LASTEXITCODE)" }
+# ── GPU-backend variants to produce ─────────────────────────────────────────────
+# "cuda"   — GGML_CUDA compiled in; the ONLY backend that sees TCC-mode Tesla
+#            cards. Needs the CUDA toolkit (nvcc) — a pre-req of this script.
+# "vulkan" — GGML_VULKAN compiled in, GGML_CUDA off; needs the Vulkan SDK
+#            (VULKAN_SDK). The exe imports vulkan-1.dll and runs on WDDM-mode
+#            GPUs; on a TCC-only box Vulkan sees no device (LLM falls back to
+#            CPU), so this is the build for WDDM-mode deployments.
+# Both exes honour the app's [gpu] config the same way: device = "auto"
+# (default) → the single GPU with the most free memory; a device list +
+# split_mode spreads the model across cards (crates/core/config.toml).
+$Variants = if ($Backend -eq "both") { @("cuda", "vulkan") } else { @($Backend.ToLowerInvariant()) }
 
-$Bin = Join-Path $Root "target\$Target\$Mode\chatx.exe"
-if (-not (Test-Path $Bin)) { Err "binary not found: $Bin" }
-Ok "built:  $Bin  ($([math]::Round((Get-Item $Bin).Length / 1MB,1)) MB)"
+Write-Host ""
+Write-Host ("──── chatx Windows build  (target = {0}, {1}, variants = {2}) ────" -f $Target, $Mode, ($Variants -join "+"))
+
+# ── helper: Vulkan SDK sanity (vulkan variant only) ───────────────────────────
+function Assert-VulkanSdk {
+    $sdk = $env:VULKAN_SDK
+    if (-not $sdk -or -not (Test-Path $sdk)) {
+        Err @"
+The Vulkan variant requires the Vulkan SDK (VULKAN_SDK env var not set).
+Install it from https://vulkan.lunarg.com/sdk/home — the installer sets
+VULKAN_SDK automatically. (Or build only the CUDA variant: -Backend cuda)
+"@
+    }
+    if (-not (Test-Path (Join-Path $sdk "Lib\vulkan-1.lib"))) {
+        Err "VULKAN_SDK is set ($sdk) but Lib\vulkan-1.lib is missing — broken SDK installation?"
+    }
+    Ok "Vulkan SDK: $sdk"
+}
+
+# ── helper: transitive closure of non-system DLL imports of an exe ─────────────
+function Get-ShipableImports([string]$file, [string]$binDir) {
+    foreach ($l in (& dumpbin /dependents $file 2>$null)) {
+        if ($l -match '^\s*([A-Za-z0-9_\-\.]+\.dll)\s*$') {
+            $n = $Matches[1]
+            # Ship it when the build staged it next to the exe (the sherpa
+            # archive's DLLs). Real Windows system DLLs (kernel32, …) are
+            # imported too but never staged there — and a third-party DLL
+            # that merely happens to live in System32 on THIS machine
+            # (onnxruntime.dll, installed by other software) must still
+            # ship, so presence in System32 is NOT the filter.
+            if ((Test-Path (Join-Path $binDir $n)) -and ($n -ne "chatx.dll")) { $n }
+        }
+    }
+}
+
+# ── helper: verify the exe actually imports the intended GPU backend ───────────
+# Guards against a stale CMake cache leaking the other backend into the exe
+# (the cuda exe must import cudart64_*.dll; the vulkan exe must import
+# vulkan-1.dll and NOTHING cuda).
+function Test-VariantImports([string]$exe, [string]$variant) {
+    if (-not (CmdOnPath "dumpbin")) {
+        Write-Host "   (dumpbin unavailable — skipping the import-table check)" -ForegroundColor Yellow
+        return
+    }
+    $dlls = @()
+    foreach ($l in (& dumpbin /dependents $exe 2>$null)) {
+        if ($l -match '^\s*([A-Za-z0-9_\-\.]+\.dll)\s*$') { $dlls += $Matches[1] }
+    }
+    $hasCudart = @($dlls | Where-Object { $_ -match '^cudart' }).Count -gt 0
+    $hasVulkan = $dlls -contains "vulkan-1.dll"
+    if ($variant -eq "vulkan") {
+        if (-not $hasVulkan) { Err "the vulkan-variant exe does not import vulkan-1.dll — stale CMake cache? Re-run with -Clean." }
+        if ($hasCudart) { Err "the vulkan-variant exe imports cudart* — CUDA leaked into the Vulkan build. Re-run with -Clean." }
+        Ok "import table: vulkan-1.dll (Vulkan backend confirmed)"
+    }
+    else {
+        if (-not $hasCudart) { Err "the cuda-variant exe does not import cudart* — stale CMake cache? Re-run with -Clean." }
+        Ok "import table: cudart* (CUDA backend confirmed)"
+    }
+}
 
 # ── X mini-app artifacts (x-t/) ─────────────────────────────────────────────────
-# Built via scripts/build_x.ps1 (wasm32-wasip1); placed next to chatx.exe so the
-# X extension page works after extraction.
+# Built via scripts/build_x.ps1 (wasm32-wasip1); backend-independent — built
+# once, shared by every variant package.
 $XBuild = Join-Path $Root "scripts\build_x.ps1"
 if (Test-Path $XBuild) {
     Say "building X mini-app (x-t/)"
@@ -243,54 +362,106 @@ if (Test-Path $XBuild) {
     Write-Host "   (build_x.ps1 not found — relying on a prebuilt x-t/)" -ForegroundColor Yellow
 }
 
-# ── package ────────────────────────────────────────────────────────────────────
 # Kill any running chatx.exe so we can overwrite the packaged copy.
 Get-Process chatx -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 500
 
-Say "packaging -> $OutDir"
+Say "output dir -> $OutDir"
+# Start from an empty output dir: stale artifacts from earlier build postures
+# (DLLs an older script bundled, old zips) must not linger next to the new ones.
+if (Test-Path $OutDir) { Remove-Item -Recurse -Force $OutDir }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 
-# Overwrite in place (avoids "directory in use" errors when the folder is open in Explorer).
-Copy-Item $Bin (Join-Path $OutDir "chatx.exe") -Force
+# ── build + package, one pass per GPU-backend variant ──────────────────────────
+# CX_GPU_BACKEND (consumed by the vendored llama-cpp-sys-2 build.rs) flips the
+# compiled-in ggml backend between the cargo passes; the CMake cache flips with
+# it (the build.rs forces a reconfigure while the override is set).
+foreach ($Variant in $Variants) {
+    Write-Host ""
+    Write-Host ("──── chatx {0} variant  ({1}) ────" -f $Variant, $Mode)
 
-# Runtime DLLs — on Windows the voice backends link in shared posture:
-# sherpa-onnx (TTS/speaker) + onnxruntime. (The STT ggml/vulkan libs are
-# statically linked into the exe by llama-cpp-sys-2.)
-# Their build scripts stage the DLLs next to the exe (the cargo profile dir);
-# bundle them so the packaged app runs on machines without the toolchains.
-# (The MSVC runtime is a system prerequisite — it comes from the VC++ redist,
-#  not from this build. The ggml/vulkan STT+LLM libs are statically linked.)
-$BinDir = Split-Path $Bin
-# Exclude chatx.dll — that's the app's own cdylib artifact, not a runtime dep.
-$RuntimeDlls = @(Get-ChildItem $BinDir -Filter *.dll -File -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -ne "chatx.dll" })
-if ($RuntimeDlls.Count -gt 0) {
-    foreach ($dll in $RuntimeDlls) {
-        Copy-Item $dll.FullName (Join-Path $OutDir $dll.Name) -Force
+    if ($Variant -eq "vulkan") { Assert-VulkanSdk }
+
+    $env:CX_GPU_BACKEND = $Variant
+    Say "CX_GPU_BACKEND=$Variant"
+    if ($Release) {
+        Say "cargo build -p chatx --target $Target --release"
+        cargo build -p chatx --target $Target --release
     }
-    Ok "bundled $($RuntimeDlls.Count) runtime DLL(s): $(($RuntimeDlls | ForEach-Object { $_.Name }) -join ', ')"
-} else {
-    Write-Host "   (no runtime DLLs next to the exe — nothing to bundle)" -ForegroundColor Yellow
-}
+    else {
+        Say "cargo build -p chatx --target $Target (debug)"
+        cargo build -p chatx --target $Target
+    }
+    if ($LASTEXITCODE -ne 0) { Err "cargo build failed (exit $LASTEXITCODE) for the $Variant variant" }
 
-$XDir = Join-Path $Root "x-t"
-if (Test-Path $XDir) {
-    Remove-Item -Recurse -Force (Join-Path $OutDir "x-t") -ErrorAction SilentlyContinue
-    Copy-Item -Recurse -Force $XDir (Join-Path $OutDir "x-t")
-    Ok "bundled x-t/ into the package"
-} else {
-    Write-Host "   (x-t/x.hello artifact absent — X extension page will report missing wasm)" -ForegroundColor Yellow
-}
+    $Bin = Join-Path $Root "target\$Target\$Mode\chatx.exe"
+    if (-not (Test-Path $Bin)) { Err "binary not found: $Bin" }
+    Ok "built:  $Bin  ($([math]::Round((Get-Item $Bin).Length / 1MB,1)) MB)"
 
-$Zip = Join-Path $OutDir ("chatx-x64-{0}-windows.zip" -f $Mode)
-$zipEntries = @( (Join-Path $OutDir "chatx.exe") )
-foreach ($dll in $RuntimeDlls) { $zipEntries += (Join-Path $OutDir $dll.Name) }
-if (Test-Path (Join-Path $OutDir "x-t")) { $zipEntries += (Join-Path $OutDir "x-t") }
-Compress-Archive -Path $zipEntries -DestinationPath $Zip -Force
-Ok "zip:  $Zip  ($([math]::Round((Get-Item $Zip).Length / 1KB,0)) KB)"
+    Test-VariantImports $Bin $Variant
+
+    # ── stage this variant's package contents ──
+    $Stage = Join-Path $OutDir ("stage-{0}" -f $Variant)
+    if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
+    New-Item -ItemType Directory -Force $Stage | Out-Null
+
+    # Overwrite in place (avoids "directory in use" errors when the folder is open in Explorer).
+    Copy-Item $Bin (Join-Path $Stage "chatx.exe") -Force
+
+    # Runtime DLLs — on Windows the voice backends link in shared posture:
+    # sherpa-onnx (TTS/speaker) + onnxruntime. (The ggml/vulkan STT+LLM libs are
+    # statically linked into the exe by llama-cpp-sys-2.) Bundle the TRANSITIVE
+    # closure of non-system DLL imports: the exe imports sherpa-onnx-c-api.dll,
+    # which itself imports onnxruntime.dll — checking only the exe's imports would
+    # miss it. Stale DLLs from earlier build postures lingering in the cargo
+    # profile dir are ignored (nothing imports them). (chatx.dll is the app's own
+    # cdylib artifact, not a runtime dep.)
+    $BinDir = Split-Path $Bin
+    $ShipDlls = @()
+    if (CmdOnPath "dumpbin") {
+        $seen = @{}
+        $queue = New-Object System.Collections.Queue
+        foreach ($n in (Get-ShipableImports (Join-Path $BinDir "chatx.exe") $BinDir | Select-Object -Unique)) {
+            if (-not $seen.ContainsKey($n)) { $seen[$n] = $true; $queue.Enqueue($n); $ShipDlls += $n }
+        }
+        while ($queue.Count -gt 0) {
+            $cur = $queue.Dequeue()
+            foreach ($n in (Get-ShipableImports (Join-Path $BinDir $cur) $BinDir | Select-Object -Unique)) {
+                if (-not $seen.ContainsKey($n)) { $seen[$n] = $true; $queue.Enqueue($n); $ShipDlls += $n }
+            }
+        }
+    } else {
+        # No dumpbin — fall back to shipping every non-chatx DLL next to the exe.
+        $ShipDlls = @(Get-ChildItem $BinDir -Filter *.dll -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -ne "chatx.dll" } | ForEach-Object { $_.Name })
+    }
+    foreach ($n in $ShipDlls) {
+        Copy-Item (Join-Path $BinDir $n) (Join-Path $Stage $n) -Force
+    }
+    if ($ShipDlls.Count -gt 0) {
+        Ok "bundled $($ShipDlls.Count) runtime DLL(s): $($ShipDlls -join ', ')"
+    } else {
+        Write-Host "   (no runtime DLLs needed next to the exe)" -ForegroundColor Yellow
+    }
+
+    $XDir = Join-Path $Root "x-t"
+    if (Test-Path $XDir) {
+        Copy-Item -Recurse -Force $XDir (Join-Path $Stage "x-t")
+        Ok "bundled x-t/ into the package"
+    } else {
+        Write-Host "   (x-t/x.hello artifact absent — X extension page will report missing wasm)" -ForegroundColor Yellow
+    }
+
+    $Zip = Join-Path $OutDir ("chatx-x64-{0}-{1}-windows.zip" -f $Mode, $Variant)
+    $zipEntries = @( (Join-Path $Stage "chatx.exe") )
+    foreach ($n in $ShipDlls) { $zipEntries += (Join-Path $Stage $n) }
+    if (Test-Path (Join-Path $Stage "x-t")) { $zipEntries += (Join-Path $Stage "x-t") }
+    Compress-Archive -Path $zipEntries -DestinationPath $Zip -Force
+    Ok "zip:  $Zip  ($([math]::Round((Get-Item $Zip).Length / 1KB,0)) KB)"
+}
 
 Write-Host ""
 Write-Host "──── done ────"
 Write-Host ""
-Write-Host "OK.  Extract the zip, double-click  chatx.exe  to launch." -ForegroundColor Green
+Write-Host ("OK.  {0} package(s) in {1}: {2}" -f $Variants.Count, $OutDir, (($Variants | ForEach-Object { "chatx-x64-$Mode-$_-windows.zip" }) -join ", ")) -ForegroundColor Green
+Write-Host "Extract a zip, double-click  chatx.exe  to launch." -ForegroundColor Green

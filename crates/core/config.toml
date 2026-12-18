@@ -9,6 +9,29 @@
 # Default signal (directory) server.
 signal_url = "http://139.159.201.87:8080"
 
+# ── GPU selection for the local LLM ──────────────────────────────────────────
+# `device` picks which GPU(s) the model runs on:
+#   "auto" (default)  — the GPU-type device with the most free memory
+#   <integer>          — ggml backend device index (see the app log line
+#                        "using device …" for the enumeration)
+#   "<string>"         — device-name substring, case-insensitive; ALL matching
+#                        devices are used (e.g. "Tesla V100" on a 3×V100 box)
+#   [<int|string>, …] — explicit list of indices and/or name substrings
+#
+# `split_mode` only matters when more than one device is selected:
+#   "none" (default)   — single-GPU mode: llama.cpp keeps ONE device (the first
+#                        of the resolved list). Fine for models that fit a card.
+#   "layer"            — split layers + KV cache across devices (capacity only)
+#   "row" / "tensor"   — tensor parallelism across devices (capacity + speedup;
+#                        wants fast interconnect, e.g. NVLink)
+#
+# Note: a display GPU (e.g. a small Radeon driving the monitor) is usually
+# enumerated FIRST — that is what `device = "auto"` works around: it picks by
+# free memory, not enumeration order.
+[gpu]
+device = "auto"
+split_mode = "none"
+
 # Built-in AI-assistant model catalog, split by platform.
 #
 # Shape: `[models.<platform>]` is a nested table mapping
@@ -61,7 +84,8 @@ signal_url = "http://139.159.201.87:8080"
 # ── Voice input (speech-to-text) ─────────────────────────────────────────────
 # Qwen3-ASR-0.6B via llama.cpp (the vendored latest source in `vendor/`,
 # patched in through the workspace `[patch.crates-io]`).
-# Metal (macOS/iOS), Vulkan (Linux/Windows), CPU (Android).
+# Metal (macOS/iOS), CUDA (Windows default — TCC-mode cards are invisible to
+# Vulkan; the vulkan-variant build swaps it for Vulkan), CPU (Android).
 #
 #   GGUF pair: model.gguf (Qwen3 backbone) + mmproj.gguf (audio encoder)
 #

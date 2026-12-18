@@ -21,15 +21,15 @@
 
 use std::path::Path;
 
+use chatx_core::config::{gpu_device, gpu_split_mode, GpuDeviceRef, GpuDeviceSpec, GpuSplitMode};
 use crate::conversation::Conversation;
 use crate::{Error, Llm, Result};
-
 use llama_cpp_2::context::params::LlamaContextParams;
 // Aliased so our own public `LlamaBackend` struct doesn't shadow the
 // runtime type it must hold (a same-named field would become self-referential).
 use llama_cpp_2::llama_backend::LlamaBackend as LlamaRuntime;
 use llama_cpp_2::llama_batch::LlamaBatch;
-use llama_cpp_2::model::params::LlamaModelParams;
+use llama_cpp_2::model::params::{LlamaModelParams, LlamaSplitMode};
 use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 
@@ -56,12 +56,11 @@ impl LlamaBackend {
         let n_ctx = n_ctx.max(512);
 
         let backend = LlamaRuntime::init().map_err(|e| Error::Model(e.to_string()))?;
-        let model = LlamaModel::load_from_file(
-            &backend,
-            path.as_ref(),
-            &LlamaModelParams::default(),
-        )
-        .map_err(|e| Error::Model(format!("load model: {e}")))?;
+        // [gpu] config: device selection + split mode. Resolution needs the
+        // ggml backend enumeration, which is available once the runtime is up.
+        let params = model_params_from_config();
+        let model = LlamaModel::load_from_file(&backend, path.as_ref(), &params)
+            .map_err(|e| Error::Model(format!("load model: {e}")))?;
 
         // Fetch the model's own chat template once; the prompt for every
         // completion is rendered through it (see `complete`).
@@ -303,4 +302,135 @@ impl Llm for LlamaBackend {
     ) -> Result<String> {
         self.complete(conversation, on_token)
     }
+}
+
+// ── [gpu] config: device selection ───────────────────────────────────────────
+
+/// Build the model params from the `[gpu]` config section: device selection
+/// (`device`) + multi-device split mode (`split_mode`). Falls back to
+/// llama.cpp's own default selection (main_gpu=0) whenever resolution yields
+/// nothing — the app must never fail to start over a GPU choice.
+fn model_params_from_config() -> LlamaModelParams {
+    let split = gpu_split_mode();
+    let make_params = || {
+        LlamaModelParams::default().with_split_mode(match split {
+            GpuSplitMode::None => LlamaSplitMode::None,
+            GpuSplitMode::Layer => LlamaSplitMode::Layer,
+            GpuSplitMode::Row => LlamaSplitMode::Row,
+            GpuSplitMode::Tensor => LlamaSplitMode::Tensor,
+        })
+    };
+    let mut params = make_params();
+    let idxs = match gpu_device() {
+        GpuDeviceSpec::Auto => best_gpu_index().map(|i| vec![i]).unwrap_or_default(),
+        GpuDeviceSpec::Refs(refs) => resolve_gpu_refs(&refs),
+    };
+    if idxs.len() > 1 && split == GpuSplitMode::None {
+        tracing::warn!(
+            "[gpu] {} devices selected but split_mode = \"none\" — llama.cpp keeps \
+             only the first; set [gpu] split_mode = \"layer\"/\"row\"/\"tensor\" to \
+             spread the model across all of them",
+            idxs.len()
+        );
+    }
+    if !idxs.is_empty() {
+        // `with_devices` consumes `params`; on error rebuild the base params.
+        params = match params.with_devices(&idxs) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(
+                    "[gpu] device selection failed ({e}) — using llama.cpp's default selection"
+                );
+                make_params()
+            }
+        };
+    }
+    params
+}
+
+/// One ggml backend device as seen by the enumeration.
+struct GgmlDevice {
+    index: usize,
+    name: String,
+    dev_type: i32,
+    free: u64,
+    total: u64,
+}
+
+/// Enumerate the registered ggml backend devices. Empty when nothing is
+/// registered (callers then fall back to llama.cpp's default selection).
+fn ggml_devices() -> Vec<GgmlDevice> {
+    let n = unsafe { llama_cpp_sys_2::ggml_backend_dev_count() };
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let dev = unsafe { llama_cpp_sys_2::ggml_backend_dev_get(i) };
+        if dev.is_null() {
+            continue;
+        }
+        let dev_type = unsafe { llama_cpp_sys_2::ggml_backend_dev_type(dev) };
+        let mut props: llama_cpp_sys_2::ggml_backend_dev_props = unsafe { std::mem::zeroed() };
+        unsafe { llama_cpp_sys_2::ggml_backend_dev_get_props(dev, &mut props) };
+        let name =
+            unsafe { std::ffi::CStr::from_ptr(llama_cpp_sys_2::ggml_backend_dev_name(dev)) }
+                .to_string_lossy()
+                .into_owned();
+        out.push(GgmlDevice {
+            index: i,
+            name,
+            dev_type,
+            free: props.memory_free as u64,
+            total: props.memory_total as u64,
+        });
+    }
+    out
+}
+
+/// The GPU-type device with the most free memory (tie-break: most total).
+/// This is what makes `device = "auto"` pick the Tesla V100s over a small
+/// display GPU that happens to enumerate first.
+fn best_gpu_index() -> Option<usize> {
+    ggml_devices()
+        .into_iter()
+        .filter(|d| d.dev_type == llama_cpp_sys_2::GGML_BACKEND_DEVICE_TYPE_GPU)
+        .max_by_key(|d| (d.free, d.total))
+        .map(|d| d.index)
+}
+
+/// Resolve `[gpu] device` references to ggml backend device indices:
+/// an index is used as-is (when in range); a name substring selects EVERY
+/// device whose name contains it (case-insensitive). Unresolvable entries
+/// are warned about and skipped.
+fn resolve_gpu_refs(refs: &[GpuDeviceRef]) -> Vec<usize> {
+    let devs = ggml_devices();
+    let mut idxs: Vec<usize> = Vec::new();
+    for r in refs {
+        match r {
+            GpuDeviceRef::Index(n) => {
+                if *n < devs.len() {
+                    idxs.push(*n);
+                } else {
+                    tracing::warn!(
+                        "[gpu] device index {n} out of range ({} registered) — ignored",
+                        devs.len()
+                    );
+                }
+            }
+            GpuDeviceRef::Name(s) => {
+                let needle = s.to_lowercase();
+                let mut hits = 0;
+                for d in &devs {
+                    if d.name.to_lowercase().contains(&needle) {
+                        idxs.push(d.index);
+                        hits += 1;
+                    }
+                }
+                if hits == 0 {
+                    tracing::warn!("[gpu] no registered device name contains \"{s}\" — ignored");
+                }
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    idxs.retain(|i| seen.insert(*i));
+    idxs
 }

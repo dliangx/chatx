@@ -469,8 +469,69 @@ fn is_hidden(e: &DirEntry) -> bool {
         .unwrap_or_default()
 }
 
+/// chatx: does the existing CMake cache hold a different GPU-backend posture
+/// than the one this build wants?
+///
+/// cmake-rs skips the configure step when `<out_dir>/build/CMakeCache.txt`
+/// exists (and the build script asks for `always_configure(false)`), so a
+/// stale cache would silently keep the previous posture — e.g. a plain
+/// `cargo build` right after `build_windows.ps1` (which ends on the vulkan
+/// variant) would produce a Vulkan binary instead of the feature-driven CUDA
+/// default. Comparing the two cached backend flags against the wanted ones
+/// lets the build script force a reconfigure exactly when needed, and keep
+/// cmake-rs' fast path (skip configure) when the cache already matches.
+fn cache_posture_differs(out_dir: &Path, want_cuda: bool, want_vulkan: bool) -> bool {
+    let cache = out_dir.join("build").join("CMakeCache.txt");
+    let Ok(text) = std::fs::read_to_string(&cache) else {
+        return false; // no cache yet — cmake-rs configures from scratch anyway
+    };
+    let mut cached_cuda: Option<bool> = None;
+    let mut cached_vulkan: Option<bool> = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("GGML_CUDA:BOOL=") {
+            cached_cuda = Some(v.trim() == "ON");
+        } else if let Some(v) = line.strip_prefix("GGML_VULKAN:BOOL=") {
+            cached_vulkan = Some(v.trim() == "ON");
+        }
+    }
+    // A missing entry means CMake's default (OFF) applies.
+    let cuda_ok = cached_cuda.unwrap_or(false) == want_cuda;
+    let vulkan_ok = cached_vulkan.unwrap_or(false) == want_vulkan;
+    !(cuda_ok && vulkan_ok)
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+
+    // chatx: GPU-backend selection override — enables the dual Windows release
+    // build (scripts\build_windows.ps1 produces a CUDA-posture AND a
+    // Vulkan-posture exe from one source tree). The workspace's Windows
+    // dependency posture hard-enables the `cuda` cargo feature (TCC-mode Tesla
+    // cards are invisible to Vulkan), but a Vulkan-only binary is still wanted
+    // for WDDM-mode deployments. `CX_GPU_BACKEND` steers the CMake backend and
+    // the Rust-side link directives without touching cargo features:
+    //   CX_GPU_BACKEND=vulkan -> GGML_CUDA=OFF, GGML_VULKAN=ON, link vulkan-1
+    //   CX_GPU_BACKEND=cuda   -> GGML_VULKAN=OFF, CUDA linkage as usual
+    //   unset / other value   -> pure feature-driven behaviour (unchanged)
+    println!("cargo:rerun-if-env-changed=CX_GPU_BACKEND");
+    let cx_gpu_backend = env::var("CX_GPU_BACKEND")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let vulkan_wanted =
+        cx_gpu_backend == "vulkan" || (cfg!(feature = "vulkan") && cx_gpu_backend != "cuda");
+    let cuda_wanted = cfg!(feature = "cuda") && cx_gpu_backend != "vulkan";
+
+    // chatx: default the CMake generator to Ninja on Windows. The Visual
+    // Studio generator's MSBuild custom-build step layer (generated cmd batch
+    // scripts) races under heavy parallelism and dies with
+    // "系统找不到指定的批处理标签 - VCEnd" / MSB8066 cascades. cmake-rs
+    // honours CMAKE_GENERATOR when set; an explicit environment value still
+    // wins, and non-Windows hosts keep cmake-rs' platform default.
+    #[cfg(windows)]
+    if std::env::var("CMAKE_GENERATOR").is_err() {
+        std::env::set_var("CMAKE_GENERATOR", "Ninja");
+    }
 
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
 
@@ -897,6 +958,17 @@ fn main() {
         config.cxxflag("-D_DARWIN_C_SOURCE");
     }
 
+    // chatx: /FS on EVERY Windows MSVC compile — both GPU-backend variants get
+    // it, so their CMAKE_C/CXX_FLAGS strings are identical and ninja reuses the
+    // shared llama.cpp objects when build_windows.ps1 flips CX_GPU_BACKEND
+    // (a vulkan-only /FS would change every command line and force a full
+    // recompile on each flip). /FS only affects compiler PDB locking, not code
+    // gen. MSVC-only: the GNU toolchain parses "/FS" as a linker input path.
+    if matches!(target_os, TargetOs::Windows(WindowsVariant::Msvc)) {
+        config.cflag("/FS");
+        config.cxxflag("/FS");
+    }
+
     if (matches!(target_os, TargetOs::Windows(WindowsVariant::Msvc))
         && matches!(
             profile.as_str(),
@@ -1031,8 +1103,11 @@ fn main() {
         }
     }
 
-    if cfg!(feature = "vulkan") {
-        config.define("GGML_VULKAN", "ON");
+    // chatx: gated on `vulkan_wanted` — true for the `vulkan` cargo feature OR
+    // CX_GPU_BACKEND=vulkan (see the top of main()). The GGML_VULKAN flag
+    // itself is pinned deterministically below; this block adds the platform
+    // link setup (vulkan-1.lib on MSVC, libvulkan elsewhere, …).
+    if vulkan_wanted {
         match target_os {
             TargetOs::Windows(_) => {
                 let vulkan_path = env::var("VULKAN_SDK").expect(
@@ -1051,10 +1126,9 @@ fn main() {
                 // toolchain — gcc parses "/FS" as a linker input path and fails.
                 if matches!(target_os, TargetOs::Windows(WindowsVariant::Msvc)) {
                     env::set_var("TrackFileAccess", "false");
-                    // since we disabled TrackFileAccess, we can now run into problems with parallel
-                    // access to pdb files. /FS solves this.
-                    config.cflag("/FS");
-                    config.cxxflag("/FS");
+                    // chatx: /FS itself is added unconditionally for Windows MSVC
+                    // below (both GPU-backend variants), so the flip between
+                    // them keeps ninja command lines identical.
                 }
             }
             TargetOs::Linux => {
@@ -1136,14 +1210,27 @@ fn main() {
         }
     }
 
-    if cfg!(feature = "cuda") {
-        config.define("GGML_CUDA", "ON");
+    // chatx: gated on `cuda_wanted` — CX_GPU_BACKEND=vulkan suppresses it even
+    // though the `cuda` cargo feature is on (see the top of main()). The
+    // GGML_CUDA flag itself is pinned deterministically below; this block adds
+    // the CUDA-specific options.
+    if cuda_wanted {
         config.define("GGML_CUDA_NCCL", "OFF");
 
         if cfg!(feature = "cuda-no-vmm") {
             config.define("GGML_CUDA_NO_VMM", "ON");
         }
     }
+
+    // chatx: deterministic backend posture — pin BOTH flags on every run, so
+    // the shared CMake cache can never keep a stale posture (e.g. a plain
+    // `cargo build` after build_windows.ps1 ended on the vulkan variant).
+    // cmake-rs passes these as -D on the configure line (last -D wins, the
+    // same mechanism the GGML_* env forwarding above relies on). The matching
+    // cache check in `cache_posture_differs` below forces the reconfigure
+    // whenever the cached posture disagrees with these values.
+    config.define("GGML_CUDA", if cuda_wanted { "ON" } else { "OFF" });
+    config.define("GGML_VULKAN", if vulkan_wanted { "ON" } else { "OFF" });
 
     if cfg!(feature = "rocm") {
         config.define("GGML_HIP", "ON");
@@ -1242,7 +1329,11 @@ fn main() {
     config
         .profile(&profile)
         .very_verbose(std::env::var("CMAKE_VERBOSE").is_ok()) // Not verbose by default
-        .always_configure(false);
+        // chatx: reconfigure exactly when the existing CMake cache holds a
+        // different GPU-backend posture than this build wants (CX_GPU_BACKEND
+        // flip, or a stale cache left by build_windows.ps1's other variant);
+        // otherwise keep cmake-rs' fast path (skip configure, cache reused).
+        .always_configure(cache_posture_differs(&out_dir, cuda_wanted, vulkan_wanted));
 
     let build_dir = config.build();
 
@@ -1294,7 +1385,10 @@ fn main() {
         }
     }
 
-    if cfg!(feature = "cuda") && !build_shared_libs {
+    // chatx: gated on `cuda_wanted` — a CX_GPU_BACKEND=vulkan build must not
+    // emit the cudart/cublas/cuda link directives (the Vulkan exe must import
+    // vulkan-1.dll only, not the CUDA runtime DLLs).
+    if cuda_wanted && !build_shared_libs {
         // Re-run build script if CUDA_PATH environment variable changes
         println!("cargo:rerun-if-env-changed=CUDA_PATH");
 
@@ -1411,6 +1505,15 @@ fn main() {
             lib.parent().unwrap().display()
         );
         println!("cargo:rustc-link-lib=static={}", lib_name(lib));
+
+        // chatx: vendor-wuffs is deliberately NOT linked here. llama.cpp's mtmd
+        // helper decodes images through wuffs v0.4, but skia's prebuilt bundles
+        // wuffs v0.3 — both define the same C symbol names, and having both in
+        // one link fails (LNK2005 on Windows). chatx's STT is audio-only
+        // (MtmdBitmap::from_audio_data -> mtmd_bitmap_init_from_audio, which
+        // never touches wuffs), so src/lib.rs stubs the three wuffs functions
+        // mtmd-helper.cpp references instead; the mtmd image/vision path is
+        // then unavailable (graceful error), which chatx does not use.
     }
 
     // Link libraries
