@@ -352,7 +352,10 @@ fn model_params_from_config() -> LlamaModelParams {
 struct GgmlDevice {
     index: usize,
     name: String,
-    dev_type: i32,
+    /// Typed via the sys bindings' own alias (`c_enum` under the hood): the
+    /// underlying width of a C enum is platform-dependent (MSVC: `int`,
+    /// clang targets: often `unsigned`), so never hard-code `i32`/`u32` here.
+    dev_type: llama_cpp_sys_2::ggml_backend_dev_type,
     free: u64,
     total: u64,
 }
