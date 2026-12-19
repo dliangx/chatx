@@ -1095,13 +1095,36 @@ fn play_paced(
     crate::tts_proc::tts_reset_cancel();
 
     // TTS off (icon greyed) — text-only mode: no synthesis/playback, so there's
-    // nothing to barge into and no speaker to worry about. We MUST drain the
-    // sentence channel until the actor disconnects (LLM done) so the full reply
-    // is rendered and its Row/Text/Done events land on the shared OUT channel
-    // before the voice loop starts the next utterance's ASR (otherwise they
-    // interleave and scramble the UI).
+    // no speaker to worry about. We MUST still drain the sentence channel until
+    // the actor disconnects (LLM done) so the full reply is rendered and its
+    // Row/Text/Done events land on the shared OUT channel before the voice loop
+    // starts the next utterance's ASR (otherwise they interleave and scramble
+    // the UI).
+    //
+    // …but draining must NOT blind the barge-in check: while the LLM streams
+    // text the user can still speak to interrupt (the "voice interruption
+    // doesn't work in text mode" gap — this branch used to block on a plain
+    // `recv()` until the LLM finished, so a spoken interruption was only heard
+    // AFTER the whole reply had streamed). Poll in short slices and run the
+    // same `try_barge_in` as the playback path: on an interrupt the LLM turn is
+    // cancelled between tokens, the partial reply is finalized (Done) and
+    // persisted, and the user's utterance is kept in the mic buffer for the
+    // next turn — exactly the TTS-on barge-in semantics.
     if !crate::tts_proc::tts_enabled() {
-        while sentence_rx.recv().is_ok() {}
+        loop {
+            // Stop pressed (mic button): bail like every other wait loop here.
+            if cancelled() {
+                break;
+            }
+            if try_barge_in(audio, vad, mic, in_rate, in_ch, speaker.as_deref()) {
+                return (0.0, true);
+            }
+            match sentence_rx.recv_timeout(std::time::Duration::from_millis(30)) {
+                Ok(_) => {} // drain: the UI render events flow on the shared OUT channel
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            }
+        }
         return (0.0, false);
     }
 
@@ -1879,6 +1902,13 @@ pub fn speak_reply(sentence_rx: std::sync::mpsc::Receiver<String>) {
     let session = crate::record::begin_speak_session();
     // A stale "stop" from a previous reply must not kill this one instantly.
     crate::record::clear_speak_stop();
+    // A stale TTS-synth cancel (from a previous turn's barge-in — the voice
+    // loop's text-mode branch or the playback path both flip the process-wide
+    // MATCHA_SYNTH_CANCEL flag) must not abort this reply's synthesis:
+    // `synth_with_cancel` checks that flag at every generation checkpoint, so
+    // without this reset every sentence of a later typed reply would fail with
+    // "Matcha generate failed or cancelled".
+    crate::tts_proc::tts_reset_cancel();
     std::thread::Builder::new()
         .name("chatx-tts-typed-reply".into())
         .spawn(move || {
