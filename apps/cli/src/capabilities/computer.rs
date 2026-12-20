@@ -50,12 +50,78 @@ fn tcc_error() -> String {
         .to_string()
 }
 
+// ── open_app (launch / activate an application) ────────────────────────────
+//
+// Process launch only — no input-event permission is involved, so this works
+// without the Accessibility grant. Name resolution differs per platform:
+//   macOS   — `open -a <name>` (LaunchServices: localized names + bundle ids)
+//   Windows — PowerShell `Start-Process` (PATH / registered apps)
+//   Linux   — exec the name directly (PATH lookup; full paths work)
+
+#[cfg(target_os = "macos")]
+fn open_app(name: &str) -> Result<(), String> {
+    let out = std::process::Command::new("open")
+        .arg("-a")
+        .arg(name)
+        .output()
+        .map_err(|e| format!("cannot run `open`: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    Err(format!(
+        "`open -a {name:?}` failed: {} — use the app's name (e.g. \"WeChat\") \
+         or its bundle id (e.g. \"com.tencent.xinWeChat\")",
+        err.trim()
+    ))
+}
+
+#[cfg(target_os = "windows")]
+fn open_app(name: &str) -> Result<(), String> {
+    // The name is model-supplied: escape single quotes by doubling them
+    // (PowerShell string literal escaping). Start-Process resolves PATH
+    // entries and registered apps.
+    let escaped = name.replace('\'', "''");
+    let script = format!("Start-Process -FilePath '{escaped}'");
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .map_err(|e| format!("cannot run powershell: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    Err(format!(
+        "Start-Process {name:?} failed: {} — use the executable name (on PATH) \
+         or a full path",
+        err.trim()
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn open_app(name: &str) -> Result<(), String> {
+    // Spawn detached: `.status()` would block until the app exits (GUI apps
+    // run indefinitely). A bad name fails the spawn immediately (ENOENT).
+    std::process::Command::new(name)
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "cannot launch {name:?}: {e} — use the executable name (on PATH) \
+                 or a full path"
+            )
+        })?;
+    Ok(())
+}
+
 // ── Parsed actions ──────────────────────────────────────────────────────────
 
 /// One parsed `computer` call. Parsing/validation is pure (unit-tested);
 /// execution posts the events.
 #[derive(Debug, PartialEq)]
 enum Action {
+    /// Launch or activate an application by name (process launch — no input
+    /// permission involved).
+    OpenApp { app: String },
     /// Mouse click (optionally at absolute coordinates first).
     Click {
         button: enigo::Button,
@@ -78,7 +144,7 @@ enum Action {
     Move { x: i32, y: i32 },
 }
 
-const ACTIONS: &str = "click | type | key | scroll | move";
+const ACTIONS: &str = "open_app | click | type | key | scroll | move";
 
 fn int_arg(args: &Value, key: &str) -> Option<i32> {
     args.get(key).and_then(|v| v.as_i64()).map(|v| v as i32)
@@ -96,6 +162,13 @@ fn valid_coord(v: Option<i32>) -> bool {
 fn parse_action(args: &Value) -> Result<Action, String> {
     let action = str_arg(args, "action")?;
     match action.to_ascii_lowercase().as_str() {
+        "open_app" | "open" | "launch" => {
+            let app = str_arg(args, "app")?;
+            if app.len() > 512 {
+                return Err("app name is over the 512-byte limit".to_string());
+            }
+            Ok(Action::OpenApp { app })
+        }
         "click" => {
             let button = match super::opt_str_arg(args, "button") {
                 None => enigo::Button::Left,
@@ -262,9 +335,14 @@ impl Tool for Computer {
         "computer"
     }
     fn description(&self) -> &'static str {
-        "Control the mouse and keyboard (click / type / key / scroll / move). \
+        "Control the computer: open_app (launch/activate an app by name), \
+         click, type, key, scroll, move. Strategies: keyboard-first is the most \
+         reliable (open_app, then key/type — e.g. Spotlight/Start search, \
+         Tab/Enter navigation); with a vision model, call the screenshot tool \
+         first to SEE the screen, then click/move to located elements. \
          Disabled by default — the user must opt in. Args: \
-         {\"action\": \"click\"|\"type\"|\"key\"|\"scroll\"|\"move\", ...}: \
+         {\"action\": \"open_app\"|\"click\"|\"type\"|\"key\"|\"scroll\"|\"move\", ...}: \
+         open_app {\"app\": string (app name, bundle id, or path)}; \
          click {\"button\"?: \"left\"|\"right\"|\"middle\", \"x\"?: int, \"y\"?: int}; \
          type {\"text\": string}; key {\"key\": string (name or \"mod+mod+key\" \
          combo, e.g. \"cmd+shift+4\")}; scroll {\"axis\"?: \"vertical\"|\"horizontal\", \
@@ -274,7 +352,8 @@ impl Tool for Computer {
         json!({
             "type": "object",
             "properties": {
-                "action": {"type": "string", "description": "click | type | key | scroll | move"},
+                "action": {"type": "string", "description": "open_app | click | type | key | scroll | move"},
+                "app": {"type": "string", "description": "open_app: app name, bundle id, or path"},
                 "button": {"type": "string", "description": "click: left (default) | right | middle"},
                 "text": {"type": "string", "description": "type: the text to type"},
                 "key": {"type": "string", "description": "key: key name or mod+combo (e.g. \"cmd+shift+4\")"},
@@ -292,6 +371,15 @@ impl Tool for Computer {
     }
     fn execute(&self, args: Value) -> Result<Value, String> {
         let action = parse_action(&args)?;
+        // `open_app` is a plain process launch — no permission gate, and no
+        // enigo instance (its X11 backend would fail on a Wayland-only
+        // session, where launching apps still works).
+        if let Action::OpenApp { app } = &action {
+            open_app(app)?;
+            return Ok(json!({ "action": "opened", "app": app }));
+        }
+        // Input-event actions need the platform's input permission (macOS
+        // Accessibility).
         if !events_permitted() {
             return Err(tcc_error());
         }
@@ -299,6 +387,8 @@ impl Tool for Computer {
             .map_err(|e| format!("cannot initialise input simulation: {e}"))?;
         use enigo::{Direction, Keyboard, Mouse};
         match action {
+            // Handled above (early return — no enigo instance for a launch).
+            Action::OpenApp { .. } => {}
             Action::Click { button, x, y } => {
                 if let (Some(x), Some(y)) = (x, y) {
                     enigo
@@ -392,6 +482,22 @@ mod tests {
         // unknown action / missing action.
         assert!(parse_action(&json!({"action": "explode"})).is_err());
         assert!(parse_action(&json!({})).is_err());
+    }
+
+    #[test]
+    fn parse_open_app() {
+        assert_eq!(
+            parse_action(&json!({"action": "open_app", "app": "WeChat"})).unwrap(),
+            Action::OpenApp { app: "WeChat".into() }
+        );
+        // Aliases + localized names.
+        assert_eq!(
+            parse_action(&json!({"action": "open", "app": "微信"})).unwrap(),
+            Action::OpenApp { app: "微信".into() }
+        );
+        // Missing app / over-long name.
+        assert!(parse_action(&json!({"action": "open_app"})).is_err());
+        assert!(parse_action(&json!({"action": "open_app", "app": "x".repeat(513)})).is_err());
     }
 
     #[test]

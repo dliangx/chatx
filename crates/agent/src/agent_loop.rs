@@ -7,7 +7,7 @@
 //! single `generate` call — byte-identical to the pre-tool behaviour — so the
 //! framework is backward compatible with plain chat.
 
-use crate::conversation::Conversation;
+use crate::conversation::{Conversation, ImageRef, Message, Role};
 use crate::tools::{parse_tool_calls, Decision, ToolRegistry};
 use crate::{is_cancelled, Llm, Result};
 use serde_json::Value;
@@ -114,17 +114,31 @@ pub fn agent_loop(
                 args: call.args.to_string(),
             });
             let result = tools.execute(&call.name, call.args.clone(), approve);
-            let (payload, ok) = match &result {
+            let (payload, ok, images) = match &result {
                 Ok(v) => {
+                    // Tool-produced images (the visual strategy): a tool may
+                    // return `"images": [path, …]` — they ride on the
+                    // tool-result user turn so a vision model can see them
+                    // (e.g. the screenshot tool → the model SEES the screen).
+                    let images = result_images(v);
                     let s = truncate(&v.to_string(), cfg.max_result_chars);
-                    (serde_json::json!({ "name": call.name, "ok": true, "value": s }), true)
+                    (
+                        serde_json::json!({ "name": call.name, "ok": true, "value": s }),
+                        true,
+                        images,
+                    )
                 }
                 Err(e) => (
                     serde_json::json!({ "name": call.name, "ok": false, "error": e }),
                     false,
+                    Vec::new(),
                 ),
             };
-            conv.user(tool_result_turn(&payload));
+            conv.push(Message {
+                role: Role::User,
+                text: tool_result_turn(&payload),
+                images,
+            });
             on_event(ToolEvent::Result {
                 name: call.name.clone(),
                 ok,
@@ -139,6 +153,22 @@ pub fn agent_loop(
 /// format stable; the marker prefix is what the system prompt teaches the model.
 fn tool_result_turn(payload: &serde_json::Value) -> String {
     format!("<<tool_result>>{payload}")
+}
+
+/// The images a tool result carries (`"images": [path, …]`): attached to the
+/// tool-result user turn so a vision model can see them — the visual strategy
+/// for computer operation (screenshot → the model sees the screen and can
+/// locate click coordinates).
+fn result_images(v: &serde_json::Value) -> Vec<ImageRef> {
+    v.get("images")
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .map(|p| ImageRef { path: p.into() })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Truncate a tool result to `max_chars`, keeping the **head and the tail**
@@ -470,6 +500,62 @@ mod tests {
         assert!(result_turn.text.contains("yyy"), "tail kept");
         assert!(!result_turn.text.contains("MIDDLE"), "middle dropped");
         assert!(result_turn.text.chars().count() < 1000);
+    }
+
+    #[test]
+    fn tool_result_images_ride_the_turn() {
+        // The visual strategy: a tool that returns `"images": [path, …]` has
+        // those images attached to the <<tool_result>> user turn, so a vision
+        // model sees them (e.g. the screenshot tool → the model sees the
+        // screen).
+        let _guard = lock();
+        struct ImageTool;
+        impl Tool for ImageTool {
+            fn name(&self) -> &'static str {
+                "shot"
+            }
+            fn description(&self) -> &'static str {
+                "Produces an image"
+            }
+            fn parameters(&self) -> Value {
+                serde_json::json!({"type": "object"})
+            }
+            fn danger(&self) -> Danger {
+                Danger::ReadOnly
+            }
+            fn execute(&self, _args: Value) -> std::result::Result<Value, String> {
+                Ok(serde_json::json!({
+                    "path": "/tmp/x.png",
+                    "images": ["/tmp/x.png", "/tmp/y.png"]
+                }))
+            }
+        }
+        let mut r = ToolRegistry::new();
+        r.register(Arc::new(ImageTool));
+        let mut b = ScriptedBackend::new(vec![
+            "```tool\n{\"name\": \"shot\", \"args\": {}}\n```\n",
+            "done",
+        ]);
+        let mut conv = Conversation::new("sys");
+        conv.user("hi");
+        let _out = agent_loop(
+            &mut b,
+            &mut conv,
+            &r,
+            &AgentConfig::default(),
+            &mut no_tokens,
+            &mut no_events,
+            &deny,
+        )
+        .unwrap();
+        let result_turn = conv
+            .history()
+            .iter()
+            .find(|m| m.text.starts_with("<<tool_result>>"))
+            .expect("tool result turn");
+        assert_eq!(result_turn.images.len(), 2);
+        assert_eq!(result_turn.images[0].path, std::path::PathBuf::from("/tmp/x.png"));
+        assert_eq!(result_turn.images[1].path, std::path::PathBuf::from("/tmp/y.png"));
     }
 
     #[test]

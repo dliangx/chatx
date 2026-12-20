@@ -386,12 +386,16 @@ New `UiEvent` variants: `ToolCall{name}`, `ToolResult{name, ok}` (Phase 1 minima
 ### Phase 4 — computer operation
 
 - [x] enigo dep; `computer.rs` (click/type/key/scroll/move) — key combos (`cmd+shift+4`), absolute-coordinate moves, `Danger::System`
+- [x] `open_app` action (all three desktop platforms): macOS `open -a` (LaunchServices — localized names + bundle ids), Windows PowerShell `Start-Process` (PATH/registered; quote-escaped), Linux exec-by-name (PATH; spawned detached — `.status()` would block on GUI apps). Process launch → **no Accessibility gate** (and no enigo instance, so it works on Wayland-only sessions).
 - [x] default deny + opt-in (`[tools] computer = "allow"|"ask"` in tool-policies.toml; the manifest hides the tool while denied) + per-call ask (the approval dialog) + mandatory audit (the P2 registry hook)
 - [x] macOS Accessibility permission guidance — `AXIsProcessTrusted` checked before posting events; denied → actionable error (System Settings → Privacy & Security → Accessibility)
+- **Computer strategies** (the model picks per its capability):
+  - **keyboard-first** (most reliable, any model): `open_app` + key/type combos (Spotlight/Start search, Tab/Enter navigation). Each action = one agent-loop round (LLM latency is the natural settling delay); `max_steps` caps the rounds.
+  - **visual** (needs a vision model): the `screenshot` tool returns `"images": [path]` → the agent loop attaches them to the `<<tool_result>>` user turn (Phase 5 wiring) → the model **sees the screen** and clicks/moves to located coordinates. Text-only models get the path as data + the "cannot see images" note (Phase 3).
 - **Platform support** (input injection differs per platform; the tool + enigo dep are gated to `macos|windows|linux` — mobile has no cross-app injection):
   - **macOS** — needs the Accessibility TCC permission (events are silently dropped without it; the `AXIsProcessTrusted` gate turns that into an actionable error). Pitfall: TCC attributes the grant to the binary's signature/path — an unsigned debug rebuild may need the permission re-granted. Screen capture (`screenshot`) needs the separate Screen Recording permission.
   - **Windows** — no permission toggle; the constraint is UIPI: input cannot be injected into elevated (admin) processes or the secure desktop (UAC/lock screen).
-  - **Linux X11** — works out of the box (XTEST; no client isolation by design). **Wayland** — restricted: cross-client injection needs compositor support (enigo uses libei/reis; GNOME exposes it via the remote-desktop portal).
+  - **Linux X11** — works out of the box (XTEST; enigo's default `xdo` backend). **Wayland** — restricted: cross-client injection needs compositor support (enigo uses libei/reis; GNOME exposes it via the remote-desktop portal). `open_app` works regardless (process launch).
   - **iOS / Android** — not provided (iOS sandbox; Android `INJECT_EVENTS` is system-level). The tool is desktop-only; the enigo dep is target-gated so mobile builds stay clean (verified: iOS compiles, enigo absent from the Android tree).
 - **Acceptance**: with opt-in, "open TextEdit and type hello" works; deny path + audit log correct; tool invisible while off
 
@@ -401,6 +405,7 @@ New `UiEvent` variants: `ToolCall{name}`, `ToolResult{name, ok}` (Phase 1 minima
 - [x] `apps/cli` bin: terminal assistant (same registry, policies, audit; terminal y/a/d approval; `--features llama` for the real model, echo backend otherwise)
 - [x] MCP external tools (the registry accepts them naturally): minimal stdio JSON-RPC client (`capabilities/mcp.rs`); servers declared as `[mcp.<name>]` in tool-policies.toml; tools registered as `<server>.<tool>` (prefixed — an MCP `read_file` must not replace the sandboxed one); `Danger::Network` → ask by default; live round-trip test with a fake python3 server
 - [x] Tool-result compression: middle-out truncation (head + tail kept, marker between; agent_loop `truncate`)
+- [x] Tool-result **images contract**: a tool may return `"images": [path, …]` — the agent loop attaches them to the `<<tool_result>>` user turn, so a vision model sees tool-produced images (the screenshot tool uses this → the visual strategy works: screenshot → model sees the screen → click coordinates)
 
 ---
 

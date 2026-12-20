@@ -63,6 +63,11 @@ impl Tool for Screenshot {
             "width": cap.width,
             "height": cap.height,
             "bytes": cap.png.len(),
+            // The visual strategy: the agent loop attaches these to the
+            // tool-result turn, so a vision model (Gemma-3 + mmproj) SEES the
+            // screen and can locate click coordinates. Text-only models get
+            // the path as data (the conversation layer notes it).
+            "images": [path.display().to_string()],
         }))
     }
 }
