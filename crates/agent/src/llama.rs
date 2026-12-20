@@ -22,15 +22,17 @@
 use std::path::Path;
 
 use chatx_core::config::{gpu_device, gpu_split_mode, GpuDeviceRef, GpuDeviceSpec, GpuSplitMode};
-use crate::conversation::Conversation;
+use crate::conversation::{Conversation, ImageRef};
 use crate::{Error, Llm, Result};
 use llama_cpp_2::context::params::LlamaContextParams;
+use llama_cpp_2::context::LlamaContext;
 // Aliased so our own public `LlamaBackend` struct doesn't shadow the
 // runtime type it must hold (a same-named field would become self-referential).
 use llama_cpp_2::llama_backend::LlamaBackend as LlamaRuntime;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::{LlamaModelParams, LlamaSplitMode};
 use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel};
+use llama_cpp_2::mtmd::{mtmd_default_marker, MtmdBitmap, MtmdContext, MtmdContextParams, MtmdInputText};
 use llama_cpp_2::sampling::LlamaSampler;
 
 /// A local GGUF model loaded with `llama-cpp-2`.
@@ -43,6 +45,9 @@ pub struct LlamaBackend {
     n_ctx: u32,
     /// Hard cap on generated tokens per turn (guard against runaway output).
     max_tokens: u32,
+    /// The vision projector (mmproj), when the model ships one next to its
+    /// weights (`<stem>.mmproj.gguf`) — Phase 3 (D3). `None` = text-only.
+    mmproj: Option<MtmdContext>,
 }
 
 impl LlamaBackend {
@@ -68,13 +73,50 @@ impl LlamaBackend {
             .chat_template(None)
             .map_err(|e| Error::Model(format!("no chat template: {e}")))?;
 
+        // Vision projector auto-detection (needs the model handle — before it
+        // is moved into `Self`).
+        let mmproj = Self::load_mmproj(&model, path.as_ref());
+
         Ok(Self {
             _runtime: backend,
             model,
             chat_template,
             n_ctx,
             max_tokens,
+            mmproj,
         })
+    }
+
+    /// Phase 3 (D3): a vision model ships its projector (mmproj) file next to
+    /// the weights — `<model-stem>.mmproj.gguf` in the same directory (the
+    /// downloader writes exactly that name). Present → image input works;
+    /// absent → text-only. A corrupt/unloadable mmproj degrades to text-only
+    /// (warn) rather than failing the whole load.
+    fn load_mmproj(model: &LlamaModel, model_path: &Path) -> Option<MtmdContext> {
+        let Some(stem) = model_path.file_stem() else {
+            return None;
+        };
+        let Some(dir) = model_path.parent() else {
+            return None;
+        };
+        let mmproj_path = dir.join(format!("{}.mmproj.gguf", stem.to_string_lossy()));
+        if !mmproj_path.exists() {
+            return None;
+        }
+        let Some(mmproj_str) = mmproj_path.to_str() else {
+            tracing::warn!("[llama] mmproj path is not valid UTF-8 — text-only");
+            return None;
+        };
+        match MtmdContext::init_from_file(mmproj_str, model, &MtmdContextParams::default()) {
+            Ok(ctx) => {
+                tracing::info!("[llama] vision enabled (mmproj: {mmproj_str})");
+                Some(ctx)
+            }
+            Err(e) => {
+                tracing::warn!("[llama] mmproj load failed ({e}) — text-only");
+                None
+            }
+        }
     }
 
     /// Load with default context (4096) and output cap (2048).
@@ -141,18 +183,44 @@ impl LlamaBackend {
         system: &str,
         history: &[crate::Message],
     ) -> Result<(String, usize)> {
+        // Vision models: one media marker per attached image, ahead of the
+        // message text — `mtmd_tokenize` splits the rendered prompt on it and
+        // swaps in the image embeddings. Text-only backends ignore images but
+        // leave a note so the model doesn't silently hallucinate about them.
+        let marker: &str = if self.mmproj.is_some() {
+            mtmd_default_marker()
+        } else {
+            ""
+        };
         let mut messages: Vec<LlamaChatMessage> = Vec::new();
         if !system.is_empty() {
             messages.push(LlamaChatMessage::new("system".into(), system.into())
                 .map_err(|e| Error::Other(format!("system message: {e}")))?)
         }
+        let mut image_paths: Vec<String> = Vec::new();
         for m in history {
             let role = match m.role {
                 crate::Role::System => "system",
                 crate::Role::User => "user",
                 crate::Role::Assistant => "assistant",
             };
-            messages.push(LlamaChatMessage::new(role.into(), m.text.clone())
+            let mut text = m.text.clone();
+            if !m.images.is_empty() {
+                if marker.is_empty() {
+                    text = format!(
+                        "[{} attached image(s) — this model cannot see images]\n{text}",
+                        m.images.len()
+                    );
+                } else {
+                    text = std::iter::repeat(marker)
+                        .take(m.images.len())
+                        .collect::<String>()
+                        + &text;
+                    image_paths
+                        .extend(m.images.iter().map(|ir| ir.path.to_string_lossy().into_owned()));
+                }
+            }
+            messages.push(LlamaChatMessage::new(role.into(), text)
                 .map_err(|e| Error::Other(format!("message: {e}")))?)
         }
 
@@ -160,8 +228,44 @@ impl LlamaBackend {
             .model
             .apply_chat_template(&self.chat_template, &messages, true)
             .map_err(|e| Error::Model(format!("apply chat template: {e}")))?;
-        let tokens = self.model.vocab().tokenize(prompt.as_bytes(), true, true).len();
+        let tokens = if image_paths.is_empty() {
+            self.model.vocab().tokenize(prompt.as_bytes(), true, true).len()
+        } else {
+            self.count_vision_tokens(&prompt, &image_paths)?
+        };
         Ok((prompt, tokens))
+    }
+
+    /// Exact prompt token count for the vision path. mtmd tokenizes the
+    /// prompt (markers → image chunks) against **placeholder** bitmaps —
+    /// dimensions from the file header, zeroed pixels (the token count depends
+    /// on dimensions only, so no pixel decode is wasted here).
+    fn count_vision_tokens(&self, prompt: &str, image_paths: &[String]) -> Result<usize> {
+        let mtmd = self
+            .mmproj
+            .as_ref()
+            .ok_or_else(|| Error::Other("no mmproj context".into()))?;
+        let bitmaps: std::result::Result<Vec<MtmdBitmap>, String> = image_paths
+            .iter()
+            .map(|p| {
+                let (w, h) = image_dimensions(p)?;
+                MtmdBitmap::from_image_data(w, h, &vec![0u8; (w as usize) * (h as usize) * 3])
+                    .map_err(|e| format!("bitmap {p:?}: {e}"))
+            })
+            .collect();
+        let bitmaps = bitmaps.map_err(Error::Model)?;
+        let refs: Vec<&MtmdBitmap> = bitmaps.iter().collect();
+        let chunks = mtmd
+            .tokenize(
+                MtmdInputText {
+                    text: prompt.to_string(),
+                    add_special: true,
+                    parse_special: true,
+                },
+                &refs,
+            )
+            .map_err(|e| Error::Model(format!("mtmd tokenize (count): {e}")))?;
+        Ok(chunks.total_tokens())
     }
 
     /// Build the prompt for `conversation`, dropping the **oldest** history
@@ -169,11 +273,15 @@ impl LlamaBackend {
     /// real tokenized prompt fits within the model's context window with room
     /// left for the generated reply. Uses the model's own tokenizer + `n_ctx`,
     /// so this is exact rather than a character estimate.
-    fn fit_prompt(
+    ///
+    /// Returns the prompt **and the images of the kept turns** (vision path:
+    /// the caller decodes exactly these, in order — the prompt's media markers
+    /// must match the bitmap count).
+    fn fit_prompt_images(
         &self,
         conversation: &Conversation,
         budget: i32,
-    ) -> Result<String> {
+    ) -> Result<(String, Vec<ImageRef>)> {
         let system = conversation.system().to_string();
         let all = conversation.history().to_vec();
 
@@ -182,7 +290,7 @@ impl LlamaBackend {
 
         let (prompt, tokens) = self.render_messages(&system, &all)?;
         if tokens as i32 <= max_prompt_tokens {
-            return Ok(prompt);
+            return Ok((prompt, kept_images(&all)));
         }
 
         // Drop oldest turns one at a time until it fits. Always keep the last
@@ -196,7 +304,8 @@ impl LlamaBackend {
             }
             let (_p, t) = self.render_messages(&system, trimmed)?;
             if t as i32 <= max_prompt_tokens {
-                return self.render_messages(&system, trimmed).map(|(p, _)| p);
+                let (p, _) = self.render_messages(&system, trimmed)?;
+                return Ok((p, kept_images(trimmed)));
             }
             drop += 1;
         }
@@ -233,39 +342,69 @@ impl LlamaBackend {
         // on the smaller of the two so the `n_tokens_all <= n_batch` assert in
         // `llama_decode` can never fire.
         let budget = ctx.n_batch().min(ctx.n_ctx()) as i32;
-        let prompt = self.fit_prompt(conversation, budget)?;
-
-        let mut ctx = ctx;
-        let tokens_list = self.model.vocab().tokenize(prompt.as_bytes(), true, true);
-
-        // The batch must hold the whole prompt at once; size it to the prompt
-        // (not a fixed 512) so longer first messages don't hit InsufficientSpace.
-        let mut batch = LlamaBatch::new(tokens_list.len().max(1), 1);
-        let last_index: i32 = (tokens_list.len() - 1) as i32;
-        for (i, token) in (0_i32..).zip(tokens_list) {
-            let is_last = i == last_index;
-            batch
-                .add(token, i, &[0], is_last)
-                .map_err(|e| Error::Model(format!("batch add: {e}")))?;
-        }
-        ctx.decode(&mut batch)
-            .map_err(|e| Error::Model(format!("decode prompt: {e}")))?;
-
-        let mut sampler = LlamaSampler::chain_simple([LlamaSampler::temp(0.8f32), LlamaSampler::dist(1234)]);
-        let mut decoder = encoding_rs::UTF_8.new_decoder();
-        let mut out = String::new();
+        let (prompt, images) = self.fit_prompt_images(conversation, budget)?;
 
         // Auto-clear the cancellation flag at the start of a new generation so
         // a stale cancel from a prior turn doesn't immediately abort this one.
         crate::begin_generation();
 
-        let mut n_cur = batch.n_tokens();
+        let mut sampler = LlamaSampler::chain_simple([LlamaSampler::temp(0.8f32), LlamaSampler::dist(1234)]);
+
+        // ── prompt decode ──────────────────────────────────────────────────
+        // Text path: the whole prompt in one batch. Vision path: mtmd turns
+        // the prompt's media markers into image chunks and evaluates them into
+        // the context (text chunks decoded too, interleaved).
+        let mut ctx = ctx;
+        let (first_idx, n_cur0): (i32, i32) = if self.mmproj.is_some() && !images.is_empty() {
+            let mtmd = self
+                .mmproj
+                .as_mut()
+                .ok_or_else(|| Error::Other("no mmproj context".into()))?;
+            decode_vision_prompt(mtmd, &mut ctx, &prompt, &images)?
+        } else {
+            let tokens_list = self.model.vocab().tokenize(prompt.as_bytes(), true, true);
+            // The batch must hold the whole prompt at once; size it to the prompt
+            // (not a fixed 512) so longer first messages don't hit InsufficientSpace.
+            let mut batch = LlamaBatch::new(tokens_list.len().max(1), 1);
+            let last_index: i32 = (tokens_list.len() - 1) as i32;
+            for (i, token) in (0_i32..).zip(tokens_list) {
+                let is_last = i == last_index;
+                batch
+                    .add(token, i, &[0], is_last)
+                    .map_err(|e| Error::Model(format!("batch add: {e}")))?;
+            }
+            ctx.decode(&mut batch)
+                .map_err(|e| Error::Model(format!("decode prompt: {e}")))?;
+            (batch.n_tokens() as i32 - 1, batch.n_tokens() as i32)
+        };
+
+        self.run_generation(&mut ctx, &mut sampler, n_cur0, first_idx, on_token)
+    }
+
+    /// The generation loop (shared by the text and vision prompt-decode
+    /// paths). `first_idx` = the output index sampled from after the prompt
+    /// decode (text: the last prompt position; vision: `-1` = last row);
+    /// `n_cur0` = the position of the first generated token.
+    fn run_generation(
+        &self,
+        ctx: &mut LlamaContext<'_>,
+        sampler: &mut LlamaSampler,
+        mut n_cur: i32,
+        first_idx: i32,
+        on_token: &mut dyn FnMut(String),
+    ) -> Result<String> {
+        let mut decoder = encoding_rs::UTF_8.new_decoder();
+        let mut out = String::new();
+        let mut batch = LlamaBatch::new(1, 1);
+        let mut first = true;
         for _ in 0..self.max_tokens {
             // Check for a cancellation request (e.g. barge-in interrupt).
             if crate::is_cancelled() {
                 break;
             }
-            let token = sampler.sample(&ctx, batch.n_tokens() - 1);
+            let idx = if first { first_idx } else { 0 };
+            first = false;
+            let token = sampler.sample(ctx, idx);
             sampler.accept(token);
             if self.model.vocab().is_eog(token) {
                 break;
@@ -292,6 +431,69 @@ impl LlamaBackend {
         }
         Ok(out)
     }
+}
+
+/// Decode the vision prompt into the context via mtmd: real RGB bitmaps →
+/// chunks (markers → image embeddings, text → tokens) → `eval_chunks`.
+/// Returns `(first sample idx, first generation position)`. The idx is `-1`
+/// (= last output row): the final decode was the last text chunk — the chat
+/// template's assistant-turn tail — whose last position holds the next-token
+/// logits.
+fn decode_vision_prompt(
+    mtmd: &mut MtmdContext,
+    ctx: &mut LlamaContext<'_>,
+    prompt: &str,
+    images: &[ImageRef],
+) -> Result<(i32, i32)> {
+    let bitmaps: std::result::Result<Vec<MtmdBitmap>, String> = images
+        .iter()
+        .map(|ir| {
+            let path = ir.path.to_string_lossy().into_owned();
+            let (w, h, rgb) = decode_image_rgb(&path)?;
+            MtmdBitmap::from_image_data(w, h, &rgb).map_err(|e| format!("bitmap {path:?}: {e}"))
+        })
+        .collect();
+    let bitmaps = bitmaps.map_err(Error::Model)?;
+    let refs: Vec<&MtmdBitmap> = bitmaps.iter().collect();
+    let chunks = mtmd
+        .tokenize(
+            MtmdInputText {
+                text: prompt.to_string(),
+                add_special: true,
+                parse_special: true,
+            },
+            &refs,
+        )
+        .map_err(|e| Error::Model(format!("mtmd tokenize: {e}")))?;
+    let n_batch = ctx.n_batch() as i32;
+    let new_n_past = chunks
+        .eval_chunks(mtmd, ctx, 0, 0, n_batch, true)
+        .map_err(|e| Error::Model(format!("mtmd eval chunks: {e}")))?;
+    Ok((-1, new_n_past as i32))
+}
+
+/// Images of the kept turns, in prompt order (the media markers must match
+/// the bitmap count — see [`LlamaBackend::fit_prompt_images`]).
+fn kept_images(msgs: &[crate::Message]) -> Vec<ImageRef> {
+    msgs.iter()
+        .flat_map(|m| m.images.iter().cloned())
+        .collect()
+}
+
+/// Decode an image file to RGB888 (pure-Rust `image` crate). The C wuffs
+/// decoder inside mtmd is stubbed out in the vendored sys crate (its symbols
+/// clash with skia's prebuilt wuffs), so decoding happens here and the RGB
+/// buffer goes straight into [`MtmdBitmap::from_image_data`].
+fn decode_image_rgb(path: &str) -> std::result::Result<(u32, u32, Vec<u8>), String> {
+    let img = image::open(path).map_err(|e| format!("cannot open image {path:?}: {e}"))?;
+    let rgb = img.to_rgb8();
+    let (w, h) = (rgb.width(), rgb.height());
+    Ok((w, h, rgb.into_raw()))
+}
+
+/// Image dimensions without decoding the pixels (header parse only).
+fn image_dimensions(path: &str) -> std::result::Result<(u32, u32), String> {
+    image::image_dimensions(path).map_err(|e| format!("cannot read image {path:?}: {e}"))
 }
 
 impl Llm for LlamaBackend {

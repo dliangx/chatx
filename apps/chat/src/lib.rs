@@ -11,6 +11,7 @@ use chatx_core::store::dm_chat_id;
 pub mod data;
 use data::ArcBackend;
 pub mod ai;
+pub mod attach;
 pub mod call;
 pub mod call_dispatcher;
 pub mod chat;
@@ -1190,14 +1191,18 @@ pub fn run_app() {
             move |text| {
                 let t = text.to_string();
                 persist_ai_turn(&w, false, t.clone());
+                // Attached images (vision input, D3) ride with this turn —
+                // the pending list is drained here.
+                let images = attach::take_pending();
                 // TTS playback on → read this typed question's reply aloud.
                 let tts_on = w
                     .upgrade()
                     .map(|ui| ui.global::<AiAssistantState>().get_tts_on())
                     .unwrap_or(false);
                 tracing::warn!(
-                    "[ai-send] text={:?} tts_on={tts_on}",
-                    t.chars().take(20).collect::<String>()
+                    "[ai-send] text={:?} tts_on={tts_on} images={}",
+                    t.chars().take(20).collect::<String>(),
+                    images.len()
                 );
                 if tts_on {
                     // TTS playback on → read this typed question's reply aloud.
@@ -1205,20 +1210,43 @@ pub fn run_app() {
                     // it, so playback starts on sentence 1 (same LLM↔TTS
                     // pipelining as the voice loop) instead of waiting for the
                     // full reply.
-                    let rx = ai::send_streaming(&t);
+                    let rx = ai::send_streaming(&t, images);
                     crate::voice_loop::speak_reply(rx);
                 } else {
-                    ai::send(&t);
+                    ai::send(&t, images);
                 }
             }
         });
+        // Attachment button (vision-ready models only — D3): native image
+        // picker on a background thread, results merge into the pending list.
+        ui.global::<AiAssistantState>().on_attach_images({
+            move || {
+                std::thread::Builder::new()
+                    .name("chatx-attach".into())
+                    .spawn(move || {
+                        let picked = attach::pick_images();
+                        attach::add_pending(picked);
+                    })
+                    .ok();
+            }
+        });
+        ui.global::<AiAssistantState>().on_attachment_remove({
+            move |idx| attach::remove_pending(idx as usize)
+        });
+        attach::set_ui(weak.clone());
         ui.global::<AiAssistantState>().on_reset({
             let wr = weak.clone();
-            move || ai::reset(wr.clone())
+            move || {
+                attach::clear();
+                ai::reset(wr.clone())
+            }
         });
         ui.global::<AiAssistantState>().on_ai_new_chat({
             let wr = weak.clone();
-            move || new_ai_conv(&wr)
+            move || {
+                attach::clear();
+                new_ai_conv(&wr)
+            }
         });
         ui.global::<AiAssistantState>().on_pump({
             let wp = weak.clone();
@@ -1435,6 +1463,7 @@ pub fn run_app() {
         if let Some(name) = selected {
             a.set_selected_model_name(name);
         }
+        a.set_vision_ready(models::selected_vision_ready());
         a.set_models(slint::ModelRc::new(slint::VecModel::from(rows)));
         a.set_stt_models(slint::ModelRc::new(slint::VecModel::from(
             models::stt_rows(),

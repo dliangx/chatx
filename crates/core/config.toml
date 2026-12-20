@@ -61,13 +61,18 @@ split_mode = "none"
 #     | python3 -c "import json,sys;[print(l['digest']) for l in json.load(sys.stdin)['layers'] if 'model' in l['mediaType']]"
 #
 # Keep the mobile (ios/android) entries small (0.6B–4B); desktop uses 4B–8B.
-# (Gemma 3's `mmproj-*.gguf` is the vision projector — do NOT download it;
-# chatx runs the text path only.)
+# Gemma 3's vision support (D3): an entry may carry an `mmproj_url` — the
+# vision projector file. The downloader fetches it as `<name>.mmproj.gguf`
+# next to the weights and the LLM backend enables image input automatically.
+# Text-only models keep the plain string form (`"Name" = "<url>"`).
 
 [models.desktop]
 "Qwen3-4B" = "https://hf-mirror.com/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
 "Qwen3-8B" = "https://registry.ollama.ai/v2/library/qwen3/blobs/sha256:a3de86cd1c132c822487ededd47a324c50491393e6565cd14bafa40d0b8e686f"
-"Gemma-3-4B" = "https://registry.ollama.ai/v2/library/gemma3/blobs/sha256:f06e91e18fc74295d0c781bf91622508c75655e2c18ed869d52447ffe1e667e1"
+
+[models.desktop."Gemma-3-4B"]
+url = "https://registry.ollama.ai/v2/library/gemma3/blobs/sha256:f06e91e18fc74295d0c781bf91622508c75655e2c18ed869d52447ffe1e667e1"
+mmproj_url = "https://registry.ollama.ai/v2/library/gemma3/blobs/sha256:7a50f9607a47389c028f2598c1f2d3e23b61913b4ce3c4a9eaaca62de1b9e098"
 
 [models.ios]
 "Qwen3-0.6B" = "https://registry.ollama.ai/v2/library/qwen3/blobs/sha256:7f4030143c1c477224c5434f8272c662a8b042079a0a584f0a27a1684fe2e1fa"

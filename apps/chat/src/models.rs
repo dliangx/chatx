@@ -33,17 +33,43 @@ fn platform() -> &'static str {
 /// The built-in model catalog for the current platform, read from the
 /// user-writable `config.toml` (see `chatx_core::config`). Returns an empty
 /// list when the platform section is absent or malformed.
-fn catalog() -> Vec<(String, String)> {
+fn catalog() -> Vec<chatx_core::config::ModelEntry> {
     chatx_core::config::model_catalog(platform())
-        .into_iter()
-        .map(|e| (e.name, e.url))
-        .collect()
 }
 
-/// Resolve the download URL for `name` from the catalog (single Ollama
-/// registry source).
+/// Resolve the download URL for `name` from the catalog.
 fn url_for(name: &str) -> Option<String> {
-    catalog().into_iter().find(|(n, _)| n == name).map(|(_, url)| url)
+    catalog().into_iter().find(|e| e.name == name).map(|e| e.url)
+}
+
+/// The vision projector (mmproj) URL for `name`, when the catalog entry
+/// carries one (Phase 3 / D3: image-capable models).
+fn mmproj_url_for(name: &str) -> Option<String> {
+    catalog()
+        .into_iter()
+        .find(|e| e.name == name)
+        .and_then(|e| e.mmproj_url)
+}
+
+/// On-disk path of a model's vision projector: `<models>/<name>.mmproj.gguf`
+/// — the name the LLM backend auto-detects next to `<name>.gguf`.
+fn mmproj_file_for(name: &str) -> PathBuf {
+    models_dir().join(format!("{name}.mmproj.gguf"))
+}
+
+/// True when the selected model can see images: its catalog entry carries an
+/// `mmproj_url` AND the projector file is fully downloaded (D3: Gemma-3 →
+/// vision ON, Qwen3 → OFF). Drives the attachment button.
+pub fn selected_vision_ready() -> bool {
+    let name = {
+        let mut s = STATE.lock().unwrap();
+        init(&mut *s);
+        s.selected.clone()
+    };
+    if name.is_empty() {
+        return false;
+    }
+    mmproj_url_for(&name).is_some() && mmproj_file_for(&name).exists()
 }
 
 /// The kind of downloadable model. LLM is a single `.gguf`; STT is the
@@ -331,7 +357,7 @@ pub fn persisted_selected() -> Option<String> {
         return None;
     }
     let list = catalog();
-    if !list.iter().any(|(n, _)| *n == name) {
+    if !list.iter().any(|e| e.name == name) {
         return None;
     }
     if !file_for(&name).exists() {
@@ -376,15 +402,15 @@ fn init(s: &mut State) {
     // Persisted selection (survives restarts) wins over the CHATX_MODEL env
     // override; both fall back to the built-in default ("").
     s.selected = persisted_selected().unwrap_or_else(|| crate::selected_model_name());
-    for (name, _) in catalog() {
-        if file_for(&name).exists() {
-            s.status.insert(name.to_string(), "ready".into());
-            s.done.insert(name.to_string(), u64::MAX);
-            s.total.insert(name.to_string(), u64::MAX);
+    for e in catalog() {
+        if file_for(&e.name).exists() {
+            s.status.insert(e.name.clone(), "ready".into());
+            s.done.insert(e.name.clone(), u64::MAX);
+            s.total.insert(e.name.clone(), u64::MAX);
         } else {
-            s.status.insert(name.to_string(), "not-started".into());
-            s.done.insert(name.to_string(), 0);
-            s.total.insert(name.to_string(), 0);
+            s.status.insert(e.name.clone(), "not-started".into());
+            s.done.insert(e.name.clone(), 0);
+            s.total.insert(e.name.clone(), 0);
         }
     }
 }
@@ -411,13 +437,14 @@ fn to_row(name: &str, s: &State) -> crate::AiModelRow {
 pub fn rows() -> Vec<crate::AiModelRow> {
     let mut s = STATE.lock().unwrap();
     init(&mut *s);
-    catalog().iter().map(|(name, _)| to_row(name, &s)).collect()
+    catalog().iter().map(|e| to_row(&e.name, &s)).collect()
 }
 
 fn publish_rows() {
     let rows = rows();
     let stt_rows = voice_rows(Kind::Stt);
     let tts_rows = voice_rows(Kind::Tts);
+    let vision_ready = selected_vision_ready();
     let Some(weak) = WEAK_UI.lock().unwrap().clone() else { return };
     let _ = slint::invoke_from_event_loop(move || {
         let Some(ui) = weak.upgrade() else { return };
@@ -425,6 +452,7 @@ fn publish_rows() {
         a.set_models(slint::ModelRc::new(slint::VecModel::from(rows)));
         a.set_stt_models(slint::ModelRc::new(slint::VecModel::from(stt_rows)));
         a.set_tts_models(slint::ModelRc::new(slint::VecModel::from(tts_rows)));
+        a.set_vision_ready(vision_ready);
     });
 }
 
@@ -524,6 +552,7 @@ pub fn restore_on_launch() {
 
 pub fn download(name: &str) {
     let Some(url) = url_for(name) else { return };
+    let mmproj_url = mmproj_url_for(name);
     let name = name.to_string();
     let cancel: Flag = Arc::new(AtomicBool::new(false));
     let pause: Flag = Arc::new(AtomicBool::new(false));
@@ -539,7 +568,7 @@ pub fn download(name: &str) {
     let nm = name.clone();
     std::thread::Builder::new()
         .name(format!("chatx-model-{nm}"))
-        .spawn(move || download_worker(name, url, cancel, pause))
+        .spawn(move || download_worker(name, url, mmproj_url, cancel, pause))
         .ok();
 }
 
@@ -811,7 +840,13 @@ fn streaming_download(
     finalize(name, &part, &dst);
 }
 
-fn download_worker(name: String, url: String, cancel: Flag, pause: Flag) {
+fn download_worker(
+    name: String,
+    url: String,
+    mmproj_url: Option<String>,
+    cancel: Flag,
+    pause: Flag,
+) {
     let dst = file_for(&name);
     let _ = std::fs::create_dir_all(models_dir());
 
@@ -819,12 +854,122 @@ fn download_worker(name: String, url: String, cancel: Flag, pause: Flag) {
         .timeout(std::time::Duration::from_secs(300))
         .build();
 
-    // Prefer the concurrent-slice path: it needs the total size (via HEAD).
-    // When the server won't advertise a size, fall back to streaming to EOF.
-    match head_total(&agent, &url) {
-        Some(total) if total > 0 => concurrent_download(&name, &url, total, &cancel, &pause, &agent, &dst),
-        _ => streaming_download(&name, &url, &cancel, &pause, &agent, &dst),
+    // 1. Main weights — skipped when already on disk (e.g. retrying after a
+    //    failed mmproj download must not re-fetch gigabytes).
+    if !dst.exists() {
+        // Prefer the concurrent-slice path: it needs the total size (via HEAD).
+        // When the server won't advertise a size, fall back to streaming to EOF.
+        match head_total(&agent, &url) {
+            Some(total) if total > 0 => {
+                concurrent_download(&name, &url, total, &cancel, &pause, &agent, &dst)
+            }
+            _ => streaming_download(&name, &url, &cancel, &pause, &agent, &dst),
+        }
     }
+    if cancel.load(Ordering::Relaxed) {
+        set_result(&name, "paused", "");
+        return;
+    }
+    if !dst.exists() {
+        set_result(&name, "error", "download failed");
+        return;
+    }
+
+    // 2. Vision projector (optional, Phase 3 / D3): streamed to
+    //    `<name>.mmproj.gguf` — the LLM backend auto-detects it next to the
+    //    weights. Failure leaves the model text-only (warn; the row stays
+    //    ready because the main model works).
+    if let Some(mu) = mmproj_url {
+        let mdst = mmproj_file_for(&name);
+        if !mdst.exists() {
+            match download_mmproj(&name, &mu, &cancel, &pause) {
+                Ok(()) => {
+                    tracing::info!("[model] {name}: mmproj downloaded — vision enabled");
+                    // The actor rebuilds its backend → picks up the projector.
+                    crate::ai::reload();
+                }
+                Err(e) if e == "__cancelled__" => {
+                    set_result(&name, "paused", "");
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "[model] {name}: mmproj download failed (text-only still works): {e}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Ensure the selection is live (covers the skip path where the main
+    //    weights were already on disk).
+    chatx_agent::set_selected_model(Some(dst));
+    save_selected(&name);
+    set_result(&name, "ready", "");
+}
+
+/// Stream the vision projector to `<name>.mmproj.gguf`, resuming from an
+/// existing `.part` (Range + append + rename — the voice-file downloader's
+/// pattern). Progress is logged, not shown on the row (the row's progress bar
+/// tracks the main weights, which are `done == total == MAX` once ready).
+fn download_mmproj(name: &str, url: &str, cancel: &Flag, pause: &Flag) -> Result<(), String> {
+    let dst = mmproj_file_for(name);
+    if dst.exists() {
+        return Ok(());
+    }
+    let _ = std::fs::create_dir_all(models_dir());
+    let part = models_dir().join(format!("{name}.mmproj.gguf.part"));
+    let have: u64 = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(300))
+        .build();
+    let mut req = agent.request("GET", url);
+    if have > 0 {
+        req = req.set("Range", &format!("bytes={}-", have));
+    }
+    let resp = match req.call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(416, _)) => {
+            // Range not satisfiable → the part is already complete.
+            return std::fs::rename(&part, &dst).map_err(|e| format!("rename: {e}"));
+        }
+        Err(e) => return Err(format!("{e}")),
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&part)
+        .map_err(|e| format!("open {:?}: {e}", part.display()))?;
+    let mut reader = std::io::BufReader::new(resp.into_reader());
+    let mut buf = [0u8; 256 * 1024];
+    let mut fetched: u64 = 0;
+    let mut last_log = std::time::Instant::now();
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("__cancelled__".into());
+        }
+        if pause.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            continue;
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if file.write_all(&buf[..n]).is_err() {
+                    return Err("write failed".into());
+                }
+                fetched += n as u64;
+                if last_log.elapsed() >= std::time::Duration::from_secs(2) {
+                    last_log = std::time::Instant::now();
+                    tracing::info!("[model] {name}: mmproj {fetched} bytes");
+                }
+            }
+            Err(e) => return Err(format!("read: {e}")),
+        }
+    }
+    let _ = file.sync_all();
+    std::fs::rename(&part, &dst).map_err(|e| format!("rename: {e}"))?;
+    Ok(())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -376,11 +376,11 @@ New `UiEvent` variants: `ToolCall{name}`, `ToolResult{name, ok}` (Phase 1 minima
 
 ### Phase 3 — image input (vision, D3)
 
-- [ ] config model-catalog vision/mmproj metadata (backward compatible with the string form)
-- [ ] Gemma-3-4B mmproj catalog entry + download (hf-mirror, SHA pinned)
-- [ ] `crates/agent/src/llama.rs`: MtmdContext load + generate image path (mirroring voice/stt.rs)
-- [ ] UI: attachment button (model-driven visibility), image rows, paste/drag
-- [ ] Conversation.render marker wiring into mtmd
+- [x] config model-catalog vision/mmproj metadata (backward compatible: string form = text-only, table form `{url, mmproj_url}` = vision)
+- [x] Gemma-3-4B mmproj catalog entry + download (Ollama registry projector blob `sha256:7a50f960…`, 851 MB; streamed + resumable like the voice files; the user's seeded config was migrated to the table form)
+- [x] `crates/agent/src/llama.rs`: MtmdContext load (auto-detect `<stem>.mmproj.gguf` next to the weights) + image generation path — **deviation**: images are decoded by the pure-Rust `image` crate → `MtmdBitmap::from_image_data`, NOT mtmd's C wuffs path (the vendored sys crate stubs wuffs to avoid symbol clashes with skia; see §13)
+- [x] UI: attachment button (model-driven visibility: `vision-ready` = selected entry has mmproj_url AND the file is downloaded) + attachment strip (chips + remove); history-row thumbnails / paste / drag → deferred
+- [x] Conversation.render marker wiring into mtmd — **deviation**: markers (`<__media__>`) are inserted by the *backend's* prompt rendering (the only layer that knows the marker), not by `Conversation::render` (which stays the text-only fallback format)
 - **Acceptance**: Gemma-3-4B selected → attachment works → image Q&A correct; Qwen3 selected → attachment hidden; missing mmproj → download prompt
 
 ### Phase 4 — computer operation
@@ -429,3 +429,6 @@ New `UiEvent` variants: `ToolCall{name}`, `ToolResult{name, ok}` (Phase 1 minima
 7. **Tool protocols never reach TTS**: `is_tool_protocol()` filters fence/JSON lines out of the sentence callback.
 8. **`Danger::Private` added** (Phase 2): a fifth danger class for privacy-sensitive reads outside the sandbox (screen capture), default `Ask` — the four original classes didn't fit it (`ReadOnly` implies the file sandbox; `System` defaults to `Deny`, too strict for "what's on my screen").
 9. **Audit/audit-log location**: `<profile dir>/tool-audit.log` (= `~/.chatx/default/` on desktop), next to `tool-policies.toml` — not `~/.chatx/` directly.
+10. **Vision image decoding bypasses wuffs** (Phase 3): the vendored `llama-cpp-sys-2` stubs mtmd's three wuffs C functions (wuffs v0.4 vs skia's bundled v0.3 → duplicate symbols), so `MtmdBitmap::from_file` cannot decode images. The backend decodes attachments with the pure-Rust `image` crate and hands RGB buffers to `MtmdBitmap::from_image_data` — no C decoder involved, works on every platform, no symbol clashes.
+11. **Media markers are a backend concern** (Phase 3): `<__media__>` markers are inserted in `LlamaBackend::render_messages` (the backend owns the marker string via `mtmd_default_marker()`); `Conversation::render` stays the simple text-only format. Text-only backends insert an explanatory note instead of markers.
+12. **Existing-user catalog migration** (Phase 3): the user's seeded `config.toml` keeps its old string-form Gemma entry (user values win over crate defaults), so it was migrated in place to the table form; fresh installs get vision automatically.

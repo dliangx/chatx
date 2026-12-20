@@ -18,6 +18,11 @@ use toml::Value;
 pub struct ModelEntry {
     pub name: String,
     pub url: String,
+    /// The vision projector (mmproj) file — `Some` when the model supports
+    /// image input (D3). The downloader fetches it next to the weights
+    /// (`<name>.mmproj.gguf`); the LLM backend picks it up automatically.
+    /// `None` = text-only model.
+    pub mmproj_url: Option<String>,
 }
 
 /// Hosts the model download URL is allowed to point at. The catalog is
@@ -330,8 +335,17 @@ pub fn catalog_from_value(cfg: &Value, platform: &str) -> Vec<ModelEntry> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for (name, urlv) in t {
-        let Some(url) = urlv.as_str() else {
+    for (name, val) in t {
+        // Two accepted shapes (the string form is the original, kept working):
+        //   "Name" = "https://…"                                  → text-only
+        //   [models.<platform>."Name"] url = "…" mmproj_url = "…"  → vision
+        let (url, mmproj_url) = if let Some(s) = val.as_str() {
+            (s, None)
+        } else if let Some(tb) = val.as_table() {
+            let url = tb.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let mmproj = tb.get("mmproj_url").and_then(|v| v.as_str());
+            (url, mmproj)
+        } else {
             continue;
         };
         if name.trim().is_empty() {
@@ -345,9 +359,20 @@ pub fn catalog_from_value(cfg: &Value, platform: &str) -> Vec<ModelEntry> {
             );
             continue;
         }
+        if let Some(mu) = mmproj_url {
+            if !is_allowed_model_url(mu) {
+                tracing::warn!(
+                    name = %name,
+                    url = %mu,
+                    "model catalog entry dropped: mmproj URL not in the allowed"
+                );
+                continue;
+            }
+        }
         out.push(ModelEntry {
             name: name.trim().to_string(),
             url: url.trim().to_string(),
+            mmproj_url: mmproj_url.map(|s| s.trim().to_string()),
         });
     }
     out
@@ -384,6 +409,34 @@ id = "onnx-community/whisper-small"
                 "tokenizer.json"
             ]
         );
+    }
+
+    #[test]
+    fn parses_model_catalog_both_shapes() {
+        // The string form (text-only) and the table form (vision: url +
+        // mmproj_url) must both parse; a disallowed URL drops the entry.
+        let toml = r#"
+[models.desktop]
+"Qwen3-4B" = "https://hf-mirror.com/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+"Gemma-3-4B" = "https://registry.ollama.ai/v2/library/gemma3/blobs/sha256:f06e91e1"
+[models.desktop."Gemma-3-4B-vision"]
+url = "https://registry.ollama.ai/v2/library/gemma3/blobs/sha256:f06e91e1"
+mmproj_url = "https://registry.ollama.ai/v2/library/gemma3/blobs/sha256:7a50f960"
+[models.desktop."Bad-Model"]
+url = "https://evil.example.com/x.gguf"
+"#;
+        let cfg: Value = toml.parse().unwrap();
+        let models = catalog_from_value(&cfg, "desktop");
+        assert_eq!(models.len(), 3, "{:?}", models.iter().map(|m| &m.name).collect::<Vec<_>>());
+        let qwen = models.iter().find(|m| m.name == "Qwen3-4B").unwrap();
+        assert_eq!(qwen.mmproj_url, None);
+        let gemma = models.iter().find(|m| m.name == "Gemma-3-4B-vision").unwrap();
+        assert_eq!(
+            gemma.mmproj_url.as_deref(),
+            Some("https://registry.ollama.ai/v2/library/gemma3/blobs/sha256:7a50f960")
+        );
+        // The disallowed-host entry is dropped.
+        assert!(models.iter().all(|m| m.name != "Bad-Model"));
     }
 
     #[test]

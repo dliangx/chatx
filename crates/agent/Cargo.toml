@@ -10,8 +10,11 @@ default = []
 # Pulls in `llama-cpp-2`, whose `-sys` dependency downloads + compiles
 # llama.cpp (C++). Kept off by default so the workspace build stays fast and
 # dependency-light; enable with `--features llama` once a .gguf model is
-# available.
-llama = ["dep:llama-cpp-2", "dep:llama-cpp-sys-2"]
+# available. The `mtmd` feature on llama-cpp-2 enables the multimodal (vision)
+# bindings (Phase 3, D3) — image decoding itself goes through the pure-Rust
+# `image` crate (the C wuffs path is stubbed out in the vendored sys crate to
+# avoid symbol clashes with skia; see vendor/llama-cpp-sys-2/src/lib.rs).
+llama = ["dep:llama-cpp-2", "dep:llama-cpp-sys-2", "dep:image"]
 
 [dependencies]
 thiserror.workspace = true
@@ -21,8 +24,13 @@ encoding_rs = "0.8"
 chatx-core = { workspace = true }
 tracing = { workspace = true }
 
-# Local GGUF backend — feature-gated (see `llama` above).
-llama-cpp-2 = { version = "0.1", optional = true }
+# Local GGUF backend — feature-gated (see `llama` above). `mtmd` gates the
+# multimodal bindings used by the vision path.
+llama-cpp-2 = { version = "0.1", optional = true, features = ["mtmd"] }
+# Image decoding for the vision path (attached images → RGB bitmaps). Pure
+# Rust; the C wuffs decoder is stubbed in the vendored sys crate (skia symbol
+# clash), so decoding happens here.
+image = { version = "0.25", optional = true, default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
 # Direct dep for the ggml backend device enumeration (ggml_backend_dev_*)
 # used by the [gpu] config device selection — the bindings don't re-export
 # it. Resolves to the vendored copy via the workspace [patch.crates-io].
@@ -40,10 +48,10 @@ llama-cpp-sys-2 = { version = "0.1", optional = true }
 # vendored llama-cpp-sys-2 build.rs honours (GGML_VULKAN=ON, GGML_CUDA=OFF,
 # link vulkan-1) — for machines whose GPUs run in WDDM mode.
 [target.'cfg(target_os = "windows")'.dependencies]
-llama-cpp-2 = { version = "0.1", optional = true, features = ["cuda"] }
+llama-cpp-2 = { version = "0.1", optional = true, features = ["cuda", "mtmd"] }
 
 # Linux: build llama.cpp with Vulkan — covers NVIDIA (and AMD/Intel) GPUs
 # with no CUDA toolkit (nvcc) at build time. Apple builds use Metal
 # (CMake auto-detect); Android stays on CPU.
 [target.'cfg(target_os = "linux")'.dependencies]
-llama-cpp-2 = { version = "0.1", optional = true, features = ["vulkan"] }
+llama-cpp-2 = { version = "0.1", optional = true, features = ["vulkan", "mtmd"] }

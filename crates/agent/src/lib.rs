@@ -40,6 +40,7 @@ use thiserror::Error;
 
 pub use agent_loop::{agent_loop, AgentConfig, ToolEvent};
 pub use conversation::{Conversation, Message, Role};
+pub use conversation::ImageRef;
 pub use tools::{
     parse_tool_calls, AuditRecord, Decision, Danger, Policy, Tool, ToolCall, ToolCallParse,
     ToolRegistry,

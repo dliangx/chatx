@@ -1571,6 +1571,7 @@ version = "0.9.0"
 dependencies = [
  "chatx-core",
  "encoding_rs",
+ "image",
  "llama-cpp-2",
  "llama-cpp-sys-2",
  "serde",

@@ -99,6 +99,10 @@ enum Cmd {
     /// ends.
     Send {
         text: String,
+        /// Attached image files (vision input, Phase 3 / D3): empty for
+        /// text-only turns. The backend turns them into media markers when the
+        /// selected model has a vision projector; text-only backends note it.
+        images: Vec<std::path::PathBuf>,
         sentence_tx: Option<Sender<String>>,
     },
     /// Start a fresh, empty conversation (drop the current one). Sent by
@@ -442,7 +446,11 @@ fn actor_loop(cmd_rx: Receiver<Cmd>) {
                 }
                 let _ = reply.send(collected);
             }
-            Cmd::Send { text, sentence_tx } => {
+            Cmd::Send {
+                text,
+                images,
+                sentence_tx,
+            } => {
                 // Typed path: `run_turn` emits the user row itself. When a
                 // sentence sink is provided, each completed sentence is
                 // forwarded the moment the LLM emits it, so the caller can
@@ -453,7 +461,14 @@ fn actor_loop(cmd_rx: Receiver<Cmd>) {
                         let _ = tx.send(s.to_string());
                     }) as Box<dyn FnMut(&str)>
                 });
-                let _ = run_turn(&mut backend, &mut conv, &text, &mut on_sentence, true);
+                let _ = run_turn(
+                    &mut backend,
+                    &mut conv,
+                    &text,
+                    &images,
+                    &mut on_sentence,
+                    true,
+                );
             }
             Cmd::VoiceTurnStream {
                 text,
@@ -466,21 +481,22 @@ fn actor_loop(cmd_rx: Receiver<Cmd>) {
                 // Voice path: the voice loop owns the user row (it streams the
                 // ASR partials in via UiEvent::UserText/UserFinal), so `run_turn`
                 // must NOT also emit a user row or it would appear twice.
-                let out = run_turn(&mut backend, &mut conv, &text, &mut on_sentence, false);
+                let out = run_turn(&mut backend, &mut conv, &text, &[], &mut on_sentence, false);
                 let _ = reply.send(out);
             }
         }
     }
 }
 
-/// Execute one assistant turn: add `text` as a user message on `conv`, stream
-/// the reply to the UI (rows + tokens), persist the assistant turn, and return
-/// the full reply text (so the voice loop can TTS it). Shared by [`Cmd::Send`]
-/// (typed) and [`Cmd::VoiceTurnStream`] (voice).
+/// Execute one assistant turn: add `text` (+ attached `images`) as a user
+/// message on `conv`, stream the reply to the UI (rows + tokens), persist the
+/// assistant turn, and return the full reply text (so the voice loop can TTS
+/// it). Shared by [`Cmd::Send`] (typed) and [`Cmd::VoiceTurnStream`] (voice).
 fn run_turn(
     backend: &mut Box<dyn chatx_agent::Llm>,
     conv: &mut chatx_agent::Conversation,
     text: &str,
+    images: &[std::path::PathBuf],
     on_sentence: &mut Option<Box<dyn FnMut(&str)>>,
     emit_user_row: bool,
 ) -> String {
@@ -491,7 +507,21 @@ fn run_turn(
     };
 
     let ui_text = text.to_string();
-    conv.user(text);
+    if images.is_empty() {
+        conv.user(text);
+    } else {
+        // Vision input (Phase 3 / D3): the images ride on the user message —
+        // the backend turns them into media markers when the selected model
+        // has a vision projector (text-only backends note it in the prompt).
+        conv.push(chatx_agent::Message {
+            role: chatx_agent::Role::User,
+            text: text.to_string(),
+            images: images
+                .iter()
+                .map(|p| chatx_agent::conversation::ImageRef { path: p.clone() })
+                .collect(),
+        });
+    }
 
     // The user row is emitted here for the *typed* path. On the *voice* path
     // the caller owns it (the voice loop streams the ASR partials in via
@@ -585,13 +615,21 @@ fn is_tool_protocol(s: &str) -> bool {
     s.starts_with("```") || (s.starts_with('{') && s.contains("\"name\""))
 }
 
-pub fn send(text: &str) {
+pub fn send(text: &str, images: Vec<std::path::PathBuf>) {
     ensure_actor();
-    tracing::warn!("[send] typed input → actor: {:?}", text.chars().take(60).collect::<String>());
+    tracing::warn!(
+        "[send] typed input → actor: {:?} (+{} image(s))",
+        text.chars().take(60).collect::<String>(),
+        images.len()
+    );
     let Some(cmd_tx) = CMD.lock().unwrap().clone() else {
         return;
     };
-    let _ = cmd_tx.send(Cmd::Send { text: text.to_string(), sentence_tx: None });
+    let _ = cmd_tx.send(Cmd::Send {
+        text: text.to_string(),
+        images,
+        sentence_tx: None,
+    });
 }
 
 /// Typed send with sentence streaming (the TTS-on input-box path): like
@@ -600,15 +638,20 @@ pub fn send(text: &str) {
 /// sentence 1 while the LLM is still generating sentence 2 — the same
 /// LLM↔TTS pipelining the voice loop gets via [`voice_turn_stream`]. The
 /// channel closes when the turn ends (success or error).
-pub fn send_streaming(text: &str) -> Receiver<String> {
+pub fn send_streaming(text: &str, images: Vec<std::path::PathBuf>) -> Receiver<String> {
     ensure_actor();
     tracing::warn!(
-        "[send] typed input → actor (streaming): {:?}",
-        text.chars().take(60).collect::<String>()
+        "[send] typed input → actor (streaming): {:?} (+{} image(s))",
+        text.chars().take(60).collect::<String>(),
+        images.len()
     );
     let (tx, rx) = channel::<String>();
     if let Some(cmd_tx) = CMD.lock().unwrap().clone() {
-        let _ = cmd_tx.send(Cmd::Send { text: text.to_string(), sentence_tx: Some(tx) });
+        let _ = cmd_tx.send(Cmd::Send {
+            text: text.to_string(),
+            images,
+            sentence_tx: Some(tx),
+        });
     }
     // Actor unavailable → `tx` is dropped here → `rx` arrives disconnected,
     // so the player thread exits immediately instead of blocking.

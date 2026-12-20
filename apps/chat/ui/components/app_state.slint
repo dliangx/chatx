@@ -432,4 +432,17 @@ export global AiAssistantState {
     /// The user decided a pending approval: (call id, decision code) where the
     /// code is 0 = allow once, 1 = always allow, 2 = deny.
     callback approval-decision(int, int);
+
+    // ── Vision input (Phase 3, D3) ────────────────────────────────────────
+    /// True when the selected model can see images (its mmproj projector is
+    /// downloaded) — drives the attachment button (Gemma-3 → ON, Qwen3 → OFF).
+    in property <bool> vision-ready: false;
+    /// Image files pending attachment (paths), shown as chips above the input
+    /// bar; sent with the next message and cleared.
+    in property <[string]> pending-attachments: [];
+    /// The user tapped the attach button: Rust opens the native image picker
+    /// and merges the selections into `pending-attachments`.
+    callback attach-images();
+    /// The user removed pending attachment `index`.
+    callback attachment-remove(int);
 }
