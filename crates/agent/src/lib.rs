@@ -41,7 +41,8 @@ use thiserror::Error;
 pub use agent_loop::{agent_loop, AgentConfig, ToolEvent};
 pub use conversation::{Conversation, Message, Role};
 pub use tools::{
-    parse_tool_calls, Decision, Danger, Policy, Tool, ToolCall, ToolCallParse, ToolRegistry,
+    parse_tool_calls, AuditRecord, Decision, Danger, Policy, Tool, ToolCall, ToolCallParse,
+    ToolRegistry,
 };
 
 /// Set to `true` to cancel an in-flight [`Llm::generate`] call. Backends check

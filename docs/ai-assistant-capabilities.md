@@ -271,9 +271,9 @@ roots = ["~/Documents"]       # extra allowed roots (the user home is always all
 allow_domains = []            # empty = unrestricted (http_request's ask policy backstops)
 ```
 
-- Policy store: `apps/cli/src/capabilities/permissions.rs` (`load_policies` / `save_policy` / `sandbox_roots` / `resolve_sandboxed`; missing/corrupt file → safe defaults; symlink-escape check on canonicalised paths).
+- Policy store: `apps/cli/src/capabilities/permissions.rs` (`load_policies` / `save_policy` / `sandbox_roots` / `resolve_sandboxed` / `load_allow_domains`; missing/corrupt file → safe defaults; symlink-escape check on canonicalised paths).
 - The ask UI flow: §6.2; the CLI (Phase 5) uses terminal y/n.
-- Audit log: every tool call (name, args summary, decision, ok/err) appends to `~/.chatx/tool-audit.log` (mandatory for the computer tool — not disableable).
+- Audit log: every tool call (name, args summary ≤500 chars, policy, outcome) appends one JSON line to `<profile dir>/tool-audit.log` (framework hook `ToolRegistry::set_audit_hook`, installed by `apps/chat` at startup; mandatory — no per-tool off switch).
 
 ---
 
@@ -369,9 +369,9 @@ New `UiEvent` variants: `ToolCall{name}`, `ToolResult{name, ok}` (Phase 1 minima
 ### Phase 2 — network + screenshot
 
 - [x] `apps/cli/src/capabilities/net.rs`: http_request (GET/POST only, 64 KiB body cap, hard timeouts, `[net] allow_domains` gate)
-- [ ] `apps/cli/src/capabilities/screen.rs`: screenshot (xcap one-frame → PNG)
-- [ ] write_file tool (ask)
-- [ ] audit log on disk
+- [x] `apps/cli/src/capabilities/screen.rs`: screenshot (xcap one-frame → PNG in `<profile dir>/media/`; `Danger::Private` → ask by default; TCC-denied → actionable error)
+- [x] write_file tool (ask; sandboxed, 4 MiB cap, append mode)
+- [x] audit log on disk (`<profile dir>/tool-audit.log`, one JSON line per resolved call; framework hook in `ToolRegistry`, app installs the appender — mandatory, no per-tool off switch)
 - **Acceptance**: "fetch https://… and summarize" works; "what's on my screen" (Gemma-3) → screenshot understood; (Qwen3) → note + picture visible in the UI
 
 ### Phase 3 — image input (vision, D3)
@@ -427,3 +427,5 @@ New `UiEvent` variants: `ToolCall{name}`, `ToolResult{name, ok}` (Phase 1 minima
 5. **`&mut Box<dyn Llm>` does not coerce to `&mut dyn Llm`**: std's `io::Write` works at such boundaries only because std re-implements `Write` for `Box<T>`/`&mut T`; a custom trait has no such blanket impl, so the call site derefs explicitly (`&mut **backend`).
 6. **Status line shape**: `🔧 {name} …` / `🔧 {name} ✓|✗` on the existing status line under the list (no per-result preview rows in Phase 1).
 7. **Tool protocols never reach TTS**: `is_tool_protocol()` filters fence/JSON lines out of the sentence callback.
+8. **`Danger::Private` added** (Phase 2): a fifth danger class for privacy-sensitive reads outside the sandbox (screen capture), default `Ask` — the four original classes didn't fit it (`ReadOnly` implies the file sandbox; `System` defaults to `Deny`, too strict for "what's on my screen").
+9. **Audit/audit-log location**: `<profile dir>/tool-audit.log` (= `~/.chatx/default/` on desktop), next to `tool-policies.toml` — not `~/.chatx/` directly.

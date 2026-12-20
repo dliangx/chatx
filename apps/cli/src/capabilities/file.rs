@@ -12,6 +12,7 @@ use super::permissions;
 use super::{opt_str_arg, str_arg};
 use chatx_agent::tools::{Danger, Tool};
 use serde_json::{json, Value};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Largest file `read_file` will return (1 MiB).
@@ -246,6 +247,96 @@ impl Tool for SearchFiles {
     }
 }
 
+// ── write_file ─────────────────────────────────────────────────────────────
+
+/// Largest content `write_file` accepts (4 MiB — a sanity cap; the approval
+/// dialog summarises long args anyway).
+const WRITE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Write a text file inside the sandbox (create/overwrite or append; parent
+/// dirs are created). Default policy: [`chatx_agent::tools::Policy::Ask`]
+/// (writes mutate user data).
+#[derive(Default)]
+pub struct WriteFile {
+    roots: Option<Vec<PathBuf>>,
+}
+
+impl WriteFile {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Test/override constructor: sandbox against exactly these roots.
+    pub fn with_roots(roots: Vec<PathBuf>) -> Self {
+        Self { roots: Some(roots) }
+    }
+}
+
+impl Tool for WriteFile {
+    fn name(&self) -> &'static str {
+        "write_file"
+    }
+    fn description(&self) -> &'static str {
+        "Write a text file inside the sandbox (creates parent directories; \
+         overwrite by default, append with \"append\": true). Capped at 4 MiB. \
+         Args: {\"path\": string (absolute or ~-rooted, inside the sandbox), \
+         \"content\": string, \"append\"?: bool}"
+    }
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "absolute or ~-rooted path"},
+                "content": {"type": "string", "description": "file content (may be empty)"},
+                "append": {"type": "boolean", "description": "append instead of overwrite (default false)"}
+            },
+            "required": ["path", "content"]
+        })
+    }
+    fn danger(&self) -> Danger {
+        Danger::Writes
+    }
+    fn execute(&self, args: Value) -> Result<Value, String> {
+        let raw = str_arg(&args, "path")?;
+        // `content` may legitimately be empty (truncate-to-empty) — require the
+        // key, but not non-emptiness.
+        let content = args
+            .get("content")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "missing \"content\" argument".to_string())?;
+        if content.len() > WRITE_MAX_BYTES {
+            return Err(format!(
+                "content is {} bytes — over the {} MiB limit",
+                content.len(),
+                WRITE_MAX_BYTES / 1024 / 1024
+            ));
+        }
+        let append = args.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
+        let p = resolve(&raw, self.roots.as_deref())?;
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create parent dir {}: {e}", parent.display()))?;
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true);
+        if append {
+            opts.append(true);
+        } else {
+            opts.truncate(true);
+        }
+        let mut f = opts
+            .open(&p)
+            .map_err(|e| format!("cannot open {} for writing: {e}", p.display()))?;
+        f.write_all(content.as_bytes())
+            .map_err(|e| format!("cannot write {}: {e}", p.display()))?;
+        f.flush().ok();
+        Ok(json!({
+            "path": p.display().to_string(),
+            "bytes": content.len(),
+            "appended": append,
+        }))
+    }
+}
+
 /// Depth-first walk with caps. `root` is the search root (for relative paths
 /// in the results); symlinks are not followed (loop safety).
 fn walk_search(
@@ -329,8 +420,7 @@ fn scan_file(p: &Path, root: &Path, pattern: &str, matches: &mut Vec<Value>) {
 }
 
 /// Simple `*`-wildcard match against a file name (case-insensitive).
-fn glob_match(pattern: &str, name: &str) -> bool {
-    let pat = pattern.to_lowercase();
+fn glob_match(pattern: &str, name: &str) -> bool {    let pat = pattern.to_lowercase();
     let name = name.to_lowercase();
     let parts: Vec<&str> = pat.split('*').collect();
     if parts.len() == 1 {
@@ -422,6 +512,40 @@ mod tests {
         let names: Vec<&str> = entries.iter().map(|e| e["name"].as_str().unwrap()).collect();
         assert_eq!(names, vec!["a.txt", "b.txt", "c.txt", "sub"]);
         assert_eq!(v["truncated"].as_bool().unwrap(), false);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn write_file_roundtrip_append_and_sandbox() {
+        let d = tempdir("write");
+        let tool = WriteFile::with_roots(vec![d.clone()]);
+        // Create (with parent dirs) + overwrite.
+        let nested = d.join("sub/dir/a.txt");
+        let v = tool
+            .execute(json!({"path": nested.display().to_string(), "content": "hello"}))
+            .unwrap();
+        assert_eq!(v["bytes"].as_u64(), Some(5));
+        assert_eq!(v["appended"].as_bool(), Some(false));
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "hello");
+        // Overwrite (truncate) by default.
+        tool.execute(json!({"path": nested.display().to_string(), "content": "world!!"}))
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "world!!");
+        // Append mode.
+        tool.execute(json!({"path": nested.display().to_string(), "content": "!", "append": true}))
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "world!!!");
+        // Empty content is valid (truncate-to-empty).
+        tool.execute(json!({"path": nested.display().to_string(), "content": ""}))
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "");
+        // Sandbox escape refused.
+        let err = tool
+            .execute(json!({"path": "/etc/chatx-pwned.txt", "content": "x"}))
+            .unwrap_err();
+        assert!(err.contains("outside"), "{err}");
+        // Missing content refused.
+        assert!(tool.execute(json!({"path": d.join("x.txt").display().to_string()})).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 

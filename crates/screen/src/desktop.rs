@@ -149,3 +149,148 @@ fn pump_frames(rx: Receiver<xcap::Frame>) {
     }
     // Receiver closed → recorder stopped; exit.
 }
+
+// ── One-shot capture (the AI assistant's `screenshot` tool) ────────────────
+
+/// A single captured frame, PNG-encoded (RGBA source → 8-bit RGBA PNG).
+pub struct Capture {
+    /// PNG file bytes.
+    pub png: Vec<u8>,
+    /// Physical pixel width.
+    pub width: u32,
+    /// Physical pixel height.
+    pub height: u32,
+}
+
+/// Capture ONE frame of a display as a PNG. Independent of the streaming
+/// [`Screen`] (and its global sink — a call in progress is untouched): this
+/// opens its own xcap recorder, grabs the first frame and stops it.
+///
+/// `select`: `None` = the primary display; a numeric string = the index into
+/// [`Monitor::all`]; anything else = a case-insensitive name/friendly-name
+/// substring.
+///
+/// Errors carry an actionable message for the TCC-denied case (macOS Screen
+/// Recording): either no frame arrives within 10 s, or the frame is all-black.
+pub fn capture_one_shot(select: Option<&str>) -> Result<Capture, String> {
+    let monitors = Monitor::all().map_err(|e| format!("list displays: {e}"))?;
+    let monitor = select_monitor(&monitors, select)?;
+    let (recorder, rx) = monitor
+        .video_recorder()
+        .map_err(|e| format!("create screen capture stream: {e}"))?;
+    recorder
+        .start()
+        .map_err(|e| format!("start screen capture: {e}"))?;
+    // First frame, bounded wait. A denied Screen Recording permission shows up
+    // here (no frames) or as an all-black frame below.
+    let frame = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .map_err(|_| {
+            "screen capture timed out waiting for the first frame — grant Screen \
+             Recording permission (System Settings → Privacy & Security → Screen \
+             Recording) and try again"
+                .to_string()
+        })?;
+    let _ = recorder.stop();
+
+    let (w, h) = (frame.width, frame.height);
+    if frame.raw.len() != (w as usize) * (h as usize) * 4 {
+        return Err(format!(
+            "unexpected capture frame: {w}x{h} but {} bytes (expected RGBA8888)",
+            frame.raw.len()
+        ));
+    }
+    if frame.raw.iter().all(|&b| b == 0) {
+        return Err(
+            "screen capture produced an all-black frame — the display may be off, or \
+             Screen Recording permission was denied (System Settings → Privacy & \
+             Security → Screen Recording)"
+                .to_string(),
+        );
+    }
+    let png = encode_png_rgba(&frame.raw, w, h)?;
+    tracing::debug!("[screen] one-shot capture {w}x{h} ({} png bytes)", png.len());
+    Ok(Capture {
+        png,
+        width: w,
+        height: h,
+    })
+}
+
+/// Pick the monitor to capture (see [`capture_one_shot`]'s `select`).
+fn select_monitor(monitors: &[xcap::Monitor], select: Option<&str>) -> Result<xcap::Monitor, String> {
+    let Some(s) = select.map(str::trim).filter(|s| !s.is_empty()) else {
+        return monitors
+            .iter()
+            .find(|m| m.is_primary().unwrap_or(false))
+            .or_else(|| monitors.first())
+            .cloned()
+            .ok_or_else(|| "no displays found".to_string());
+    };
+    if !monitors.is_empty() {
+        if let Ok(idx) = s.parse::<usize>() {
+            return monitors
+                .get(idx)
+                .cloned()
+                .ok_or_else(|| format!("display index {idx} out of range ({} displays)", monitors.len()));
+        }
+    }
+    let needle = s.to_lowercase();
+    monitors
+        .iter()
+        .find(|m| {
+            m.name()
+                .map(|n| n.to_lowercase().contains(&needle))
+                .unwrap_or(false)
+                || m.friendly_name()
+                    .map(|n| n.to_lowercase().contains(&needle))
+                    .unwrap_or(false)
+        })
+        .cloned()
+        .ok_or_else(|| format!("no display matching {s:?}"))
+}
+
+/// Encode RGBA8888 pixels as an 8-bit RGBA PNG.
+fn encode_png_rgba(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut enc = png::Encoder::new(&mut buf, w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().map_err(|e| format!("png header: {e}"))?;
+    writer
+        .write_image_data(rgba)
+        .map_err(|e| format!("png image data: {e}"))?;
+    writer.finish().map_err(|e| format!("png finish: {e}"))?;
+    Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_png_rgba_roundtrips() {
+        // 2x1 RGBA: red, blue.
+        let rgba = [255u8, 0, 0, 255, 0, 0, 255, 255];
+        let png_bytes = encode_png_rgba(&rgba, 2, 1).unwrap();
+        assert_eq!(&png_bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10], "PNG signature");
+        // Decode it back and verify the pixels.
+        let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+        let mut reader = decoder.read_info().unwrap();
+        let mut out = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut out).unwrap();
+        assert_eq!(info.width, 2);
+        assert_eq!(info.height, 1);
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+        assert_eq!(&out[0..8], &rgba[..]);
+    }
+
+    #[test]
+    fn select_monitor_primary_and_index() {
+        // No monitors → primary selection errors clearly.
+        let none: Vec<xcap::Monitor> = Vec::new();
+        assert!(select_monitor(&none, None).is_err());
+        assert!(select_monitor(&none, Some("0")).is_err());
+    }
+}
+

@@ -30,6 +30,9 @@ pub enum Danger {
     System,
     /// Leaves the machine (HTTP requests). Default: [`Policy::Ask`].
     Network,
+    /// Reads private user data outside the sandbox (screen capture).
+    /// Default: [`Policy::Ask`].
+    Private,
 }
 
 impl Danger {
@@ -37,7 +40,7 @@ impl Danger {
     pub fn default_policy(self) -> Policy {
         match self {
             Danger::ReadOnly => Policy::Allow,
-            Danger::Writes | Danger::Network => Policy::Ask,
+            Danger::Writes | Danger::Network | Danger::Private => Policy::Ask,
             Danger::System => Policy::Deny,
         }
     }
@@ -55,6 +58,39 @@ pub enum Policy {
     /// Refuse every call.
     Deny,
 }
+
+impl Policy {
+    /// Lower-case name ("allow" / "ask" / "deny") — the persisted form.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Policy::Allow => "allow",
+            Policy::Ask => "ask",
+            Policy::Deny => "deny",
+        }
+    }
+}
+
+/// One audited tool call. The app installs an audit hook on the registry
+/// ([`ToolRegistry::set_audit_hook`]) and appends these to a log file.
+/// Auditing is mandatory (the computer-operation tool especially) and cannot
+/// be disabled from settings.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct AuditRecord {
+    /// Unix seconds when the call resolved.
+    pub ts: u64,
+    /// Tool name.
+    pub tool: String,
+    /// The call arguments, JSON-serialised, truncated to 500 chars.
+    pub args: String,
+    /// The policy in effect ("allow" / "ask" / "deny"; "deny" for unknown).
+    pub policy: String,
+    /// Outcome: "ok" or "error: …" (the tool's error / the denial).
+    pub outcome: String,
+}
+
+/// The audit hook type (apps/cli installs a file appender).
+pub type AuditHook = Arc<dyn Fn(&AuditRecord) + Send + Sync + 'static>;
+
 
 /// The user's answer to one [`Policy::Ask`] call.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -215,11 +251,27 @@ fn call_from_value(v: Value) -> Option<ToolCall> {
 pub struct ToolRegistry {
     tools: Vec<Arc<dyn Tool>>,
     policies: Mutex<HashMap<String, Policy>>,
+    audit: Mutex<Option<AuditHook>>,
 }
 
 impl ToolRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Install the audit hook — called after **every** resolved call (the app
+    /// appends [`AuditRecord`]s to a log file; auditing cannot be disabled
+    /// per-tool).
+    pub fn set_audit_hook(&self, hook: AuditHook) {
+        *self.audit.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    fn audit(&self, record: AuditRecord) {
+        if let Ok(guard) = self.audit.lock() {
+            if let Some(hook) = guard.as_ref() {
+                hook(&record);
+            }
+        }
     }
 
     /// Register a tool (replaces any earlier tool with the same name).
@@ -270,6 +322,34 @@ impl ToolRegistry {
     /// approver (timeout → the caller's problem; the approver decides); the
     /// tool's own `Err` is passed through for error feedback.
     pub fn execute(
+        &self,
+        name: &str,
+        args: Value,
+        approve: &dyn Fn(&str, &Value) -> Decision,
+    ) -> Result<Value, String> {
+        // Summarise before `args` is moved into the gated execution.
+        let summary = args_summary(&args);
+        let result = self.execute_gated(name, args, approve);
+        // Audit every resolved call (mandatory trail; see [`AuditRecord`]).
+        self.audit(AuditRecord {
+            ts: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            tool: name.to_string(),
+            args: summary,
+            policy: self.policy(name).as_str().to_string(),
+            outcome: match &result {
+                Ok(_) => "ok".to_string(),
+                Err(e) => format!("error: {e}"),
+            },
+        });
+        result
+    }
+
+    /// The permission-gated execution proper (see [`Self::execute`] for the
+    /// audit wrapper).
+    fn execute_gated(
         &self,
         name: &str,
         args: Value,
@@ -342,6 +422,13 @@ fn signature(params: &Value) -> String {
     } else {
         format!("({})", parts.join(", "))
     }
+}
+
+/// JSON-serialise call arguments for the audit trail, truncated to 500 chars
+/// (on a char boundary). Never fails (falls back to a placeholder).
+fn args_summary(args: &Value) -> String {
+    let s = serde_json::to_string(args).unwrap_or_else(|_| "<unserialisable>".to_string());
+    s.chars().take(500).collect()
 }
 
 #[cfg(test)]
@@ -500,6 +587,38 @@ mod tests {
         assert_eq!(r.policy("write"), Policy::Ask); // Writes
         assert_eq!(r.policy("system"), Policy::Deny); // System
         assert_eq!(r.policy("nope"), Policy::Deny); // unknown
+    }
+
+    #[test]
+    fn audit_hook_records_every_resolved_call() {
+        let r = registry();
+        let records: Arc<Mutex<Vec<AuditRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let recs = records.clone();
+        r.set_audit_hook(Arc::new(move |rec: &AuditRecord| {
+            recs.lock().unwrap().push(rec.clone());
+        }));
+        // Allow policy (echo) → ok.
+        assert!(r.execute("echo", json!({"x": 1}), &allow_all).is_ok());
+        // Ask policy (write) → approved → ok.
+        assert!(r.execute("write", json!({}), &allow_all).is_ok());
+        // Ask policy → denied.
+        assert!(r.execute("write", json!({}), &deny_all).is_err());
+        // Deny policy (system) → denied.
+        assert!(r.execute("system", json!({}), &allow_all).is_err());
+        // Unknown tool → denied.
+        assert!(r.execute("nope", json!({}), &allow_all).is_err());
+        let recs = records.lock().unwrap();
+        assert_eq!(recs.len(), 5);
+        assert_eq!(recs[0].tool, "echo");
+        assert_eq!(recs[0].policy, "allow");
+        assert_eq!(recs[0].outcome, "ok");
+        assert!(recs[0].args.contains('x'), "{}", recs[0].args);
+        assert_eq!(recs[1].policy, "ask");
+        assert_eq!(recs[1].outcome, "ok");
+        assert!(recs[2].outcome.contains("denied"), "{}", recs[2].outcome);
+        assert!(recs[3].outcome.contains("denied"), "{}", recs[3].outcome);
+        assert_eq!(recs[4].tool, "nope");
+        assert!(recs[4].outcome.contains("unknown"), "{}", recs[4].outcome);
     }
 
     #[test]

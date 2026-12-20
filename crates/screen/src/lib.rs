@@ -12,9 +12,9 @@
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod desktop;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-pub use desktop::Screen;
+pub use desktop::{Capture, Screen, capture_one_shot};
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod fallback;
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-pub use fallback::Screen;
+pub use fallback::{Capture, Screen, capture_one_shot};

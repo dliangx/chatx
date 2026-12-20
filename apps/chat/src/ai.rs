@@ -39,6 +39,9 @@ fn tools() -> &'static chatx_agent::tools::ToolRegistry {
         for (name, p) in cli::capabilities::permissions::load_policies() {
             reg.set_policy(&name, p);
         }
+        // Mandatory audit trail: every resolved call appends one JSON line to
+        // <profile dir>/tool-audit.log (design doc §5).
+        cli::capabilities::audit::install(&reg);
         reg
     })
 }
@@ -234,7 +237,9 @@ fn approval_bridge(name: &str, args: &serde_json::Value) -> chatx_agent::tools::
     // set — e.g. headless runs; the timeout then denies, safe default).
     if let Some(weak) = UI_WEAK.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         let name_s = name.to_string();
-        let args_s = args.to_string();
+        // Truncate long args (write_file content can be megabytes) so the
+        // dialog stays responsive.
+        let args_s: String = args.to_string().chars().take(500).collect();
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else { return };
             let a = ui.global::<AiAssistantState>();

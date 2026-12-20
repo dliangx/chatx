@@ -44,6 +44,15 @@ pub fn policy_file() -> PathBuf {
     .join("tool-policies.toml")
 }
 
+/// The media directory for tool-produced files (screenshots, …):
+/// `<profile dir>/media`.
+pub fn media_dir() -> PathBuf {
+    chatx_core::identity::DeviceIdentity::profile_dir(
+        &chatx_core::identity::DeviceIdentity::default_profile(),
+    )
+    .join("media")
+}
+
 /// Read the persisted `[tools]` policies. Missing/corrupt file → empty map
 /// (defaults by danger class apply). Never fails.
 pub fn load_policies() -> HashMap<String, Policy> {
