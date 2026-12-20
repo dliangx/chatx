@@ -1224,6 +1224,19 @@ pub fn run_app() {
             let wp = weak.clone();
             move || ai::pump(wp.clone())
         });
+        // Tool approval (a Policy::Ask tool was called): resolve the pending
+        // request on the actor thread; "always allow" also persists the policy.
+        ui.global::<AiAssistantState>().on_approval_decision({
+            let wa = weak.clone();
+            move |id, decision| {
+                ai::resolve_approval(id as u64, decision);
+                // Close the dialog (the approval bridge re-opens it if a further
+                // ask arrives; timeout/headless paths deny on their own).
+                if let Some(ui) = wa.upgrade() {
+                    ui.global::<AiAssistantState>().set_approval_id(-1);
+                }
+            }
+        });
         // ── Voice loop (mic → VAD → STT → LLM → TTS → speaker) ─────────────
         // The mic button toggles continuous listening. The loop runs on its
         // own thread (see `voice_loop`); here we only start/stop it.
@@ -1309,6 +1322,9 @@ pub fn run_app() {
         // transcribed text + persist the user (transcript) turn.
         voice_loop::set_ui(weak.clone());
         *AI_WEAK_UI.lock().unwrap() = Some(weak.clone());
+        // Same for the AI actor: the tool approval bridge pings the UI from the
+        // actor thread to open the approval dialog.
+        ai::set_ui_weak(weak.clone());
         ui.global::<AiAssistantState>().on_scroll_save({
             move |dist| {
                 let d = dist as f32;

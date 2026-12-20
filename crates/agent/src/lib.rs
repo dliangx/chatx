@@ -27,7 +27,9 @@
 //! put in a conversation. That boundary is enforced by what the caller puts
 //! into [`Conversation`], not by anything in this crate.
 
+pub mod agent_loop;
 pub mod conversation;
+pub mod tools;
 
 #[cfg(feature = "llama")]
 pub mod llama;
@@ -36,7 +38,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use thiserror::Error;
 
+pub use agent_loop::{agent_loop, AgentConfig, ToolEvent};
 pub use conversation::{Conversation, Message, Role};
+pub use tools::{
+    parse_tool_calls, Decision, Danger, Policy, Tool, ToolCall, ToolCallParse, ToolRegistry,
+};
 
 /// Set to `true` to cancel an in-flight [`Llm::generate`] call. Backends check
 /// this between tokens and stop decoding early (the partial text generated so

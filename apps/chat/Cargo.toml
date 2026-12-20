@@ -9,6 +9,7 @@ default-run = "chatx"
 slint = {workspace = true}
 chatx-core = { path = "../../crates/core" }
 chatx-agent = { path = "../../crates/agent", features = ["llama"] }
+cli = { path = "../cli" }
 libp2p = { workspace = true }
 sqlite = { path = "../../crates/sqlite" }
 sqlx = { workspace = true }

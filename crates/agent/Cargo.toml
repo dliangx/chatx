@@ -16,6 +16,7 @@ llama = ["dep:llama-cpp-2", "dep:llama-cpp-sys-2"]
 [dependencies]
 thiserror.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 encoding_rs = "0.8"
 chatx-core = { workspace = true }
 tracing = { workspace = true }

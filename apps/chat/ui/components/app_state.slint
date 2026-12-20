@@ -416,4 +416,20 @@ export global AiAssistantState {
     /// Tap the "Enroll voice" button: Rust captures ~4 s of mic audio and
     /// enrolls it as the owner (download ECAPA model if needed).
     callback enroll-voice();
+
+    // ── Tools (local capabilities the assistant can call) ──────────────────
+    /// One-line tool activity status ("🔧 read_file …" / "🔧 read_file ✓").
+    /// "" = nothing in flight. Shown on the status line under the list.
+    in property <string> tool-status: "";
+    /// Approval dialog (a tool with `Policy::Ask` was called): >= 0 = the
+    /// pending call's id (the dialog is shown while this is >= 0). The view
+    /// resets it to -1 after deciding; Rust sets it when a request arrives.
+    in-out property <int> approval-id: -1;
+    /// The tool name awaiting approval.
+    in property <string> approval-tool: "";
+    /// The call arguments (pretty JSON), shown in the dialog.
+    in property <string> approval-args: "";
+    /// The user decided a pending approval: (call id, decision code) where the
+    /// code is 0 = allow once, 1 = always allow, 2 = deny.
+    callback approval-decision(int, int);
 }

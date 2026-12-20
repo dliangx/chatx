@@ -23,6 +23,38 @@ use crate::{AiAssistantState, AiMessageRow, MainWindow};
 const SYSTEM_PROMPT: &str = "You are ChatX's built-in assistant. Be concise and helpful. \
      You are running fully locally; you have no network access.";
 
+/// The assistant's tool registry (D1/D2): the low-level capabilities live in
+/// `apps/cli`, the framework in `chatx-agent`. Built once on first use; the
+/// persisted policies ([`cli::capabilities::permissions::load_policies`]) are
+/// applied on top of the danger-class defaults.
+static TOOLS: std::sync::OnceLock<chatx_agent::tools::ToolRegistry> =
+    std::sync::OnceLock::new();
+
+fn tools() -> &'static chatx_agent::tools::ToolRegistry {
+    TOOLS.get_or_init(|| {
+        let mut reg = chatx_agent::tools::ToolRegistry::new();
+        for t in cli::capabilities::default_tools() {
+            reg.register(t);
+        }
+        for (name, p) in cli::capabilities::permissions::load_policies() {
+            reg.set_policy(&name, p);
+        }
+        reg
+    })
+}
+
+/// The system prompt for the *main* conversation: base prompt + the tool
+/// manifest (empty when no tools are registered → byte-identical to the base,
+/// which keeps the plain-chat / MockBackend path regression-free).
+fn system_prompt() -> String {
+    let m = tools().manifest();
+    if m.is_empty() {
+        SYSTEM_PROMPT.to_string()
+    } else {
+        format!("{SYSTEM_PROMPT}{m}")
+    }
+}
+
 const TRANSLATE_SYSTEM_PROMPT: &str = "You are a precise translator. You translate the user's text into the requested \
      target language and reply with the translation only — no preamble, no quotation, \
      no notes. Preserve line breaks, links and emoji.";
@@ -38,6 +70,10 @@ enum UiEvent {
     Err(String),
     /// Generation finished (success).
     Done,
+    /// The model called a tool (status line).
+    ToolCall { name: String },
+    /// A tool call finished: `ok` = success.
+    ToolResult { name: String, ok: bool },
     /// A *partial* ASR transcript (voice loop, still speaking): update the
     /// current user row in place as it grows, so it streams in like the
     /// assistant's reply instead of appearing all at once at the end.
@@ -143,6 +179,92 @@ pub fn set_done_hook(f: impl Fn(String) + Send + 'static) {
 /// instead of appearing as one block at the end.
 static ASR_ROW: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
 
+// ── Tool approval bridge (Policy::Ask) ────────────────────────────────────
+// The approval callback runs on the **actor thread** (inside `agent_loop` →
+// `ToolRegistry::execute`); it must not block the UI. Each pending approval
+// parks its sender here; the UI resolves it via [`resolve_approval`] (a Slint
+// callback wired in `lib.rs`). Timeout → deny (safe default).
+
+/// Approval decision codes (the Slint callback's `int`): allow-once /
+/// always-allow / deny.
+pub const APPROVAL_ALLOW: i32 = 0;
+pub const APPROVAL_ALLOW_ALWAYS: i32 = 1;
+pub const APPROVAL_DENY: i32 = 2;
+
+/// Pending approval requests: call id → (sender for the actor thread, tool name).
+static PENDING_APPROVAL: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<u64, (Sender<bool>, String)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+/// Monotonic approval request id.
+static APPROVAL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Resolve a pending tool approval (UI thread). `decision` is one of
+/// [`APPROVAL_ALLOW`] / [`APPROVAL_ALLOW_ALWAYS`] / [`APPROVAL_DENY`].
+/// "Always allow" also persists the policy (tool-policies.toml + registry).
+/// Unknown/already-resolved ids are ignored.
+pub fn resolve_approval(call_id: u64, decision: i32) {
+    let entry = PENDING_APPROVAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&call_id);
+    let Some((tx, name)) = entry else { return };
+    if decision == APPROVAL_ALLOW_ALWAYS {
+        tools().set_policy(&name, chatx_agent::tools::Policy::Allow);
+        if let Err(e) = cli::capabilities::permissions::save_policy(&name, chatx_agent::tools::Policy::Allow) {
+            tracing::warn!("[tools] cannot persist policy for {name}: {e}");
+        }
+    }
+    let _ = tx.send(decision == APPROVAL_ALLOW || decision == APPROVAL_ALLOW_ALWAYS);
+}
+
+/// How long the actor thread waits for an approval decision before denying.
+const APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The approval callback handed to [`chatx_agent::agent_loop`]: registers a
+/// pending request, pings the UI (when a weak handle is set), and blocks the
+/// actor thread for the decision (timeout → deny).
+fn approval_bridge(name: &str, args: &serde_json::Value) -> chatx_agent::tools::Decision {
+    let id = APPROVAL_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let (tx, rx) = channel::<bool>();
+    PENDING_APPROVAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, (tx, name.to_string()));
+    // Ping the UI so the approval dialog can appear (no-op when no handle is
+    // set — e.g. headless runs; the timeout then denies, safe default).
+    if let Some(weak) = UI_WEAK.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        let name_s = name.to_string();
+        let args_s = args.to_string();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let a = ui.global::<AiAssistantState>();
+            a.set_approval_id(id as i32);
+            a.set_approval_tool(SharedString::from(name_s));
+            a.set_approval_args(SharedString::from(args_s));
+        });
+    }
+    let allow = rx.recv_timeout(APPROVAL_TIMEOUT).unwrap_or(false);
+    PENDING_APPROVAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id);
+    tracing::info!("[tools] approval #{id} for {name}: {}", if allow { "allow" } else { "deny" });
+    if allow {
+        chatx_agent::tools::Decision::Allow
+    } else {
+        chatx_agent::tools::Decision::Deny
+    }
+}
+
+/// Weak UI handle for approval dialogs (set once by `lib.rs` at startup).
+static UI_WEAK: std::sync::Mutex<Option<slint::Weak<crate::MainWindow>>> =
+    std::sync::Mutex::new(None);
+
+/// Register the UI handle the approval bridge pings (idempotent).
+pub fn set_ui_weak(weak: slint::Weak<crate::MainWindow>) {
+    *UI_WEAK.lock().unwrap() = Some(weak);
+}
+
 fn ensure_actor() {
     {
         let cmd = CMD.lock().unwrap();
@@ -245,7 +367,7 @@ fn actor_loop(cmd_rx: Receiver<Cmd>) {
     let mut backend = build_backend();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     install_exit_guard();
-    let mut conv = chatx_agent::Conversation::new(SYSTEM_PROMPT);
+    let mut conv = chatx_agent::Conversation::new(system_prompt());
 
     for cmd in cmd_rx {
         match cmd {
@@ -254,10 +376,10 @@ fn actor_loop(cmd_rx: Receiver<Cmd>) {
                 backend = build_backend();
             }
             Cmd::Reset => {
-                conv = chatx_agent::Conversation::new(SYSTEM_PROMPT);
+                conv = chatx_agent::Conversation::new(system_prompt());
             }
             Cmd::Load(turns) => {
-                let mut c = chatx_agent::Conversation::new(SYSTEM_PROMPT);
+                let mut c = chatx_agent::Conversation::new(system_prompt());
                 for (is_assistant, text) in turns {
                     if is_assistant {
                         c.assistant(text);
@@ -386,27 +508,48 @@ fn run_turn(
     // When a sentence sink is provided, accumulate the streamed tokens and emit
     // each completed sentence the moment its terminator is decoded, so the
     // caller can start TTS on sentence 1 while the LLM is still producing
-    // sentence 2 (true LLM↔TTS overlap).
+    // sentence 2 (true LLM↔TTS overlap). Tool-call protocol lines (fences and
+    // the call JSON) are filtered out — they must never be spoken.
     let mut sentence_buf = String::new();
-    let result = backend.generate(conv, &mut |tok: String| {
-        // Stream each piece to the UI the moment it is decoded.
-        collected.push_str(&tok);
-        let _ = tx.send(UiEvent::Text(tok.clone()));
-        if let Some(cb) = on_sentence.as_mut() {
-            sentence_buf.push_str(&tok);
-            while let Some(pos) = sentence_break(&sentence_buf) {
-                let s: String = sentence_buf.drain(..pos).collect();
-                let s = s.trim().to_string();
-                if !s.is_empty() {
-                    cb(&s);
+    let result = chatx_agent::agent_loop(
+        // `&mut **backend`: `agent_loop` takes `&mut dyn Llm`, but `backend` is
+        // `&mut Box<dyn Llm>`. The unsize coercion `&mut Box<dyn Llm>` →
+        // `&mut dyn Llm` needs `Box<dyn Llm>: Llm`, which only holds for traits
+        // std re-implements for Box (e.g. `io::Write`) — a custom trait has no
+        // such blanket impl, so deref through the box explicitly.
+        &mut **backend,
+        conv,
+        tools(),
+        &chatx_agent::AgentConfig::default(),
+        &mut |tok: String| {
+            // Stream each piece to the UI the moment it is decoded.
+            collected.push_str(&tok);
+            let _ = tx.send(UiEvent::Text(tok.clone()));
+            if let Some(cb) = on_sentence.as_mut() {
+                sentence_buf.push_str(&tok);
+                while let Some(pos) = sentence_break(&sentence_buf) {
+                    let s: String = sentence_buf.drain(..pos).collect();
+                    let s = s.trim().to_string();
+                    if !s.is_empty() && !is_tool_protocol(&s) {
+                        cb(&s);
+                    }
                 }
             }
-        }
-    });
+        },
+        &mut |ev: chatx_agent::agent_loop::ToolEvent| match ev {
+            chatx_agent::agent_loop::ToolEvent::Call { name, .. } => {
+                let _ = tx.send(UiEvent::ToolCall { name });
+            }
+            chatx_agent::agent_loop::ToolEvent::Result { name, ok, .. } => {
+                let _ = tx.send(UiEvent::ToolResult { name, ok });
+            }
+        },
+        &approval_bridge,
+    );
     // Flush any trailing sentence that never hit a terminator.
     if let Some(cb) = on_sentence.as_mut() {
         let s = sentence_buf.trim().to_string();
-        if !s.is_empty() {
+        if !s.is_empty() && !is_tool_protocol(&s) {
             cb(&s);
         }
     }
@@ -414,7 +557,9 @@ fn run_turn(
     match result {
         Ok(full) => {
             collected = full;
-            conv.assistant(collected.clone());
+            // NOTE: no `conv.assistant(...)` here — `agent_loop` commits each
+            // round's assistant turn itself (the model needs its own tool-call
+            // turns in the prompt for cross-round continuity).
             let _ = tx.send(UiEvent::Done);
             // Persist the assistant turn to the AI conversation (type-2) on the
             // UI/runtime side — registered by lib.rs.
@@ -427,6 +572,12 @@ fn run_turn(
         }
     }
     collected
+}
+
+/// True for a streamed sentence that is tool-call protocol (a fence marker or
+/// the call JSON itself) — protocol text must never reach TTS.
+fn is_tool_protocol(s: &str) -> bool {
+    s.starts_with("```") || (s.starts_with('{') && s.contains("\"name\""))
 }
 
 pub fn send(text: &str) {
@@ -633,6 +784,16 @@ pub fn pump(weak: slint::Weak<MainWindow>) {
                 UiEvent::UserText(partial) => set_user_row(&a, partial, false),
                 UiEvent::UserFinal(final_text) => set_user_row(&a, final_text, true),
                 UiEvent::UserDiscard => discard_user_row(&a),
+                UiEvent::ToolCall { name } => {
+                    a.set_tool_status(SharedString::from(format!("🔧 {name} …")));
+                }
+                UiEvent::ToolResult { name, ok } => {
+                    a.set_tool_status(SharedString::from(if ok {
+                        format!("🔧 {name} ✓")
+                    } else {
+                        format!("🔧 {name} ✗")
+                    }));
+                }
                 UiEvent::Err(msg) => {
                     a.set_error(SharedString::from(msg));
                     finalize(&a);

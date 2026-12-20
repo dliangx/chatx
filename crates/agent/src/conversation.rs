@@ -31,14 +31,26 @@ impl Role {
 pub struct Message {
     pub role: Role,
     pub text: String,
+    /// Images attached to this turn (vision input; Phase 3 wires the mtmd
+    /// path). `#[serde(default)]` keeps older persisted conversations
+    /// loadable. Empty for text-only turns — the common case.
+    #[serde(default)]
+    pub images: Vec<ImageRef>,
+}
+
+/// One image attached to a [`Message`]: a path on disk. The backend decides
+/// how (or whether) to encode it — text-only backends ignore it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageRef {
+    pub path: std::path::PathBuf,
 }
 
 impl Message {
     pub fn user(text: impl Into<String>) -> Self {
-        Self { role: Role::User, text: text.into() }
+        Self { role: Role::User, text: text.into(), images: Vec::new() }
     }
     pub fn assistant(text: impl Into<String>) -> Self {
-        Self { role: Role::Assistant, text: text.into() }
+        Self { role: Role::Assistant, text: text.into(), images: Vec::new() }
     }
 }
 
@@ -57,6 +69,12 @@ impl Conversation {
     /// Start a conversation with the given system prompt (may be empty).
     pub fn new(system: impl Into<String>) -> Self {
         Self { system: system.into(), history: Vec::new() }
+    }
+
+    /// Replace the system prompt (e.g. when the tool set changes — the
+    /// manifest section is rebuilt). History is kept.
+    pub fn set_system(&mut self, system: impl Into<String>) {
+        self.system = system.into();
     }
 
     /// Append a user turn.
