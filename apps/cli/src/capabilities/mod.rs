@@ -3,6 +3,7 @@
 //! (done); Phase 4 adds computer operation.
 
 pub mod audit;
+pub mod computer;
 pub mod file;
 pub mod net;
 pub mod permissions;
@@ -42,6 +43,7 @@ pub fn default_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(file::WriteFile::new()),
         Arc::new(net::HttpRequest::new()),
         Arc::new(screen::Screenshot::new()),
+        Arc::new(computer::Computer::new()),
     ]
 }
 
@@ -64,17 +66,22 @@ mod tests {
                 "search_files",
                 "write_file",
                 "http_request",
-                "screenshot"
+                "screenshot",
+                "computer"
             ]
         );
-        // Danger-class defaults: file reads allow, writes/network/private ask.
+        // Danger-class defaults: file reads allow, writes/network/private ask,
+        // computer operation denies (invisible until the user opts in).
         assert_eq!(reg.policy("read_file"), Policy::Allow);
         assert_eq!(reg.policy("write_file"), Policy::Ask);
         assert_eq!(reg.policy("http_request"), Policy::Ask);
         assert_eq!(reg.policy("screenshot"), Policy::Ask);
-        // The manifest advertises the non-denied tools.
+        assert_eq!(reg.policy("computer"), chatx_agent::tools::Policy::Deny);
+        // The manifest advertises the non-denied tools (computer is hidden
+        // while denied).
         let m = reg.manifest();
         assert!(m.contains("http_request"), "{m}");
         assert!(m.contains("screenshot"), "{m}");
+        assert!(!m.contains("computer"), "{m}");
     }
 }

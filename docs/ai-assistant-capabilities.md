@@ -385,9 +385,9 @@ New `UiEvent` variants: `ToolCall{name}`, `ToolResult{name, ok}` (Phase 1 minima
 
 ### Phase 4 — computer operation
 
-- [ ] enigo dep; `computer.rs` (click/type/key/scroll/move)
-- [ ] default deny + settings opt-in + per-call ask + mandatory audit
-- [ ] macOS Accessibility permission guidance (clear error when TCC denies)
+- [x] enigo dep; `computer.rs` (click/type/key/scroll/move) — key combos (`cmd+shift+4`), absolute-coordinate moves, `Danger::System`
+- [x] default deny + opt-in (`[tools] computer = "allow"|"ask"` in tool-policies.toml; the manifest hides the tool while denied) + per-call ask (the approval dialog) + mandatory audit (the P2 registry hook)
+- [x] macOS Accessibility permission guidance — `AXIsProcessTrusted` checked before posting events; denied → actionable error (System Settings → Privacy & Security → Accessibility)
 - **Acceptance**: with opt-in, "open TextEdit and type hello" works; deny path + audit log correct; tool invisible while off
 
 ### Phase 5 — optional upgrades
@@ -432,3 +432,5 @@ New `UiEvent` variants: `ToolCall{name}`, `ToolResult{name, ok}` (Phase 1 minima
 10. **Vision image decoding bypasses wuffs** (Phase 3): the vendored `llama-cpp-sys-2` stubs mtmd's three wuffs C functions (wuffs v0.4 vs skia's bundled v0.3 → duplicate symbols), so `MtmdBitmap::from_file` cannot decode images. The backend decodes attachments with the pure-Rust `image` crate and hands RGB buffers to `MtmdBitmap::from_image_data` — no C decoder involved, works on every platform, no symbol clashes.
 11. **Media markers are a backend concern** (Phase 3): `<__media__>` markers are inserted in `LlamaBackend::render_messages` (the backend owns the marker string via `mtmd_default_marker()`); `Conversation::render` stays the simple text-only format. Text-only backends insert an explanatory note instead of markers.
 12. **Existing-user catalog migration** (Phase 3): the user's seeded `config.toml` keeps its old string-form Gemma entry (user values win over crate defaults), so it was migrated in place to the table form; fresh installs get vision automatically.
+13. **Computer opt-in is file-based for now** (Phase 4): the settings-page tool-policy toggles were deferred, so opting in means editing `tool-policies.toml` (`[tools] computer = "allow"` or `"ask"`). The deny-by-default posture is unchanged: while denied the tool is invisible to the model.
+14. **enigo key naming** (Phase 4): `Key::Command`/`Super`/`Windows` are deprecated in enigo 0.2.1 (renamed to `Meta`); the mapping uses `Meta` (which resolves to the Command key on macOS). `Key::Insert` does not exist on macOS, so the `"insert"` key name is gated out there.
