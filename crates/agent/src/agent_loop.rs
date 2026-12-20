@@ -141,13 +141,30 @@ fn tool_result_turn(payload: &serde_json::Value) -> String {
     format!("<<tool_result>>{payload}")
 }
 
-/// Truncate a string on a char boundary, appending a marker.
+/// Truncate a tool result to `max_chars`, keeping the **head and the tail**
+/// (middle-out) with a marker between them (Phase 5 compression). For long
+/// file reads / API responses the start and end of the content are usually the
+/// most informative parts (the beginning frames the document, the end often
+/// holds the conclusion); the middle is frequently redundant. Falls back to
+/// head-only when there is no room for both halves.
 fn truncate(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
+    let n = s.chars().count();
+    if n <= max_chars {
         return s.to_string();
     }
-    let cut: String = s.chars().take(max_chars).collect();
-    format!("{cut}…[truncated]")
+    const MARKER: &str = "…[truncated: middle omitted]…";
+    let marker = MARKER.chars().count();
+    let budget = max_chars.saturating_sub(marker);
+    if budget == 0 {
+        // No room for head+tail — head-only (the original behaviour).
+        let cut: String = s.chars().take(max_chars).collect();
+        return format!("{cut}…[truncated]");
+    }
+    let head_n = budget.div_ceil(2);
+    let tail_n = budget - head_n;
+    let head: String = s.chars().take(head_n).collect();
+    let tail: String = s.chars().skip(n - tail_n).collect();
+    format!("{head}{MARKER}{tail}")
 }
 
 /// A short human-readable preview of a tool outcome, for the status line.
@@ -416,7 +433,11 @@ mod tests {
                 Danger::ReadOnly
             }
             fn execute(&self, _args: Value) -> std::result::Result<Value, String> {
-                Ok(serde_json::json!({"text": "x".repeat(100_000)}))
+                // Distinguishable head (x) / middle (MIDDLE) / tail (y) so the
+                // middle-out truncation can be verified.
+                Ok(serde_json::json!({
+                    "text": format!("{}MIDDLE{}", "x".repeat(50_000), "y".repeat(50_000))
+                }))
             }
         }
         let mut r = ToolRegistry::new();
@@ -443,7 +464,11 @@ mod tests {
         .unwrap();
         let hist = conv.history();
         let result_turn = hist.iter().find(|m| m.text.starts_with("<<tool_result>>")).unwrap();
-        assert!(result_turn.text.contains("[truncated]"));
+        assert!(result_turn.text.contains("[truncated:"), "{}", &result_turn.text);
+        // Middle-out: head AND tail survive, the middle does not.
+        assert!(result_turn.text.contains("xxx"), "head kept");
+        assert!(result_turn.text.contains("yyy"), "tail kept");
+        assert!(!result_turn.text.contains("MIDDLE"), "middle dropped");
         assert!(result_turn.text.chars().count() < 1000);
     }
 

@@ -5,6 +5,7 @@
 pub mod audit;
 pub mod computer;
 pub mod file;
+pub mod mcp;
 pub mod net;
 pub mod permissions;
 pub mod screen;
@@ -35,8 +36,14 @@ pub(crate) fn opt_str_arg(args: &Value, key: &str) -> Option<String> {
 ///
 /// `apps/chat` registers these into a [`chatx_agent::tools::ToolRegistry`]
 /// at startup and applies the persisted policies ([`permissions::load_policies`]).
+///
+/// Phase 5 adds MCP external tools (the `[mcp.*]` servers in
+/// tool-policies.toml) — appended after the built-ins.
 pub fn default_tools() -> Vec<Arc<dyn Tool>> {
-    vec![
+    // NB: the binding is annotated — without it, inference takes the element
+    // type from the first `Arc::new` (concrete) and the trait-object coercion
+    // never happens.
+    let mut tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(file::ReadFile::new()),
         Arc::new(file::ListDir::new()),
         Arc::new(file::SearchFiles::new()),
@@ -44,7 +51,9 @@ pub fn default_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(net::HttpRequest::new()),
         Arc::new(screen::Screenshot::new()),
         Arc::new(computer::Computer::new()),
-    ]
+    ];
+    tools.extend(mcp::mcp_tools());
+    tools
 }
 
 #[cfg(test)]
@@ -58,9 +67,13 @@ mod tests {
         for t in default_tools() {
             reg.register(t);
         }
+        let names = reg.names();
+        // The built-ins come first, in presentation order; MCP tools (when
+        // `[mcp.*]` servers are configured in tool-policies.toml) are appended
+        // after them.
         assert_eq!(
-            reg.names(),
-            vec![
+            &names[..7],
+            &[
                 "read_file",
                 "list_dir",
                 "search_files",
@@ -68,7 +81,8 @@ mod tests {
                 "http_request",
                 "screenshot",
                 "computer"
-            ]
+            ][..],
+            "{names:?}"
         );
         // Danger-class defaults: file reads allow, writes/network/private ask,
         // computer operation denies (invisible until the user opts in).

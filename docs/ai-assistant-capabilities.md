@@ -392,10 +392,10 @@ New `UiEvent` variants: `ToolCall{name}`, `ToolResult{name, ok}` (Phase 1 minima
 
 ### Phase 5 — optional upgrades
 
-- [ ] Track A: native chat template + tools + GBNF grammar in LlamaBackend (reliability upgrade for Qwen3/Gemma; the parser stays)
-- [ ] `apps/cli` bin: terminal assistant (same registry, y/n approval)
-- [ ] MCP external tools (the registry accepts them naturally)
-- [ ] Tool-result summarization/compression (token optimization for long file reads)
+- [~] Track A: native chat template + tools + GBNF grammar in LlamaBackend — **deferred** (see §13): the vendored bindings already support it (`LlamaSampler::grammar`, `json_schema_to_grammar`), but wiring tool schemas to the backend needs a trait-level injection design; the Track B parser stays the reliability backbone. Design notes: add `fn set_tool_schemas(&mut self, &[(&str, &Value)])` to the `Llm` trait (default no-op); `LlamaBackend` builds a GBNF grammar constraining the ```tool block JSON and prepends a grammar sampler to the chain; the agent loop calls it once when the registry is non-empty.
+- [x] `apps/cli` bin: terminal assistant (same registry, policies, audit; terminal y/a/d approval; `--features llama` for the real model, echo backend otherwise)
+- [x] MCP external tools (the registry accepts them naturally): minimal stdio JSON-RPC client (`capabilities/mcp.rs`); servers declared as `[mcp.<name>]` in tool-policies.toml; tools registered as `<server>.<tool>` (prefixed — an MCP `read_file` must not replace the sandboxed one); `Danger::Network` → ask by default; live round-trip test with a fake python3 server
+- [x] Tool-result compression: middle-out truncation (head + tail kept, marker between; agent_loop `truncate`)
 
 ---
 
@@ -434,3 +434,6 @@ New `UiEvent` variants: `ToolCall{name}`, `ToolResult{name, ok}` (Phase 1 minima
 12. **Existing-user catalog migration** (Phase 3): the user's seeded `config.toml` keeps its old string-form Gemma entry (user values win over crate defaults), so it was migrated in place to the table form; fresh installs get vision automatically.
 13. **Computer opt-in is file-based for now** (Phase 4): the settings-page tool-policy toggles were deferred, so opting in means editing `tool-policies.toml` (`[tools] computer = "allow"` or `"ask"`). The deny-by-default posture is unchanged: while denied the tool is invisible to the model.
 14. **enigo key naming** (Phase 4): `Key::Command`/`Super`/`Windows` are deprecated in enigo 0.2.1 (renamed to `Meta`); the mapping uses `Meta` (which resolves to the Command key on macOS). `Key::Insert` does not exist on macOS, so the `"insert"` key name is gated out there.
+15. **Track A deferred** (Phase 5): grammar-constrained tool calls need tool schemas at the backend; the clean wiring is a trait-level `set_tool_schemas` (design notes in the Phase 5 checklist). The bindings already expose `LlamaSampler::grammar` + `json_schema_to_grammar`, so this is a bounded follow-up.
+16. **MCP tool naming** (Phase 5): MCP tools are registered as `<server>.<tool>` — the prefix keeps them distinct from the built-ins (an MCP filesystem server's `read_file` must NOT silently replace the sandboxed one). Tool names/descriptions are leaked to `&'static str` (the `Tool` trait's name type); they live for the process lifetime anyway. MCP servers are declared in `tool-policies.toml` (`[mcp.<name>]` command/args/env) — the cli crate owns that file, so no core-config change was needed.
+17. **Tool-result truncation is middle-out** (Phase 5): head + tail are kept with a `…[truncated: middle omitted]…` marker (the start frames a document, the end often holds the conclusion).
