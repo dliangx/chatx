@@ -206,17 +206,20 @@ pub struct ImageRef { pub path: std::path::PathBuf }
 ```
 apps/cli/
 ├── Cargo.toml          # name stays "cli"; add [lib]; deps: chatx-agent,
-│                       #   serde_json (+ ureq in Phase 2, enigo in Phase 4)
+│                       #   serde_json (+ ureq Phase 2, enigo Phase 4, url Phase 3)
 ├── src/
 │   ├── lib.rs          # pub mod capabilities + assembly entry
-│   ├── main.rs         # bin (stub today; Phase 5 terminal assistant)
+│   ├── main.rs         # bin — Phase 5 terminal assistant (same registry, y/N/a/d)
 │   └── capabilities/
 │       ├── mod.rs      # pub fn default_tools() -> Vec<Arc<dyn Tool>> (policy-filtered)
-│       ├── file.rs     # read_file / list_dir / search_files
+│       ├── file.rs     # read_file / list_dir / search_files / write_file
 │       ├── net.rs      # http_request
 │       ├── screen.rs   # screenshot
-│       ├── computer.rs # computer (Phase 4)
-│       └── permissions.rs  # policy store (config.toml [tools.*]), path sandbox, domain ACL
+│       ├── computer.rs # computer (Phase 4): open_app / click / type / key / scroll / move
+│       ├── shell.rs    # shell (Phase 5): command execution — the scripting channel
+│       ├── mcp.rs      # MCP external tools (Phase 5): stdio JSON-RPC client
+│       ├── audit.rs    # audit-log appender (mandatory trail)
+│       └── permissions.rs  # policy store (tool-policies.toml), path sandbox, domain ACL
 ```
 
 ### 4.1 File capabilities (file.rs)
@@ -248,9 +251,21 @@ The first macOS call triggers the Screen Recording permission (TCC); xcap handle
 
 | Tool | Args | Behavior |
 |---|---|---|
-| `computer` | `{action: click/type/key/scroll/move, ...}` | enigo (new dep; cross-platform mouse/keyboard). **Default deny** (settings page opt-in); while enabled, every call asks (upgradeable to "allow for this session"); all actions go to the audit log (§8) |
+| `computer` | `{action: open_app/click/type/key/scroll/move, ...}` | enigo (cross-platform mouse/keyboard) + `open_app` (process launch: macOS `open -a`, Windows `Start-Process`, Linux exec-by-name — no TCC gate). **Default deny** (opt-in via tool-policies.toml); `ask` → per-call approval dialog; all calls audit-logged (§8) |
 
-macOS requires the Accessibility permission (TCC); enigo uses CGEvent. Highest risk — lands last.
+macOS requires the Accessibility permission (TCC) for event injection; enigo uses CGEvent. The tool + enigo dep are gated to `macos|windows|linux` (mobile has no cross-app injection). Platform support + strategies (keyboard-first vs visual): Phase 4 checklist.
+
+### 4.5 Shell execution (shell.rs, Phase 5)
+
+| Tool | Args | Behavior |
+|---|---|---|
+| `shell` | `{command, cwd?, timeout?}` | `sh -c` (macOS/Linux) / `cmd /C` (Windows); exit code + stdout/stderr (64 KiB per stream, drained so the child never blocks); timeout → kill. **Default deny** (same posture as `computer`) |
+
+The **execution channel for scripting professional software**: the model writes a script with `write_file` and runs it here — e.g. `blender --background --python scene.py` builds a complex scene headlessly (one audited command instead of hundreds of input-event rounds). This is also the reliable path for "operate Blender to create a complex scene": input-event driving is fine for simple stuff, but scripting compresses + verifies the work.
+
+### 4.6 MCP external tools (mcp.rs, Phase 5)
+
+Servers are declared in `tool-policies.toml` (`[mcp.<name>]` command/args/env); each server's tools register as `<server>.<tool>` (prefixed — an MCP `read_file` cannot replace the sandboxed one). `Danger::Network` → ask by default. Example — **blender-mcp** (mcp-for-blender): install the Blender addon (`uvx mcp-for-blender install-addon`, enable it in Blender's preferences), then `[mcp.blender] command = "uvx" args = ["mcp-for-blender"]` gives the assistant `execute_blender_code` & friends — structured Blender control, far more reliable than input events for complex scenes.
 
 ---
 
@@ -265,10 +280,14 @@ has no save function, so policies get their own file):
 read_file = "allow"           # allow | ask | deny (defaults by danger class when absent)
 http_request = "ask"
 computer = "deny"             # off by default
+shell = "deny"                # off by default (Phase 5)
 [sandbox]
 roots = ["~/Documents"]       # extra allowed roots (the user home is always allowed)
 [net]
 allow_domains = []            # empty = unrestricted (http_request's ask policy backstops)
+[mcp.blender]                # MCP servers (Phase 5): tools register as <server>.<tool>
+command = "uvx"
+args = ["mcp-for-blender"]
 ```
 
 - Policy store: `apps/cli/src/capabilities/permissions.rs` (`load_policies` / `save_policy` / `sandbox_roots` / `resolve_sandboxed` / `load_allow_domains`; missing/corrupt file → safe defaults; symlink-escape check on canonicalised paths).

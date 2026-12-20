@@ -10,6 +10,8 @@ pub mod mcp;
 pub mod net;
 pub mod permissions;
 pub mod screen;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub mod shell;
 
 use chatx_agent::tools::Tool;
 use serde_json::Value;
@@ -53,9 +55,12 @@ pub fn default_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(screen::Screenshot::new()),
     ];
     // Computer operation is desktop-only (mobile provides no cross-app input
-    // injection; enigo has no mobile backend).
+    // injection; enigo has no mobile backend). The shell tool is desktop-only
+    // too (it targets desktop professional-software scripting).
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     tools.push(Arc::new(computer::Computer::new()));
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    tools.push(Arc::new(shell::Shell::new()));
     tools.extend(mcp::mcp_tools());
     tools
 }
@@ -84,6 +89,7 @@ mod tests {
             "http_request",
             "screenshot",
             "computer",
+            "shell",
         ];
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         let expected: &[&str] = &[
@@ -96,13 +102,16 @@ mod tests {
         ];
         assert_eq!(&names[..expected.len()], expected, "{names:?}");
         // Danger-class defaults: file reads allow, writes/network/private ask,
-        // computer operation denies (invisible until the user opts in).
+        // computer operation + shell deny (invisible until the user opts in).
         assert_eq!(reg.policy("read_file"), Policy::Allow);
         assert_eq!(reg.policy("write_file"), Policy::Ask);
         assert_eq!(reg.policy("http_request"), Policy::Ask);
         assert_eq!(reg.policy("screenshot"), Policy::Ask);
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-        assert_eq!(reg.policy("computer"), chatx_agent::tools::Policy::Deny);
+        {
+            assert_eq!(reg.policy("computer"), chatx_agent::tools::Policy::Deny);
+            assert_eq!(reg.policy("shell"), chatx_agent::tools::Policy::Deny);
+        }
         // The manifest advertises the non-denied tools (computer is hidden
         // while denied).
         let m = reg.manifest();
