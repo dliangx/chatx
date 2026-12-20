@@ -1,12 +1,32 @@
 //! The capability layer (D1): low-level "touches the system" tools the AI
-//! assistant can call. Phase 1: file capabilities. Phase 2 adds network +
-//! screen; Phase 4 adds computer operation.
+//! assistant can call. Phase 1: file capabilities. Phase 2 adds network (done)
+//! + screen; Phase 4 adds computer operation.
 
 pub mod file;
+pub mod net;
 pub mod permissions;
 
 use chatx_agent::tools::Tool;
+use serde_json::Value;
 use std::sync::Arc;
+
+/// A required string argument: trimmed, non-empty, else an error string (fed
+/// back to the model as a failed tool result).
+pub(crate) fn str_arg(args: &Value, key: &str) -> Result<String, String> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("missing or empty \"{key}\" argument"))
+}
+
+/// An optional string argument: trimmed; `None` when absent/empty.
+pub(crate) fn opt_str_arg(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
 
 /// The standard tool set for the AI assistant, in presentation order.
 ///
@@ -17,5 +37,31 @@ pub fn default_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(file::ReadFile::new()),
         Arc::new(file::ListDir::new()),
         Arc::new(file::SearchFiles::new()),
+        Arc::new(net::HttpRequest::new()),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chatx_agent::tools::Policy;
+
+    #[test]
+    fn default_tools_wire_into_the_registry() {
+        let mut reg = chatx_agent::tools::ToolRegistry::new();
+        for t in default_tools() {
+            reg.register(t);
+        }
+        assert_eq!(
+            reg.names(),
+            vec!["read_file", "list_dir", "search_files", "http_request"]
+        );
+        // Danger-class defaults: file reads allow, network asks (the approval
+        // dialog guards it until the user picks "always allow").
+        assert_eq!(reg.policy("read_file"), Policy::Allow);
+        assert_eq!(reg.policy("http_request"), Policy::Ask);
+        // The manifest advertises the network tool (only Deny tools are hidden).
+        let m = reg.manifest();
+        assert!(m.contains("http_request"), "{m}");
+    }
 }

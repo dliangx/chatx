@@ -18,3 +18,5 @@ chatx-agent = { path = "../../crates/agent" }
 chatx-core = { path = "../../crates/core" }
 serde_json = { workspace = true }
 toml = { workspace = true }
+ureq = { workspace = true }
+url = "2"

@@ -267,6 +267,8 @@ http_request = "ask"
 computer = "deny"             # off by default
 [sandbox]
 roots = ["~/Documents"]       # extra allowed roots (the user home is always allowed)
+[net]
+allow_domains = []            # empty = unrestricted (http_request's ask policy backstops)
 ```
 
 - Policy store: `apps/cli/src/capabilities/permissions.rs` (`load_policies` / `save_policy` / `sandbox_roots` / `resolve_sandboxed`; missing/corrupt file → safe defaults; symlink-escape check on canonicalised paths).
@@ -366,7 +368,7 @@ New `UiEvent` variants: `ToolCall{name}`, `ToolResult{name, ok}` (Phase 1 minima
 
 ### Phase 2 — network + screenshot
 
-- [ ] `apps/cli/src/capabilities/net.rs`: http_request (method policy, truncation, domain allowlist)
+- [x] `apps/cli/src/capabilities/net.rs`: http_request (GET/POST only, 64 KiB body cap, hard timeouts, `[net] allow_domains` gate)
 - [ ] `apps/cli/src/capabilities/screen.rs`: screenshot (xcap one-frame → PNG)
 - [ ] write_file tool (ask)
 - [ ] audit log on disk

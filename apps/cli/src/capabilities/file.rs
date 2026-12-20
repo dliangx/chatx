@@ -9,6 +9,7 @@
 //! production uses the persisted roots ([`super::permissions::sandbox_roots`]).
 
 use super::permissions;
+use super::{opt_str_arg, str_arg};
 use chatx_agent::tools::{Danger, Tool};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -21,21 +22,6 @@ const SEARCH_MAX_FILE_BYTES: u64 = 1024 * 1024;
 const LIST_MAX_ENTRIES: usize = 500;
 const SEARCH_MAX_RESULTS: usize = 100;
 const SEARCH_MAX_FILES: usize = 5000;
-
-fn str_arg(args: &Value, key: &str) -> Result<String, String> {
-    args.get(key)
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("missing or empty \"{key}\" argument"))
-}
-
-fn opt_str_arg(args: &Value, key: &str) -> Option<String> {
-    args.get(key)
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
 
 /// True when the first bytes look binary (a NUL byte in the first 8 KiB).
 fn looks_binary(bytes: &[u8]) -> bool {

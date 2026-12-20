@@ -12,6 +12,9 @@
 //!
 //! [tools]
 //! read_file = "allow"           # allow | ask | deny
+//!
+//! [net]
+//! allow_domains = []            # empty = unrestricted (http_request's ask policy backstops)
 //! ```
 
 use chatx_agent::tools::Policy;
@@ -87,6 +90,33 @@ pub fn save_policy(name: &str, policy: Policy) -> Result<(), String> {
         .ok_or_else(|| "tool-policies.toml: [tools] is not a table".to_string())?;
     tools.insert(name.to_string(), toml::Value::String(s.to_string()));
     write_table(&table)
+}
+
+/// The persisted `[net] allow_domains` list (empty = unrestricted). Lowercased,
+/// de-duplicated. Missing/corrupt file → empty. Never fails.
+pub fn load_allow_domains() -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(text) = std::fs::read_to_string(policy_file()) else {
+        return out;
+    };
+    let Ok(v) = text.parse::<toml::Value>() else {
+        return out;
+    };
+    if let Some(list) = v
+        .get("net")
+        .and_then(|n| n.get("allow_domains"))
+        .and_then(|a| a.as_array())
+    {
+        for item in list {
+            if let Some(s) = item.as_str() {
+                let s = s.trim().to_ascii_lowercase();
+                if !s.is_empty() && !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The sandbox roots: the user home (always) plus any configured extras
