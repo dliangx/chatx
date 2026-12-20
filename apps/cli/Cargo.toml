@@ -16,7 +16,6 @@ path = "src/main.rs"
 [dependencies]
 chatx-agent = { path = "../../crates/agent" }
 chatx-core = { path = "../../crates/core" }
-enigo = { workspace = true }
 screen = { path = "../../crates/screen" }
 serde_json = { workspace = true }
 toml = { workspace = true }
@@ -24,6 +23,13 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 ureq = { workspace = true }
 url = "2"
+
+# The computer-operation tool is desktop-only: mobile platforms provide no
+# cross-app input injection (iOS sandbox; Android's INJECT_EVENTS is
+# system-level), and enigo's "all other unix" backend resolves to the X11/
+# Wayland implementation — which does not compile for mobile targets.
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
+enigo = { workspace = true }
 
 [features]
 # The terminal assistant (`cargo run -p cli --features llama`) uses the real

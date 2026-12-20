@@ -388,6 +388,11 @@ New `UiEvent` variants: `ToolCall{name}`, `ToolResult{name, ok}` (Phase 1 minima
 - [x] enigo dep; `computer.rs` (click/type/key/scroll/move) — key combos (`cmd+shift+4`), absolute-coordinate moves, `Danger::System`
 - [x] default deny + opt-in (`[tools] computer = "allow"|"ask"` in tool-policies.toml; the manifest hides the tool while denied) + per-call ask (the approval dialog) + mandatory audit (the P2 registry hook)
 - [x] macOS Accessibility permission guidance — `AXIsProcessTrusted` checked before posting events; denied → actionable error (System Settings → Privacy & Security → Accessibility)
+- **Platform support** (input injection differs per platform; the tool + enigo dep are gated to `macos|windows|linux` — mobile has no cross-app injection):
+  - **macOS** — needs the Accessibility TCC permission (events are silently dropped without it; the `AXIsProcessTrusted` gate turns that into an actionable error). Pitfall: TCC attributes the grant to the binary's signature/path — an unsigned debug rebuild may need the permission re-granted. Screen capture (`screenshot`) needs the separate Screen Recording permission.
+  - **Windows** — no permission toggle; the constraint is UIPI: input cannot be injected into elevated (admin) processes or the secure desktop (UAC/lock screen).
+  - **Linux X11** — works out of the box (XTEST; no client isolation by design). **Wayland** — restricted: cross-client injection needs compositor support (enigo uses libei/reis; GNOME exposes it via the remote-desktop portal).
+  - **iOS / Android** — not provided (iOS sandbox; Android `INJECT_EVENTS` is system-level). The tool is desktop-only; the enigo dep is target-gated so mobile builds stay clean (verified: iOS compiles, enigo absent from the Android tree).
 - **Acceptance**: with opt-in, "open TextEdit and type hello" works; deny path + audit log correct; tool invisible while off
 
 ### Phase 5 — optional upgrades

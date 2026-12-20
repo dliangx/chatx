@@ -3,6 +3,7 @@
 //! (done); Phase 4 adds computer operation.
 
 pub mod audit;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub mod computer;
 pub mod file;
 pub mod mcp;
@@ -50,8 +51,11 @@ pub fn default_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(file::WriteFile::new()),
         Arc::new(net::HttpRequest::new()),
         Arc::new(screen::Screenshot::new()),
-        Arc::new(computer::Computer::new()),
     ];
+    // Computer operation is desktop-only (mobile provides no cross-app input
+    // injection; enigo has no mobile backend).
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    tools.push(Arc::new(computer::Computer::new()));
     tools.extend(mcp::mcp_tools());
     tools
 }
@@ -70,26 +74,34 @@ mod tests {
         let names = reg.names();
         // The built-ins come first, in presentation order; MCP tools (when
         // `[mcp.*]` servers are configured in tool-policies.toml) are appended
-        // after them.
-        assert_eq!(
-            &names[..7],
-            &[
-                "read_file",
-                "list_dir",
-                "search_files",
-                "write_file",
-                "http_request",
-                "screenshot",
-                "computer"
-            ][..],
-            "{names:?}"
-        );
+        // after them. The computer tool is desktop-only.
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        let expected: &[&str] = &[
+            "read_file",
+            "list_dir",
+            "search_files",
+            "write_file",
+            "http_request",
+            "screenshot",
+            "computer",
+        ];
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        let expected: &[&str] = &[
+            "read_file",
+            "list_dir",
+            "search_files",
+            "write_file",
+            "http_request",
+            "screenshot",
+        ];
+        assert_eq!(&names[..expected.len()], expected, "{names:?}");
         // Danger-class defaults: file reads allow, writes/network/private ask,
         // computer operation denies (invisible until the user opts in).
         assert_eq!(reg.policy("read_file"), Policy::Allow);
         assert_eq!(reg.policy("write_file"), Policy::Ask);
         assert_eq!(reg.policy("http_request"), Policy::Ask);
         assert_eq!(reg.policy("screenshot"), Policy::Ask);
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         assert_eq!(reg.policy("computer"), chatx_agent::tools::Policy::Deny);
         // The manifest advertises the non-denied tools (computer is hidden
         // while denied).
