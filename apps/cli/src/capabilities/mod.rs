@@ -9,6 +9,7 @@ pub mod file;
 pub mod mcp;
 pub mod net;
 pub mod permissions;
+pub mod sculta;
 pub mod screen;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub mod shell;
@@ -53,6 +54,9 @@ pub fn default_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(file::WriteFile::new()),
         Arc::new(net::HttpRequest::new()),
         Arc::new(screen::Screenshot::new()),
+        // sculta is pure-Rust + cross-platform (no platform-specific code), so
+        // it is NOT desktop-gated — 3D modeling works on mobile too.
+        Arc::new(sculta::Sculta::new()),
     ];
     // Computer operation is desktop-only (mobile provides no cross-app input
     // injection; enigo has no mobile backend). The shell tool is desktop-only
@@ -88,6 +92,7 @@ mod tests {
             "write_file",
             "http_request",
             "screenshot",
+            "sculta",
             "computer",
             "shell",
         ];
@@ -99,14 +104,17 @@ mod tests {
             "write_file",
             "http_request",
             "screenshot",
+            "sculta",
         ];
         assert_eq!(&names[..expected.len()], expected, "{names:?}");
         // Danger-class defaults: file reads allow, writes/network/private ask,
         // computer operation + shell deny (invisible until the user opts in).
+        // sculta is ReadOnly (allow) — the smooth default 3D path.
         assert_eq!(reg.policy("read_file"), Policy::Allow);
         assert_eq!(reg.policy("write_file"), Policy::Ask);
         assert_eq!(reg.policy("http_request"), Policy::Ask);
         assert_eq!(reg.policy("screenshot"), Policy::Ask);
+        assert_eq!(reg.policy("sculta"), Policy::Allow);
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
             assert_eq!(reg.policy("computer"), chatx_agent::tools::Policy::Deny);

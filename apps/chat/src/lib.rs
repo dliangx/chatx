@@ -1238,6 +1238,9 @@ pub fn run_app() {
             let wr = weak.clone();
             move || {
                 attach::clear();
+                // A fresh conversation gets a fresh sculta scene (no geometry
+                // leaks between conversations).
+                cli::capabilities::sculta::reset_scene();
                 ai::reset(wr.clone())
             }
         });
@@ -1245,6 +1248,7 @@ pub fn run_app() {
             let wr = weak.clone();
             move || {
                 attach::clear();
+                cli::capabilities::sculta::reset_scene();
                 new_ai_conv(&wr)
             }
         });

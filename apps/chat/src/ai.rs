@@ -21,7 +21,9 @@ use slint::SharedString;
 use crate::{AiAssistantState, AiMessageRow, MainWindow};
 
 const SYSTEM_PROMPT: &str = "You are ChatX's built-in assistant. Be concise and helpful. \
-     You are running fully locally; you have no network access.";
+     You are running fully locally; you have no network access. \
+     For 3D modeling, use the sculta tool by default (fast, watertight, in-process); \
+     use the blender MCP tools only when the user explicitly asks for Blender.";
 
 /// The assistant's tool registry (D1/D2): the low-level capabilities live in
 /// `apps/cli`, the framework in `chatx-agent`. Built once on first use; the
