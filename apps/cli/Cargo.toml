@@ -17,10 +17,9 @@ path = "src/main.rs"
 chatx-agent = { path = "../../crates/agent" }
 chatx-core = { path = "../../crates/core" }
 screen = { path = "../../crates/screen" }
-# sculta — the default 3D-modeling engine (pure-Rust, ~1.7 MB). Path deps to
-# the local clone; swap for a git/vendor dep if the clone moves.
-sculta-lang = { path = "/Users/liang/sculta/crates/sculta-lang" }
-sculta-core = { path = "/Users/liang/sculta/crates/sculta-core" }
+
+sculta-lang = { path = "../../vendor/sculta/crates/sculta-lang" }
+sculta-core = { path = "../../vendor/sculta/crates/sculta-core" }
 serde_json = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
