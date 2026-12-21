@@ -51,13 +51,17 @@ fn main() {
     eprintln!("Type a message (/help for commands). Ctrl-C quits.");
 
     let mut conv = chatx_agent::Conversation::new(format!("{SYSTEM_BASE}{}", reg.manifest()));
-    let mut stdin = std::io::stdin().lock();
 
     loop {
         print!("chatx> ");
         let _ = std::io::stdout().flush();
         let mut line = String::new();
-        match stdin.read_line(&mut line) {
+        // Lock stdin per read — never hold a StdinLock across the `approve`
+        // callback below: the global stdin buffer's mutex is not reentrant, so
+        // a second `std::io::stdin().lock()` on the same thread would
+        // self-deadlock. (The BufReader's read-ahead buffer persists between
+        // locks, so piped input is still consumed correctly.)
+        match std::io::stdin().lock().read_line(&mut line) {
             Ok(0) => break, // EOF
             Err(_) => break,
             Ok(_) => {}
@@ -91,6 +95,10 @@ fn main() {
         conv.user(text);
 
         // Terminal approval for Policy::Ask tools: y/N/a(lways)/d(eny).
+        // NB: this takes a *transient* stdin lock per prompt. It must never
+        // hold one across the REPL loop (see above): the global stdin buffer's
+        // mutex is not reentrant, so a nested `stdin().lock()` on the same
+        // thread would self-deadlock.
         let approve = |name: &str, args: &serde_json::Value| -> Decision {
             eprintln!("\n🔧 {name} wants to run: {}", args_summary(args));
             eprint!("  allow? [y/N/a=lways/d=eny] > ");
