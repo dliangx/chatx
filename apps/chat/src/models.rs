@@ -464,6 +464,43 @@ pub fn select(name: &str) {
     chatx_agent::set_selected_model(Some(path));
     crate::ai::reload();
     publish_rows();
+    ensure_vision_projector(name);
+}
+
+/// Self-heal for the D3 chicken-and-egg gap: the picker only offers
+/// "Download" while the weights are missing, so a model whose `.gguf` was
+/// seeded out-of-band (or whose projector fetch failed once) stays "ready"
+/// forever and `download_worker` — the only place the mmproj is fetched —
+/// never runs. Meanwhile the attach button stays hidden (`vision-ready`
+/// requires the projector file), so nothing would ever fetch it. Kick the
+/// resumable mmproj download whenever the active model needs one; on success
+/// the actor reloads (picks up the projector) and the attach button appears.
+fn ensure_vision_projector(name: &str) {
+    let Some(url) = mmproj_url_for(name) else { return };
+    if mmproj_file_for(name).exists() { return; }
+    let name = name.to_string();
+    std::thread::Builder::new()
+        .name(format!("chatx-mmproj-{name}"))
+        .spawn(move || {
+            let cancel: Flag = Arc::new(AtomicBool::new(false));
+            let pause: Flag = Arc::new(AtomicBool::new(false));
+            tracing::info!("[model] {name}: vision projector missing — fetching");
+            match download_mmproj(&name, &url, &cancel, &pause) {
+                Ok(()) => {
+                    tracing::info!("[model] {name}: mmproj downloaded — vision enabled");
+                    // The actor rebuilds its backend → picks up the projector.
+                    crate::ai::reload();
+                    // Flip `vision-ready` → the attach button appears.
+                    publish_rows();
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "[model] {name}: mmproj download failed (text-only still works): {e}"
+                    );
+                }
+            }
+        })
+        .ok();
 }
 
 /// The currently-active model: its catalog `name` and the `.gguf` `path` to
@@ -548,6 +585,9 @@ pub fn restore_on_launch() {
     let Some(name) = persisted_selected() else { return };
     let path = file_for(&name);
     chatx_agent::set_selected_model(Some(path));
+    // The persisted model is active from this launch — self-heal a missing
+    // vision projector (the picker can't: a "ready" row only offers Select).
+    ensure_vision_projector(&name);
 }
 
 pub fn download(name: &str) {
@@ -801,7 +841,14 @@ fn streaming_download(
             return;
         }
     };
-    let mut file = match std::fs::OpenOptions::new().append(true).open(&part) {
+    // Resume correctness: appending is only valid on 206 Partial Content. A 200
+    // means the server sent the whole blob — appending it to a stale `.part`
+    // would corrupt the file; drop the part and restart from scratch.
+    if have > 0 && resp.status() != 206 {
+        let _ = std::fs::remove_file(&part);
+        have = 0;
+    }
+    let mut file = match std::fs::OpenOptions::new().append(true).create(true).open(&part) {
         Ok(f) => f,
         Err(e) => {
             set_result(name, "error", &format!("open: {e}"));
@@ -935,6 +982,14 @@ fn download_mmproj(name: &str, url: &str, cancel: &Flag, pause: &Flag) -> Result
         }
         Err(e) => return Err(format!("{e}")),
     };
+    // Resume correctness: appending is only valid when the server honoured the
+    // Range request (206 Partial Content). A 200 means it sent the **whole**
+    // blob — appending that to a stale `.part` would corrupt the file (the
+    // result is larger than the blob and its weights are shifted). Truncate and
+    // restart instead.
+    if have > 0 && resp.status() != 206 {
+        let _ = std::fs::remove_file(&part);
+    }
     let mut file = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
@@ -1262,7 +1317,7 @@ fn voice_download_file(
     if dst.exists() {
         return Ok(()); // this file already downloaded
     }
-    let have: u64 = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    let mut have: u64 = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
     // Files may live in subdirectories (`onnx/…`, `speech_tokenizer/…`), so
     // ensure the part file's parent exists before opening it.
     if let Some(parent) = part.parent() {
@@ -1280,6 +1335,13 @@ fn voice_download_file(
         Err(ureq::Error::Status(416, _)) => return Ok(()), // already complete
         Err(e) => return Err(format!("{e}")),
     };
+    // Resume correctness: appending is only valid on 206 Partial Content. A 200
+    // means the server sent the whole file — appending it to a stale `.part`
+    // would corrupt it; drop the part and restart from scratch.
+    if have > 0 && resp.status() != 206 {
+        let _ = std::fs::remove_file(&part);
+        have = 0;
+    }
     // Add this file's remaining size to the model's `total` so the progress
     // bar is meaningful. The GET response (which follows hf-mirror's 302 to the
     // CDN) carries the real `content-length`; a Range resume returns the slice
@@ -1501,6 +1563,12 @@ fn vad_download_file(model_id: &str, f: &chatx_core::config::VoiceFile) -> Resul
                 continue;
             }
         };
+        // Resume correctness: appending is only valid on 206 Partial Content.
+        // A 200 means the server sent the whole file — appending it to a stale
+        // `.part` would corrupt it; drop the part and restart from scratch.
+        if have > 0 && resp.status() != 206 {
+            let _ = std::fs::remove_file(&part);
+        }
         let mut file = match std::fs::OpenOptions::new().append(true).create(true).open(&part) {
             Ok(file) => file,
             Err(e) => return Err(format!("open: {e}")),
