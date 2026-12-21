@@ -204,6 +204,19 @@ pub fn gpu_split_mode() -> GpuSplitMode {
     }
 }
 
+/// KV-cache memory budget (megabytes) for the local LLM's context window —
+/// see `config.toml`. The assistant caps the window so the KV cache stays
+/// within budget: `n_ctx = min(model's trained length, budget ÷ KV bytes per
+/// token)`. Non-positive or missing values fall back to 2048.
+pub fn kv_budget_mb() -> u64 {
+    const DEFAULT_KV_BUDGET_MB: u64 = 2048;
+    let cfg = load();
+    match cfg.get("kv_budget_mb") {
+        Some(Value::Integer(n)) if *n > 0 => *n as u64,
+        _ => DEFAULT_KV_BUDGET_MB,
+    }
+}
+
 /// One file belonging to a voice model (STT or TTS).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoiceFile {

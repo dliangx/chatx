@@ -19,12 +19,13 @@
 //! the role framing (`<system>/<user>/<assistant>`) is whatever the GGUF was
 //! trained with — not a hand-rolled `<<user>>` tag the model may not know.
 
+use std::num::NonZeroU32;
 use std::path::Path;
 
-use chatx_core::config::{gpu_device, gpu_split_mode, GpuDeviceRef, GpuDeviceSpec, GpuSplitMode};
+use chatx_core::config::{gpu_device, gpu_split_mode, kv_budget_mb, GpuDeviceRef, GpuDeviceSpec, GpuSplitMode};
 use crate::conversation::{Conversation, ImageRef};
 use crate::{Error, Llm, Result};
-use llama_cpp_2::context::params::LlamaContextParams;
+use llama_cpp_2::context::params::{KvCacheType, LlamaContextParams};
 use llama_cpp_2::context::LlamaContext;
 // Aliased so our own public `LlamaBackend` struct doesn't shadow the
 // runtime type it must hold (a same-named field would become self-referential).
@@ -34,10 +35,48 @@ use llama_cpp_2::model::params::{LlamaModelParams, LlamaSplitMode};
 use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel};
 use llama_cpp_2::mtmd::{mtmd_default_marker, MtmdBitmap, MtmdContext, MtmdContextParams, MtmdInputText};
 use llama_cpp_2::sampling::LlamaSampler;
+use llama_cpp_2::token::LlamaToken;
+
+/// Fallback context window when the GGUF carries no trained-length metadata.
+const FALLBACK_N_CTX: u32 = 4096;
+
+/// Cap on the context's logical batch (`n_batch`) — the chunk size for the
+/// chunked prefill in `complete`. llama.cpp accepts at most `n_batch` tokens
+/// per decode call; prompts longer than one chunk (a tool manifest alone can
+/// run 6-8K tokens) are submitted in several calls with globally increasing
+/// positions, so the effective prompt bound is `n_ctx`, not this. 4096 is a
+/// moderate chunk size (fewer decode calls than the 2048 default).
+const MAX_N_BATCH: u32 = 4096;
+
+/// KV cache quantization — the resident-memory knob. The KV cache for a 32K
+/// window on Qwen3-4B is ~4.7 GB at F16; Q8_0 halves it (~2.4 GB) with
+/// negligible quality loss; Q4_0 would quarter it (~1.2 GB) at a slightly
+/// larger quality cost. Quantized V cache requires flash attention —
+/// llama.cpp's default AUTO policy enables it automatically (and Q4_0/Q8_0
+/// block size 32 divides Qwen3's head_dim 128, which the K-cache check
+/// requires).
+const KV_CACHE_TYPE: KvCacheType = KvCacheType::Q8_0;
 
 /// A local GGUF model loaded with `llama-cpp-2`.
 pub struct LlamaBackend {
+    /// Persistent decode context for the incremental text path, created on
+    /// first use. Declared **first** on purpose: fields drop in declaration
+    /// order, and the context's C-side state references the runtime and the
+    /// model — `llama_free` on the context must run while both are alive.
+    text_ctx: Option<LlamaContext<'static>>,
+    /// The vision projector (mmproj), when the model ships one next to its
+    /// weights (`<stem>.mmproj.gguf`) — Phase 3 (D3). `None` = text-only.
+    /// Declared before `_runtime`/`model` for the same drop-order reason:
+    /// the mtmd context's C-side state references both.
+    mmproj: Option<MtmdContext>,
     _runtime: LlamaRuntime,
+    /// Tokens already resident in `text_ctx`'s KV cache, in order: the last
+    /// rendered prompt plus everything generated since. The next turn's
+    /// rendered prompt must start with this; when it doesn't (history was
+    /// evicted, the conversation was replaced, a barge-in shifted a token
+    /// boundary), the context is rebuilt from scratch — correctness never
+    /// depends on the fast path.
+    consumed: Vec<LlamaToken>,
     model: LlamaModel,
     /// The model's chat template, fetched once at load.
     chat_template: LlamaChatTemplate,
@@ -45,27 +84,41 @@ pub struct LlamaBackend {
     n_ctx: u32,
     /// Hard cap on generated tokens per turn (guard against runaway output).
     max_tokens: u32,
-    /// The vision projector (mmproj), when the model ships one next to its
-    /// weights (`<stem>.mmproj.gguf`) — Phase 3 (D3). `None` = text-only.
-    mmproj: Option<MtmdContext>,
 }
 
 impl LlamaBackend {
-    /// Load a GGUF file. `n_ctx` is the context window (defaults to 4096);
-    /// `max_tokens` caps the assistant's output length per turn (default 2048).
+    /// Load a GGUF file. `n_ctx` is the context window in tokens; pass **0**
+    /// to derive it: `min(model's trained length, KV memory budget per token)`
+    /// — the budget is `kv_budget_mb` in config.toml (default 2048 MB), with
+    /// [`FALLBACK_N_CTX`] used when the GGUF carries no trained-length
+    /// metadata. `max_tokens` caps the assistant's output length per turn
+    /// (default 2048).
     pub fn load(
         path: impl AsRef<Path>,
         n_ctx: u32,
         max_tokens: u32,
     ) -> Result<Self> {
-        let n_ctx = n_ctx.max(512);
-
         let backend = LlamaRuntime::init().map_err(|e| Error::Model(e.to_string()))?;
         // [gpu] config: device selection + split mode. Resolution needs the
         // ggml backend enumeration, which is available once the runtime is up.
         let params = model_params_from_config();
         let model = LlamaModel::load_from_file(&backend, path.as_ref(), &params)
             .map_err(|e| Error::Model(format!("load model: {e}")))?;
+
+        // Resolve the context window: an explicit value wins; 0 means "derive
+        // from the model + memory budget": min(trained length, KV budget per
+        // token). The budget knob is `kv_budget_mb` in config.toml.
+        let n_ctx = if n_ctx == 0 {
+            let train = model.n_ctx_train();
+            let train = if train == 0 { FALLBACK_N_CTX } else { train };
+            let budget_bytes = kv_budget_mb().saturating_mul(1024 * 1024);
+            let per_token = Self::kv_bytes_per_token(&model);
+            let capped = if per_token > 0 { budget_bytes / per_token } else { u64::MAX };
+            train.min(u32::try_from(capped).unwrap_or(u32::MAX))
+        } else {
+            n_ctx
+        }
+        .max(512);
 
         // Fetch the model's own chat template once; the prompt for every
         // completion is rendered through it (see `complete`).
@@ -78,13 +131,71 @@ impl LlamaBackend {
         let mmproj = Self::load_mmproj(&model, path.as_ref());
 
         Ok(Self {
+            text_ctx: None,
             _runtime: backend,
+            consumed: Vec::new(),
             model,
             chat_template,
             n_ctx,
             max_tokens,
             mmproj,
         })
+    }
+
+    /// Bytes of KV cache one token occupies for this model under
+    /// [`KV_CACHE_TYPE`]: `n_layer × n_head_kv × head_dim × 2 (K+V) ×
+    /// element size`. Block-quantized types carry their per-block scale
+    /// overhead; recurrent/state models (no KV heads) yield 0 and are left
+    /// uncapped by the budget.
+    fn kv_bytes_per_token(model: &LlamaModel) -> u64 {
+        let n_layer = u64::from(model.n_layer());
+        let n_head_kv = u64::from(model.n_head_kv());
+        let head_dim = Self::model_head_dim(model);
+        let elem = Self::kv_element_bytes(KV_CACHE_TYPE);
+        ((n_layer * n_head_kv * head_dim * 2) as f64 * elem).ceil() as u64
+    }
+
+    /// The model's attention head dimension (the K/V cache row width). The
+    /// GGUF metadata key is architecture-specific (`*.attention.key_length`
+    /// on Qwen3/Gemma3, `*.attention.head_dim` on the Llama family), so it
+    /// is enumerated by suffix; falls back to hidden÷heads, then 128.
+    fn model_head_dim(model: &LlamaModel) -> u64 {
+        for i in 0..model.meta_count() {
+            if let Ok(key) = model.meta_key_by_index(i) {
+                if key.ends_with(".attention.key_length") || key.ends_with(".attention.head_dim") {
+                    if let Ok(v) = model.meta_val_str(&key) {
+                        if let Ok(n) = v.trim().parse::<u64>() {
+                            if n > 0 {
+                                return n;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let n_head = u64::from(model.n_head());
+        if n_head > 0 {
+            model.n_embd() as u64 / n_head
+        } else {
+            128
+        }
+    }
+
+    /// Bytes per KV-cache element for a cache type. Block-quantized types
+    /// carry per-block scale overhead (Q8_0: 34 bytes per 32 elements);
+    /// unmapped types fall back to F16's 2.0 (conservative: smaller window).
+    fn kv_element_bytes(t: KvCacheType) -> f64 {
+        match t {
+            KvCacheType::F32 => 4.0,
+            KvCacheType::F16 => 2.0,
+            KvCacheType::Q4_0 => 18.0 / 32.0,
+            KvCacheType::Q4_1 => 20.0 / 32.0,
+            KvCacheType::Q5_0 => 22.0 / 32.0,
+            KvCacheType::Q5_1 => 24.0 / 32.0,
+            KvCacheType::Q8_0 => 34.0 / 32.0,
+            KvCacheType::Q8_1 => 36.0 / 32.0,
+            _ => 2.0,
+        }
     }
 
     /// Phase 3 (D3): a vision model ships its projector (mmproj) file next to
@@ -119,9 +230,10 @@ impl LlamaBackend {
         }
     }
 
-    /// Load with default context (4096) and output cap (2048).
+    /// Load with the model's trained context window (GGUF metadata, capped at
+    /// [`MAX_N_CTX`]) and an output cap of 2048.
     pub fn load_default(path: impl AsRef<Path>) -> Result<Self> {
-        Self::load(path, 4096, 2048)
+        Self::load(path, 0, 2048)
     }
 
     /// Self-test a loaded backend: render a minimal prompt, decode it, and
@@ -280,21 +392,23 @@ impl LlamaBackend {
     fn fit_prompt_images(
         &self,
         conversation: &Conversation,
-        budget: i32,
+        hard_cap: i32,
     ) -> Result<(String, Vec<ImageRef>)> {
         let system = conversation.system().to_string();
         let all = conversation.history().to_vec();
 
-        // Reserve room for the reply so the full turn (prompt + output) fits.
-        let max_prompt_tokens = budget - self.max_tokens.min(self.n_ctx as u32 / 4) as i32;
-
         let (prompt, tokens) = self.render_messages(&system, &all)?;
-        if tokens as i32 <= max_prompt_tokens {
+        if tokens as i32 <= hard_cap {
             return Ok((prompt, kept_images(&all)));
         }
 
-        // Drop oldest turns one at a time until it fits. Always keep the last
-        // turn (the current user message) so the model has immediate context.
+        // Eviction: the conversation outgrew the context window. Trim the
+        // oldest turns down to half the cap — the headroom amortizes the
+        // persistent-context rebuild (the incremental text path resets when
+        // the rendered prompt stops extending the KV state). Always keep the
+        // last turn (the current user message) so the model has immediate
+        // context.
+        let target = hard_cap / 2;
         let keep_min = all.len().min(1);
         let mut drop = 0usize;
         while drop < all.len().saturating_sub(keep_min) {
@@ -303,7 +417,7 @@ impl LlamaBackend {
                 break;
             }
             let (_p, t) = self.render_messages(&system, trimmed)?;
-            if t as i32 <= max_prompt_tokens {
+            if t as i32 <= target {
                 let (p, _) = self.render_messages(&system, trimmed)?;
                 return Ok((p, kept_images(trimmed)));
             }
@@ -326,23 +440,14 @@ impl LlamaBackend {
         conversation: &Conversation,
         on_token: &mut dyn FnMut(String),
     ) -> Result<String> {
-        use std::num::NonZeroU32;
-
-        let backend = &self._runtime;
         let n_ctx = NonZeroU32::new(self.n_ctx).unwrap_or(NonZeroU32::new(4096).unwrap());
 
-        let ctx = self
-            .model
-            .new_context(backend, LlamaContextParams::default().with_n_ctx(Some(n_ctx)))
-            .map_err(|e| Error::Model(format!("new context: {e}")))?;
-
-        // Trim the history (oldest first) to the context's REAL decode limit.
-        // A prompt is submitted in one batch, so it must fit in `n_batch`
-        // (which is <= `n_ctx`), leaving room for the generated reply. Budget
-        // on the smaller of the two so the `n_tokens_all <= n_batch` assert in
-        // `llama_decode` can never fire.
-        let budget = ctx.n_batch().min(ctx.n_ctx()) as i32;
-        let (prompt, images) = self.fit_prompt_images(conversation, budget)?;
+        // Hard cap on the rendered prompt: prompt + reply must fit the context
+        // window. Exceeding it triggers eviction (see `fit_prompt_images`),
+        // which rebuilds the persistent context — the only "slow" event left
+        // in the incremental text path.
+        let hard_cap = self.n_ctx as i32 - self.max_tokens.min(self.n_ctx / 4) as i32;
+        let (prompt, images) = self.fit_prompt_images(conversation, hard_cap)?;
 
         // Auto-clear the cancellation flag at the start of a new generation so
         // a stale cancel from a prior turn doesn't immediately abort this one.
@@ -351,34 +456,132 @@ impl LlamaBackend {
         let mut sampler = LlamaSampler::chain_simple([LlamaSampler::temp(0.8f32), LlamaSampler::dist(1234)]);
 
         // ── prompt decode ──────────────────────────────────────────────────
-        // Text path: the whole prompt in one batch. Vision path: mtmd turns
-        // the prompt's media markers into image chunks and evaluates them into
-        // the context (text chunks decoded too, interleaved).
-        let mut ctx = ctx;
-        let (first_idx, n_cur0): (i32, i32) = if self.mmproj.is_some() && !images.is_empty() {
+        // Text path: incremental — only the tokens that are new since the
+        // last turn are decoded into the persistent context (long prompts
+        // still arrive in `n_batch`-sized chunks). Vision path: mtmd turns
+        // the prompt's media markers into image chunks and evaluates them
+        // into a fresh context (text chunks decoded too, interleaved).
+        if self.mmproj.is_some() && !images.is_empty() {
+            let mut ctx = self
+                .model
+                .new_context(&self._runtime, Self::context_params(n_ctx))
+                .map_err(|e| Error::Model(format!("new context: {e}")))?;
             let mtmd = self
                 .mmproj
                 .as_mut()
                 .ok_or_else(|| Error::Other("no mmproj context".into()))?;
-            decode_vision_prompt(mtmd, &mut ctx, &prompt, &images)?
-        } else {
-            let tokens_list = self.model.vocab().tokenize(prompt.as_bytes(), true, true);
-            // The batch must hold the whole prompt at once; size it to the prompt
-            // (not a fixed 512) so longer first messages don't hit InsufficientSpace.
-            let mut batch = LlamaBatch::new(tokens_list.len().max(1), 1);
-            let last_index: i32 = (tokens_list.len() - 1) as i32;
-            for (i, token) in (0_i32..).zip(tokens_list) {
-                let is_last = i == last_index;
+            let mut discard = Vec::new();
+            let (first_idx, n_cur0) = decode_vision_prompt(mtmd, &mut ctx, &prompt, &images)?;
+            return self.run_generation(
+                &mut ctx,
+                &mut sampler,
+                n_cur0,
+                first_idx,
+                on_token,
+                &mut discard,
+            );
+        }
+
+        // Text path: incremental decoding against the persistent context.
+        let tokens_list = self.model.vocab().tokenize(prompt.as_bytes(), true, true);
+        self.ensure_text_ctx(n_ctx)?;
+        // The rendered prompt must extend what the KV cache already holds.
+        // When it doesn't (history evicted / conversation replaced / a barge-in
+        // shifted a token boundary), rebuild from scratch — the fast path is
+        // an optimization, never a correctness requirement.
+        if !self.consumed.is_empty() && !tokens_list.starts_with(&self.consumed) {
+            self.text_ctx = None;
+            self.consumed.clear();
+            self.ensure_text_ctx(n_ctx)?;
+        }
+        let start = self.consumed.len();
+        self.decode_prompt_chunks(&tokens_list, start)?;
+        // The KV cache now holds exactly this prompt; the generation loop
+        // appends its tokens to `consumed`.
+        self.consumed.clear();
+        self.consumed.extend_from_slice(&tokens_list);
+        // Take the context and the tracker out of `self` so the generation
+        // loop (which only needs `&self`) can append to the tracker without
+        // borrow conflicts; restore both afterwards.
+        let mut ctx = self.text_ctx.take().expect("text context");
+        let mut gen_tokens = std::mem::take(&mut self.consumed);
+        let result = self.run_generation(
+            &mut ctx,
+            &mut sampler,
+            tokens_list.len() as i32,
+            -1,
+            on_token,
+            &mut gen_tokens,
+        );
+        self.text_ctx = Some(ctx);
+        self.consumed = gen_tokens;
+        result
+    }
+
+    /// Context parameters shared by every context creation.
+    fn context_params(n_ctx: NonZeroU32) -> LlamaContextParams {
+        LlamaContextParams::default()
+            .with_n_ctx(Some(n_ctx))
+            // Raise the batch cap so a tool-calling prompt (system manifest +
+            // tool results) fits the chunked decode; llama.cpp clamps it to
+            // n_ctx itself, mirrored here for clarity.
+            .with_n_batch(n_ctx.get().min(MAX_N_BATCH))
+            // Quantized KV cache: halves the resident KV memory (see
+            // `KV_CACHE_TYPE`). llama.cpp's AUTO flash-attention policy
+            // upgrades itself to ENABLED because the V cache is quantized.
+            .with_type_k(KV_CACHE_TYPE)
+            .with_type_v(KV_CACHE_TYPE)
+    }
+
+    /// Create the persistent text context on first use (or after a rebuild).
+    fn ensure_text_ctx(&mut self, n_ctx: NonZeroU32) -> Result<()> {
+        if self.text_ctx.is_some() {
+            return Ok(());
+        }
+        let ctx = self
+            .model
+            .new_context(&self._runtime, Self::context_params(n_ctx))
+            .map_err(|e| Error::Model(format!("new context: {e}")))?;
+        // SAFETY: `LlamaContext`'s lifetime parameter is PhantomData-only —
+        // the binding stores raw C pointers (`Ptr<llama_context>`), and the
+        // C-side runtime/model outlive the context (field declaration order:
+        // `text_ctx` drops before `_runtime` and `model`). Erasing the
+        // borrowed lifetime lets the context live inside `self`.
+        self.text_ctx = Some(unsafe { std::mem::transmute(ctx) });
+        Ok(())
+    }
+
+    /// Decode `tokens[start..]` into the persistent text context in chunks of
+    /// at most `n_batch` tokens (llama.cpp's per-call limit). Positions are
+    /// global token indices, continuing across turns.
+    fn decode_prompt_chunks(&mut self, tokens: &[LlamaToken], start: usize) -> Result<()> {
+        let n_batch = self
+            .text_ctx
+            .as_ref()
+            .ok_or_else(|| Error::Other("no text context".into()))?
+            .n_batch() as usize;
+        let total = tokens.len();
+        let mut done = start;
+        while done < total {
+            let end = (done + n_batch).min(total);
+            let mut batch = LlamaBatch::new(end - done, 1);
+            for (i, token) in tokens[done..end].iter().enumerate() {
+                // Logits are only needed for the very last prompt token (the
+                // position the first generated token samples from); earlier
+                // chunks need none.
+                let want_logits = end == total && i == end - done - 1;
                 batch
-                    .add(token, i, &[0], is_last)
+                    .add(*token, (done + i) as i32, &[0], want_logits)
                     .map_err(|e| Error::Model(format!("batch add: {e}")))?;
             }
-            ctx.decode(&mut batch)
+            self.text_ctx
+                .as_mut()
+                .ok_or_else(|| Error::Other("no text context".into()))?
+                .decode(&mut batch)
                 .map_err(|e| Error::Model(format!("decode prompt: {e}")))?;
-            (batch.n_tokens() as i32 - 1, batch.n_tokens() as i32)
-        };
-
-        self.run_generation(&mut ctx, &mut sampler, n_cur0, first_idx, on_token)
+            done = end;
+        }
+        Ok(())
     }
 
     /// The generation loop (shared by the text and vision prompt-decode
@@ -392,6 +595,7 @@ impl LlamaBackend {
         mut n_cur: i32,
         first_idx: i32,
         on_token: &mut dyn FnMut(String),
+        gen_out: &mut Vec<LlamaToken>,
     ) -> Result<String> {
         let mut decoder = encoding_rs::UTF_8.new_decoder();
         let mut out = String::new();
@@ -409,6 +613,10 @@ impl LlamaBackend {
             if self.model.vocab().is_eog(token) {
                 break;
             }
+            // Track generated tokens for the incremental path: the next turn's
+            // rendered prompt must start with the prompt+generation this KV
+            // cache holds. EOG is not tracked (it never re-enters a prompt).
+            gen_out.push(token);
             let piece = self.model.vocab().token_to_piece(token, true, None);
             let mut chunk = String::with_capacity(decoder.max_utf8_buffer_length(piece.len()).unwrap_or(8));
             let (_, _, _) = decoder.decode_to_string(&piece, &mut chunk, false);

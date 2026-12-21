@@ -9,6 +9,17 @@
 # Default signal (directory) server.
 signal_url = "http://139.159.201.87:8080"
 
+# ── Local LLM context-window memory budget ───────────────────────────────────
+# The assistant caps the context window (n_ctx) so the KV cache stays within
+# this many megabytes: n_ctx = min(model's trained length, budget ÷ KV bytes
+# per token). KV bytes per token depends on the model's shape (layers × KV
+# heads × head dim × 2 × element size), so each model gets the largest window
+# its budget affords — e.g. 2048 MB gives Qwen3-4B (Q8_0 KV) ~27K tokens.
+# Lower it on memory-constrained devices (phones): 512 MB ≈ 7K tokens on a
+# 4B model. The window is also bounded by the model's own trained length.
+# (Root-level key — it must stay above the first [table] header.)
+kv_budget_mb = 2048
+
 # ── GPU selection for the local LLM ──────────────────────────────────────────
 # `device` picks which GPU(s) the model runs on:
 #   "auto" (default)  — the GPU-type device with the most free memory
