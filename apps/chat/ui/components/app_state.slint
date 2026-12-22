@@ -149,6 +149,14 @@ export struct AiMessageRow {
     text: string,
     side: int,
     pending: bool,
+    /// Tool-produced image rows (the `"images"` contract): non-empty path marks
+    /// the row as an image row; `image_img` carries the decoded (capped)
+    /// pixels; `image_w`/`image_h` are the display dimensions in px. Empty
+    /// path = text row (the common case).
+    image_path: string,
+    image_img: image,
+    image_w: int,
+    image_h: int,
 }
 
 /// One row in the AI-assistant model picker. `status` is one of
@@ -418,9 +426,6 @@ export global AiAssistantState {
     callback enroll-voice();
 
     // ── Tools (local capabilities the assistant can call) ──────────────────
-    /// One-line tool activity status ("🔧 read_file …" / "🔧 read_file ✓").
-    /// "" = nothing in flight. Shown on the status line under the list.
-    in property <string> tool-status: "";
     /// Approval dialog (a tool with `Policy::Ask` was called): >= 0 = the
     /// pending call's id (the dialog is shown while this is >= 0). The view
     /// resets it to -1 after deciding; Rust sets it when a request arrives.
@@ -432,6 +437,12 @@ export global AiAssistantState {
     /// The user decided a pending approval: (call id, decision code) where the
     /// code is 0 = allow once, 1 = always allow, 2 = deny.
     callback approval-decision(int, int);
+
+    // ── sculta 3D scene preview ───────────────────────────────────────────
+    // The live preview rides in the message list as a special row
+    // (`image_path == "scene"`), positioned under the assistant's reply —
+    // no floating overlay. This callback re-renders it from another angle.
+    callback scene-view(string);
 
     // ── Vision input (Phase 3, D3) ────────────────────────────────────────
     /// True when the selected model can see images (its mmproj projector is

@@ -39,8 +39,9 @@ pub enum ToolEvent {
     /// The model called a tool. `args` is the pretty-printed arguments.
     Call { name: String, args: String },
     /// A tool call finished: `ok` = success, `preview` = truncated result or
-    /// error text.
-    Result { name: String, ok: bool, preview: String },
+    /// error text, `images` = tool-produced image paths (the `"images"`
+    /// contract) for the UI to display.
+    Result { name: String, ok: bool, preview: String, images: Vec<String> },
 }
 
 /// Run one user turn to completion, executing any tool calls the model makes.
@@ -106,6 +107,7 @@ pub fn agent_loop(
                 name: "(malformed)".into(),
                 ok: false,
                 preview: issue.clone(),
+                images: Vec::new(),
             });
         }
         for call in &parse.calls {
@@ -134,6 +136,12 @@ pub fn agent_loop(
                     Vec::new(),
                 ),
             };
+            // Surface the image paths to the UI before `images` is moved into
+            // the conversation turn (the `"images"` contract → chat display).
+            let img_paths: Vec<String> = images
+                .iter()
+                .map(|ir| ir.path.to_string_lossy().into_owned())
+                .collect();
             conv.push(Message {
                 role: Role::User,
                 text: tool_result_turn(&payload),
@@ -143,6 +151,7 @@ pub fn agent_loop(
                 name: call.name.clone(),
                 ok,
                 preview: preview_of(&result),
+                images: img_paths,
             });
         }
     }

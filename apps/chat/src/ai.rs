@@ -60,25 +60,119 @@ fn system_prompt() -> String {
     }
 }
 
+// ── sculta 3D scene preview + deferred tool images ─────────────────────────
+
+/// The preview view selected via the scene row's view buttons ("" = default
+/// "iso"). The actor thread renders with it on every sculta success.
+static SCENE_VIEW: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// Tool-produced image paths (the `"images"` contract), deferred until the
+/// turn ends so they group below the assistant's reply instead of scattering
+/// mid-conversation. Flushed by `finalize` (UI thread).
+static PENDING_TOOL_IMAGES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// Latest sculta scene render (PNG bytes), deferred the same way and flushed
+/// as a special "scene" row (with view buttons) at turn end.
+static PENDING_SCENE_PNG: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+
+/// Materialize a [`RowDesc`] into the slint model row — decoding the tool
+/// image here (UI thread): pixels never cross the actor→UI channel.
+fn materialize_row(d: RowDesc) -> AiMessageRow {
+    let (img, w, h) = if d.image_path.is_empty() {
+        (slint::Image::default(), 0, 0)
+    } else {
+        match std::fs::read(&d.image_path) {
+            Ok(bytes) => crate::image::doc_image_from_bytes(&bytes, 480),
+            Err(_) => (slint::Image::default(), 0, 0),
+        }
+    };
+    AiMessageRow {
+        side: d.side,
+        pending: d.pending,
+        text: d.text.into(),
+        image_path: d.image_path.into(),
+        image_img: img,
+        image_w: w as i32,
+        image_h: h as i32,
+    }
+}
+
+/// Render the sculta scene to PNG bytes (None = empty scene). Thread-safe
+/// (SCENE is mutex-guarded); callers decode for display.
+fn render_scene_preview() -> Option<Vec<u8>> {
+    let view = {
+        let v = SCENE_VIEW.lock().unwrap_or_else(|e| e.into_inner());
+        if v.is_empty() {
+            "iso".to_string()
+        } else {
+            v.clone()
+        }
+    };
+    cli::capabilities::sculta::render_scene_png_bytes(&view, 512)
+}
+
+/// A view button was tapped (UI thread): remember the view + refresh the
+/// scene row in place (mid-turn there is no row yet — it appears at turn end,
+/// rendered with the remembered view).
+pub fn switch_scene_view(a: &AiAssistantState, view: &str) {
+    *SCENE_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = view.to_string();
+    if let Some(bytes) = render_scene_preview() {
+        update_last_scene_row(a, &bytes);
+    }
+}
+
+/// Replace the last "scene" row's image in place (view-button clicks). No-op
+/// when no scene row exists yet.
+fn update_last_scene_row(a: &AiAssistantState, bytes: &[u8]) {
+    use slint::Model as _;
+    let n = a.get_messages().row_count();
+    for i in (0..n).rev() {
+        if let Some(mut row) = a.get_messages().row_data(i) {
+            if row.image_path.as_str() == "scene" {
+                let (img, w, h) = crate::image::doc_image_from_bytes(bytes, 512);
+                row.image_img = img;
+                row.image_w = w as i32;
+                row.image_h = h as i32;
+                a.get_messages().set_row_data(i, row);
+                return;
+            }
+        }
+    }
+}
+
+/// New conversation: the sculta scene resets — clear the view choice and any
+/// deferred rows.
+fn reset_scene_state() {
+    *SCENE_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
+    PENDING_TOOL_IMAGES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    *PENDING_SCENE_PNG.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 const TRANSLATE_SYSTEM_PROMPT: &str = "You are a precise translator. You translate the user's text into the requested \
      target language and reply with the translation only — no preamble, no quotation, \
      no notes. Preserve line breaks, links and emoji.";
+
+/// A new chat row descriptor — Send-safe (no slint types): `slint::Image`
+/// is not `Send`, so image **pixels** never cross the actor→UI channel.
+/// The pump materializes this into an `AiMessageRow` on the UI thread,
+/// decoding `image_path` there when present.
+#[derive(Clone)]
+struct RowDesc {
+    side: i32,
+    pending: bool,
+    text: String,
+    image_path: String,
+}
 
 /// A single item pushed from the actor to the UI.
 #[derive(Clone)]
 enum UiEvent {
     /// A new conversation row.
-    Row(AiMessageRow),
+    Row(RowDesc),
     /// One assistant text chunk (append to last row).
     Text(String),
     /// Generation failed with `msg`.
     Err(String),
     /// Generation finished (success).
     Done,
-    /// The model called a tool (status line).
-    ToolCall { name: String },
-    /// A tool call finished: `ok` = success.
-    ToolResult { name: String, ok: bool },
     /// A *partial* ASR transcript (voice loop, still speaking): update the
     /// current user row in place as it grows, so it streams in like the
     /// assistant's reply instead of appearing all at once at the end.
@@ -529,16 +623,18 @@ fn run_turn(
     // the caller owns it (the voice loop streams the ASR partials in via
     // UiEvent::UserText / UserFinal), so we skip it to avoid a duplicate row.
     if emit_user_row {
-        let _ = tx.send(UiEvent::Row(AiMessageRow {
+        let _ = tx.send(UiEvent::Row(RowDesc {
             side: 0,
             pending: false,
-            text: SharedString::from(ui_text),
+            text: ui_text,
+            image_path: String::new(),
         }));
     }
-    let _ = tx.send(UiEvent::Row(AiMessageRow {
+    let _ = tx.send(UiEvent::Row(RowDesc {
         side: 1,
         pending: true,
-        text: SharedString::new(),
+        text: String::new(),
+        image_path: String::new(),
     }));
 
     let mut collected = String::new();
@@ -574,11 +670,27 @@ fn run_turn(
             }
         },
         &mut |ev: chatx_agent::agent_loop::ToolEvent| match ev {
-            chatx_agent::agent_loop::ToolEvent::Call { name, .. } => {
-                let _ = tx.send(UiEvent::ToolCall { name });
-            }
-            chatx_agent::agent_loop::ToolEvent::Result { name, ok, .. } => {
-                let _ = tx.send(UiEvent::ToolResult { name, ok });
+            // Tool-call activity is no longer surfaced in the UI; only the
+            // deferred media buffering (below) matters.
+            chatx_agent::agent_loop::ToolEvent::Call { .. } => {}
+            chatx_agent::agent_loop::ToolEvent::Result { name, ok, images, .. } => {
+                // Tool images + scene renders are DEFERRED to turn end: they
+                // group below the assistant's reply (finalize) instead of
+                // scattering mid-conversation. Buffers are Mutex statics —
+                // Send-safe across the actor→UI boundary (no slint types).
+                if !images.is_empty() {
+                    PENDING_TOOL_IMAGES
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(images.iter().cloned());
+                }
+                // sculta success → remember the latest scene render.
+                if name == "sculta" && ok {
+                    if let Some(bytes) = render_scene_preview() {
+                        *PENDING_SCENE_PNG.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(bytes);
+                    }
+                }
             }
         },
         &approval_bridge,
@@ -806,6 +918,7 @@ pub fn reset(weak: slint::Weak<MainWindow>) {
         return;
     };
     let _ = cmd_tx.send(Cmd::Reset);
+    reset_scene_state();
     let _ = slint::invoke_from_event_loop(move || {
         let Some(ui) = weak.upgrade() else { return };
         let a = ui.global::<AiAssistantState>();
@@ -829,21 +942,11 @@ pub fn pump(weak: slint::Weak<MainWindow>) {
         let mut finished = false;
         while let Some(ev) = rx.try_recv().ok() {
             match ev {
-                UiEvent::Row(row) => push_row(&a, row),
+                UiEvent::Row(desc) => push_row(&a, materialize_row(desc)),
                 UiEvent::Text(tok) => append_token(&a, tok),
                 UiEvent::UserText(partial) => set_user_row(&a, partial, false),
                 UiEvent::UserFinal(final_text) => set_user_row(&a, final_text, true),
                 UiEvent::UserDiscard => discard_user_row(&a),
-                UiEvent::ToolCall { name } => {
-                    a.set_tool_status(SharedString::from(format!("🔧 {name} …")));
-                }
-                UiEvent::ToolResult { name, ok } => {
-                    a.set_tool_status(SharedString::from(if ok {
-                        format!("🔧 {name} ✓")
-                    } else {
-                        format!("🔧 {name} ✗")
-                    }));
-                }
                 UiEvent::Err(msg) => {
                     a.set_error(SharedString::from(msg));
                     finalize(&a);
@@ -895,6 +998,25 @@ fn append_token(a: &AiAssistantState, tok: String) {
     if n == 0 {
         return;
     }
+    // Tool-image rows are not text rows: generated text after one starts a
+    // fresh row (appending would feed the image row's invisible text field).
+    let last_is_image = a
+        .get_messages()
+        .row_data(n - 1)
+        .map(|r| !r.image_path.is_empty())
+        .unwrap_or(false);
+    if last_is_image {
+        let _ = a.get_messages().push_row(AiMessageRow {
+            side: 1,
+            pending: true,
+            text: SharedString::new(),
+            image_path: SharedString::new(),
+            image_img: slint::Image::default(),
+            image_w: 0,
+            image_h: 0,
+        });
+    }
+    let n = a.get_messages().row_count();
     let mut last = a.get_messages().row_data(n - 1).unwrap_or_default();
     last.text = format!("{}{}", last.text, tok).into();
     a.get_messages().set_row_data(n - 1, last);
@@ -917,6 +1039,10 @@ fn set_user_row(a: &AiAssistantState, text: String, final_text: bool) {
                     side: 0,
                     pending: true,
                     text: SharedString::new(),
+                    image_path: SharedString::new(),
+                    image_img: slint::Image::default(),
+                    image_w: 0,
+                    image_h: 0,
                 });
                 *slot = Some(i);
                 i
@@ -958,6 +1084,44 @@ fn finalize(a: &AiAssistantState) {
         last.pending = false;
         a.get_messages().set_row_data(n - 1, last);
     }
+    // Flush the deferred tool images + scene render: they group below the
+    // turn's reply (images first, scene row last — the live viewport stays
+    // at the bottom of the list).
+    flush_pending_media(a);
     a.set_busy(false);
     a.set_voice_busy(false);
+}
+
+/// Push the buffered tool-image rows + the scene preview row (UI thread).
+fn flush_pending_media(a: &AiAssistantState) {
+    use slint::Model as _;
+    let images: Vec<String> = {
+        let mut p = PENDING_TOOL_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *p)
+    };
+    for path in &images {
+        let row = materialize_row(RowDesc {
+            side: 1,
+            pending: false,
+            text: String::new(),
+            image_path: path.clone(),
+        });
+        let _ = a.get_messages().push_row(row);
+    }
+    let scene: Option<Vec<u8>> = {
+        let mut s = PENDING_SCENE_PNG.lock().unwrap_or_else(|e| e.into_inner());
+        s.take()
+    };
+    if let Some(bytes) = scene {
+        let (img, w, h) = crate::image::doc_image_from_bytes(&bytes, 512);
+        let _ = a.get_messages().push_row(AiMessageRow {
+            side: 1,
+            pending: false,
+            text: SharedString::new(),
+            image_path: SharedString::from("scene"),
+            image_img: img,
+            image_w: w as i32,
+            image_h: h as i32,
+        });
+    }
 }

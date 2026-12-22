@@ -105,18 +105,12 @@ fn open_ai_conv(weak: &slint::Weak<MainWindow>, name: &str) {
         rt.spawn(async move {
             match sqlite::messages::load_ai_turns(&pool, &conv).await {
                 Ok(turns) => {
-                    // Rebuild the assistant UI from the loaded history and load
-                    // the same turns into the actor so the next turn continues
-                    // the conversation.
-                    let rows: Vec<AiMessageRow> = turns
-                        .iter()
-                        .map(|(is_assistant, text)| AiMessageRow {
-                            side: if *is_assistant { 1 } else { 0 },
-                            pending: false,
-                            text: SharedString::from(text.clone()),
-                        })
-                        .collect();
-                    ai::load(turns);
+                    // Load the turns into the actor so the next turn continues
+                    // the conversation. The UI rows are built inside the
+                    // event-loop closure (UI thread): `AiMessageRow` carries a
+                    // `slint::Image` and is therefore not `Send` — only the raw
+                    // `turns` cross the thread boundary here.
+                    ai::load(turns.clone());
                     let dist = AI_SCROLL_POS
                         .read()
                         .unwrap()
@@ -126,6 +120,18 @@ fn open_ai_conv(weak: &slint::Weak<MainWindow>, name: &str) {
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(ui) = weak2.upgrade() {
                             let a = ui.global::<AiAssistantState>();
+                            let rows: Vec<AiMessageRow> = turns
+                                .iter()
+                                .map(|(is_assistant, text)| AiMessageRow {
+                                    side: if *is_assistant { 1 } else { 0 },
+                                    pending: false,
+                                    text: SharedString::from(text.clone()),
+                                    image_path: SharedString::new(),
+                                    image_img: slint::Image::default(),
+                                    image_w: 0,
+                                    image_h: 0,
+                                })
+                                .collect();
                             a.set_messages(slint::ModelRc::new(slint::VecModel::from(rows)));
                             a.set_error(SharedString::new());
                             a.set_busy(false);
@@ -1266,6 +1272,17 @@ pub fn run_app() {
                 // ask arrives; timeout/headless paths deny on their own).
                 if let Some(ui) = wa.upgrade() {
                     ui.global::<AiAssistantState>().set_approval_id(-1);
+                }
+            }
+        });
+        // sculta 3D preview: a view button was tapped → re-render the scene
+        // from that angle (user-initiated, one-shot; runs on the UI thread).
+        ui.global::<AiAssistantState>().on_scene_view({
+            let wa = weak.clone();
+            move |view: SharedString| {
+                if let Some(ui) = wa.upgrade() {
+                    let a = ui.global::<AiAssistantState>();
+                    ai::switch_scene_view(&a, view.as_str());
                 }
             }
         });

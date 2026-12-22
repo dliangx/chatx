@@ -43,6 +43,14 @@ pub fn reset_scene() {
     *SCENE.lock().unwrap_or_else(|e| e.into_inner()) = new_scene();
 }
 
+/// Render the current scene to PNG bytes for the chat UI's live 3D preview
+/// panel. `view`: quad|front|back|right|left|top|iso. `None` when the scene
+/// is empty (nothing to render — the panel keeps its last image / stays shut).
+pub fn render_scene_png_bytes(view: &str, size: usize) -> Option<Vec<u8>> {
+    let scene = SCENE.lock().unwrap_or_else(|e| e.into_inner());
+    scene.render_preview_scene_view_bytes(size, view).ok()
+}
+
 /// sculta: the default 3D-modeling engine.
 #[derive(Default)]
 pub struct Sculta;
@@ -58,20 +66,34 @@ impl Tool for Sculta {
         "sculta"
     }
     fn description(&self) -> &'static str {
-        "Default 3D modeling engine (pure-Rust, watertight, in-process, ~ms). \
-         Build models with Sculta-Pipe: box/cyl/sphere/cone/torus | mat | \
-         cut/union/intersect | bevel | shell | loft | sweep | thread | text3d | \
-         pattern_linear/radial; semantic selectors (top_rim, vertical, sides); \
-         relational placement (on/align); exports .glb/.step/.3mf/.stl/.obj/.svg/.png. \
-         THIS is the default for 3D work — use the blender MCP tools only when the \
-         user explicitly asks for Blender. State persists across eval calls (use \
-         tx undo/reset). Call action=spec once to learn the syntax. Args: \
-         {\"action\": \"eval\"|\"tx\"|\"export\"|\"spec\", ...}: \
-         spec {\"topic\"?: string}; \
-         eval {\"code\": string, \"dialect\"?: \"pipe\"|\"compact\"}; \
-         tx {\"op\": \"checkpoint\"|\"rollback\"|\"undo\"|\"reset\", \"tag\"?: string}; \
-         export {\"paths\": [string], \"scene\"?: bool, \"part\"?: string, \
-         \"size\"?: int, \"view\"?: string}"
+        // The full Sculta-Pipe syntax reference (~1.9 KB) is embedded here so
+        // it lands in the system-prompt tool manifest on EVERY turn: a small
+        // model then copies the exact signatures instead of guessing them —
+        // structurally guaranteeing it "reads the docs before writing code",
+        // without relying on it calling action=spec first (which it never did).
+        static DESC: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+        DESC.get_or_init(|| {
+            let base: &str = "Default 3D modeling engine (pure-Rust, watertight, in-process, ~ms). \
+                Build models with Sculta-Pipe (full syntax reference appended below — follow it \
+                exactly, copy the signatures). THIS is the default for 3D work — use the blender \
+                MCP tools only when the user explicitly asks for Blender. State persists across \
+                eval calls (use tx undo/reset). action=spec {topic} loads advanced-topic syntax \
+                (deform|curves|uv|remesh|scene) on demand. USE POSITIONAL ARGS when unsure — \
+                they always work: box(2,2,2), cyl(1,3), sphere(1). Args: \
+                {\"action\": \"eval\"|\"tx\"|\"export\"|\"spec\", ...}: \
+                spec {\"topic\"?: string}; \
+                eval {\"code\": string, \"dialect\"?: \"pipe\"|\"compact\"}; \
+                tx {\"op\": \"checkpoint\"|\"rollback\"|\"undo\"|\"reset\", \"tag\"?: string}; \
+                export {\"paths\": [string], \"scene\"?: bool, \"part\"?: string, \
+                \"size\"?: int, \"view\"?: string}";
+            Box::leak(
+                format!(
+                    "{base}\n── Sculta-Pipe syntax ──\n{}",
+                    sculta_lang::SPEC_PIPE
+                )
+                .into_boxed_str(),
+            )
+        })
     }
     fn parameters(&self) -> Value {
         json!({
@@ -359,6 +381,33 @@ mod tests {
         let tool = Sculta::new();
         assert!(tool.execute(json!({"action": "frobnicate"})).is_err());
         assert!(tool.execute(json!({})).is_err());
+    }
+
+    #[test]
+    fn description_embeds_the_syntax_spec() {
+        // The full Sculta-Pipe reference must ride in the tool description (→
+        // system-prompt manifest) so small models copy the exact signatures
+        // instead of hallucinating keyword args.
+        let d = Sculta::new().description();
+        assert!(d.contains("Sculta-Pipe (Z-up"), "spec header missing");
+        assert!(d.contains("box(sx,sy,sz)"), "box signature missing");
+        assert!(d.contains("cyl(r,h"), "cyl signature missing");
+    }
+
+    #[test]
+    fn render_scene_png_bytes_renders_built_geometry() {
+        let _guard = lock();
+        reset_scene();
+        let tool = Sculta::new();
+        tool.execute(json!({"action": "eval", "code": "b = box(2, 2, 2)"})).unwrap();
+        // The chat UI preview panel consumes these bytes.
+        let bytes = super::render_scene_png_bytes("iso", 256).expect("render");
+        assert_eq!(&bytes[1..4], b"PNG", "PNG magic");
+        assert!(bytes.len() > 100);
+        // An empty scene renders nothing (the panel keeps its last image).
+        tool.execute(json!({"action": "tx", "op": "reset"})).unwrap();
+        assert!(super::render_scene_png_bytes("iso", 256).is_none());
+        reset_scene();
     }
 
     #[test]
