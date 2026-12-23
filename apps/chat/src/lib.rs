@@ -16,6 +16,7 @@ pub mod call;
 pub mod call_dispatcher;
 pub mod chat;
 pub mod image;
+pub mod math;
 pub mod models;
 pub mod moment;
 pub mod process;
@@ -341,6 +342,9 @@ fn apply_theme_mode(ui: &MainWindow, mode: ThemeMode) {
         t.set_system_dark(system_dark);
         t.set_dark(dark);
     }
+    // Mirror the effective dark flag for formula rendering (math.rs picks the
+    // ink color from it).
+    math::set_dark(dark);
     let active = ui.global::<AppState>().get_current_chat_peer_key();
     if active >= 0 {
         load_chat_messages(ui.as_weak(), active);

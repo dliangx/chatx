@@ -20,6 +20,16 @@ signal_url = "http://139.159.201.87:8080"
 # (Root-level key — it must stay above the first [table] header.)
 kv_budget_mb = 2048
 
+# ── Max generated tokens per assistant turn ──────────────────────────────────
+# Runaway guard on ONE reply: the generation loop stops at this many tokens if
+# the model hasn't emitted its end-of-turn token yet. This is NOT the message
+# limit users see — the real bound is the context window (prompt + reply must
+# fit n_ctx; the backend clamps this value to n_ctx - 512 automatically).
+# Raise it for long-form answers (2048 truncates detailed replies at ~3.4K
+# chars); the window itself grows with kv_budget_mb above.
+# (Root-level key — it must stay above the first [table] header.)
+max_output_tokens = 4096
+
 # ── GPU selection for the local LLM ──────────────────────────────────────────
 # `device` picks which GPU(s) the model runs on:
 #   "auto" (default)  — the GPU-type device with the most free memory

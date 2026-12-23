@@ -22,7 +22,10 @@
 use std::num::NonZeroU32;
 use std::path::Path;
 
-use chatx_core::config::{gpu_device, gpu_split_mode, kv_budget_mb, GpuDeviceRef, GpuDeviceSpec, GpuSplitMode};
+use chatx_core::config::{
+    gpu_device, gpu_split_mode, kv_budget_mb, max_output_tokens, GpuDeviceRef, GpuDeviceSpec,
+    GpuSplitMode,
+};
 use crate::conversation::{Conversation, ImageRef};
 use crate::{Error, Llm, Result};
 use llama_cpp_2::context::params::{KvCacheType, LlamaContextParams};
@@ -57,6 +60,85 @@ const MAX_N_BATCH: u32 = 4096;
 /// requires).
 const KV_CACHE_TYPE: KvCacheType = KvCacheType::Q8_0;
 
+/// Minimal FNV-1a 64-bit hasher, used for the conversation content signature
+/// (`content_sig`). Not cryptographic — it only needs to change whenever the
+/// conversation's committed content changes.
+struct Fnv64(u64);
+
+impl Fnv64 {
+    const OFFSET: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+
+    fn new() -> Self {
+        Self(Self::OFFSET)
+    }
+    fn byte(&mut self, b: u8) {
+        self.0 = (self.0 ^ u64::from(b)).wrapping_mul(Self::PRIME);
+    }
+    fn bytes(&mut self, bs: &[u8]) {
+        for &b in bs {
+            self.byte(b);
+        }
+    }
+    fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+/// Content signature of the conversation state the KV cache is synced with:
+/// FNV-1a over (system prompt + every committed message's text).
+///
+/// `pending_reply` selects which state to sign:
+/// - `None` — the state *at generate time*: the last history message is the
+///   pending user tail and is **excluded** (it is being answered now).
+/// - `Some(reply)` — the state *after the turn*: every history message is
+///   committed and `reply` (the text the caller will commit as the assistant
+///   message) is appended.
+///
+/// The two agree across consecutive turns: the signature stored after turn k
+/// (`Some`) equals the signature checked at turn k+1 (`None`), because the
+/// caller commits exactly `reply` as the next history message.
+fn content_sig(sys: &str, history: &[crate::Message], pending_reply: Option<&str>) -> u64 {
+    let mut h = Fnv64::new();
+    h.bytes(sys.as_bytes());
+    h.byte(0);
+    let n = match pending_reply {
+        Some(_) => history.len(),
+        None => history.len().saturating_sub(1),
+    };
+    for m in &history[..n] {
+        h.bytes(m.text.as_bytes());
+        h.byte(0);
+    }
+    if let Some(r) = pending_reply {
+        h.bytes(r.as_bytes());
+        h.byte(0);
+    }
+    h.finish()
+}
+
+/// One completed exchange in the token-level stable history: a user message +
+/// the assistant reply that followed it. Both are kept as **text** so the fast
+/// path can verify the conversation still matches what the KV cache holds
+/// (append-only); the cache itself holds the token IDs (user messages
+/// tokenized once when sent, assistant replies recorded at sample time).
+/// Reusing the cache's own token run for history is what keeps the incremental
+/// path from ever diverging (BPE re-segmentation of rendered text was the
+/// source of the rebuild storms).
+#[derive(Debug, Clone)]
+struct StableTurn {
+    /// The user message text. Diagnostic only: the `conv_sig` content hash
+    /// already verifies every committed message's text each turn, so this is
+    /// not read back.
+    #[allow(dead_code)]
+    user_text: String,
+    /// Sampled token IDs of the assistant reply (EOG excluded — it never
+    /// re-enters a prompt). Kept for diagnostics; the cache's `consumed`
+    /// vector is the source of truth.
+    #[allow(dead_code)]
+    assistant_tokens: Vec<LlamaToken>,
+}
+
 /// A local GGUF model loaded with `llama-cpp-2`.
 pub struct LlamaBackend {
     /// Persistent decode context for the incremental text path, created on
@@ -70,13 +152,27 @@ pub struct LlamaBackend {
     /// the mtmd context's C-side state references both.
     mmproj: Option<MtmdContext>,
     _runtime: LlamaRuntime,
-    /// Tokens already resident in `text_ctx`'s KV cache, in order: the last
-    /// rendered prompt plus everything generated since. The next turn's
-    /// rendered prompt must start with this; when it doesn't (history was
-    /// evicted, the conversation was replaced, a barge-in shifted a token
-    /// boundary), the context is rebuilt from scratch — correctness never
-    /// depends on the fast path.
+    /// Token-level stable history (option 3): completed exchanges whose token
+    /// IDs the KV cache already holds. Each entry is one user message + the
+    /// assistant reply that followed it. Because these are the *same* token
+    /// IDs the cache holds (user messages tokenized once when sent, assistant
+    /// replies recorded at sample time), the incremental path never has to
+    /// re-tokenize rendered text — the BPE divergence that caused rebuild
+    /// storms is gone. See `try_stable_turn`.
+    stable_history: Vec<StableTurn>,
+    /// Tokens already resident in `text_ctx`'s KV cache, in order: the system
+    /// prompt prefix, every completed exchange from `stable_history`, and the
+    /// current turn's user-message tail. Maintained as the single source of
+    /// truth for the cache layout; `stable_history` mirrors its exchange
+    /// boundaries.
     consumed: Vec<LlamaToken>,
+    /// Content signature of the conversation the KV cache is synced with:
+    /// an FNV-1a hash of (system prompt + every committed message's text).
+    /// When the conversation changes outside the append-only flow (loaded
+    /// from disk, replaced, reset, edited), the signature no longer matches
+    /// and the fast path declines — the slow path rebuilds the cache and
+    /// re-seeds the signature.
+    conv_sig: Option<u64>,
     model: LlamaModel,
     /// The model's chat template, fetched once at load.
     chat_template: LlamaChatTemplate,
@@ -91,8 +187,10 @@ impl LlamaBackend {
     /// to derive it: `min(model's trained length, KV memory budget per token)`
     /// — the budget is `kv_budget_mb` in config.toml (default 2048 MB), with
     /// [`FALLBACK_N_CTX`] used when the GGUF carries no trained-length
-    /// metadata. `max_tokens` caps the assistant's output length per turn
-    /// (default 2048).
+    /// metadata. `max_tokens` caps the assistant's generated tokens per turn
+    /// (a runaway guard, not the real bound — prompt + reply must fit `n_ctx`;
+    /// it is clamped to `[256, n_ctx - 512]` here so any configured value
+    /// keeps that invariant).
     pub fn load(
         path: impl AsRef<Path>,
         n_ctx: u32,
@@ -120,6 +218,11 @@ impl LlamaBackend {
         }
         .max(512);
 
+        // The output cap is a runaway guard, not the real message bound: prompt
+        // + reply must fit n_ctx. Clamp it to [256, n_ctx - 512] so the
+        // invariant prompt+generation ≤ n_ctx holds for any configured value.
+        let max_tokens = max_tokens.min(n_ctx.saturating_sub(512)).max(256);
+
         // Fetch the model's own chat template once; the prompt for every
         // completion is rendered through it (see `complete`).
         let chat_template = model
@@ -133,7 +236,9 @@ impl LlamaBackend {
         Ok(Self {
             text_ctx: None,
             _runtime: backend,
+            stable_history: Vec::new(),
             consumed: Vec::new(),
+            conv_sig: None,
             model,
             chat_template,
             n_ctx,
@@ -230,10 +335,11 @@ impl LlamaBackend {
         }
     }
 
-    /// Load with the model's trained context window (GGUF metadata, capped at
-    /// [`MAX_N_CTX`]) and an output cap of 2048.
+    /// Load with the model's trained context window (GGUF metadata, capped by
+    /// the KV memory budget) and the configured per-turn output cap
+    /// (`max_output_tokens` in config.toml, default 4096).
     pub fn load_default(path: impl AsRef<Path>) -> Result<Self> {
-        Self::load(path, 0, 2048)
+        Self::load(path, 0, max_output_tokens())
     }
 
     /// Self-test a loaded backend: render a minimal prompt, decode it, and
@@ -435,6 +541,26 @@ impl LlamaBackend {
 
     /// Run one completion over `conversation`. Each decoded text piece is
     /// passed to `on_token` as it is generated; the full reply is returned.
+    ///
+    /// ## Token-level stable history (option 3)
+    ///
+    /// The persistent KV cache holds, in order: the system-prompt prefix, every
+    /// completed exchange (user message + assistant reply) from
+    /// [`stable_history`](Self::stable_history), and the *current* user
+    /// message. Each turn we:
+    ///
+    /// 1. Render only the **new** user message through the chat template and
+    ///    tokenize it — never the assistant replies (their sampled token IDs
+    ///    are reused verbatim from `stable_history`, so BPE can never
+    ///    diverge on them).
+    /// 2. Splice that new token run into the cache after the last completed
+    ///    exchange and decode it (incremental).
+    /// 3. After generation, record the sampled assistant tokens into
+    ///    `stable_history` so the next turn reuses them as-is.
+    ///
+    /// Eviction (context overflow), conversation replacement, and vision turns
+    /// fall back to the old full-prefill path — correctness never depends on
+    /// the fast path.
     fn complete(
         &mut self,
         conversation: &Conversation,
@@ -442,25 +568,45 @@ impl LlamaBackend {
     ) -> Result<String> {
         let n_ctx = NonZeroU32::new(self.n_ctx).unwrap_or(NonZeroU32::new(4096).unwrap());
 
-        // Hard cap on the rendered prompt: prompt + reply must fit the context
-        // window. Exceeding it triggers eviction (see `fit_prompt_images`),
-        // which rebuilds the persistent context — the only "slow" event left
-        // in the incremental text path.
-        let hard_cap = self.n_ctx as i32 - self.max_tokens.min(self.n_ctx / 4) as i32;
-        let (prompt, images) = self.fit_prompt_images(conversation, hard_cap)?;
-
         // Auto-clear the cancellation flag at the start of a new generation so
         // a stale cancel from a prior turn doesn't immediately abort this one.
         crate::begin_generation();
 
         let mut sampler = LlamaSampler::chain_simple([LlamaSampler::temp(0.8f32), LlamaSampler::dist(1234)]);
 
-        // ── prompt decode ──────────────────────────────────────────────────
-        // Text path: incremental — only the tokens that are new since the
-        // last turn are decoded into the persistent context (long prompts
-        // still arrive in `n_batch`-sized chunks). Vision path: mtmd turns
-        // the prompt's media markers into image chunks and evaluates them
-        // into a fresh context (text chunks decoded too, interleaved).
+        // ── fast path: token-level stable history ─────────────────────────
+        // Applies to text-only turns whose history is append-only on top of
+        // what the KV cache already holds. Anything unexpected (vision images,
+        // eviction, a replaced conversation) falls through to the full-prefill
+        // path below, which is always correct.
+        //
+        // The gate is "the pending user message carries no images", NOT "the
+        // model has no vision projector": a vision model answering a text-only
+        // turn uses the token-level stable history exactly like a text-only
+        // model — the projector is only needed when the turn actually carries
+        // images. Gating on `mmproj.is_none()` instead disabled the fast path
+        // entirely for vision models (every turn paid full render + tokenize +
+        // the fragile `starts_with` incremental check).
+        let pending_is_text = conversation
+            .history()
+            .last()
+            .map(|m| m.images.is_empty())
+            .unwrap_or(true);
+        if pending_is_text {
+            if let Some(result) = self.try_stable_turn(conversation, &mut sampler, on_token)? {
+                return Ok(result);
+            }
+        }
+
+        // ── slow path: full prompt render + incremental/rebuild ───────────
+        // Hard cap on the rendered prompt: prompt + reply must fit the context
+        // window. `max_tokens` is clamped to n_ctx - 512 at load time, so
+        // reserving exactly max_tokens here keeps prompt+generation ≤ n_ctx for
+        // any configured value. Exceeding the cap triggers eviction (see
+        // `fit_prompt_images`), which rebuilds the persistent context.
+        let hard_cap = self.n_ctx as i32 - self.max_tokens as i32;
+        let (prompt, images) = self.fit_prompt_images(conversation, hard_cap)?;
+
         if self.mmproj.is_some() && !images.is_empty() {
             let mut ctx = self
                 .model
@@ -490,12 +636,28 @@ impl LlamaBackend {
         // shifted a token boundary), rebuild from scratch — the fast path is
         // an optimization, never a correctness requirement.
         if !self.consumed.is_empty() && !tokens_list.starts_with(&self.consumed) {
+            tracing::debug!(
+                "[llama] context REBUILD: prompt does not extend KV cache (consumed={}, prompt={})",
+                self.consumed.len(),
+                tokens_list.len(),
+            );
             self.text_ctx = None;
             self.consumed.clear();
+            self.stable_history.clear();
             self.ensure_text_ctx(n_ctx)?;
         }
         let start = self.consumed.len();
-        self.decode_prompt_chunks(&tokens_list, start)?;
+        if start > 0 {
+            tracing::debug!(
+                "[llama] incremental: {} new prompt tokens (cache had {})",
+                tokens_list.len().saturating_sub(start),
+                start,
+            );
+        }
+        // `tokens_list` is the full rendered prompt; the cache already holds
+        // its first `start` tokens (the `starts_with` check above), so only
+        // the suffix is new — decode it at the absolute positions `start..`.
+        self.decode_prompt_chunks(&tokens_list[start..], start)?;
         // The KV cache now holds exactly this prompt; the generation loop
         // appends its tokens to `consumed`.
         self.consumed.clear();
@@ -516,6 +678,182 @@ impl LlamaBackend {
         self.text_ctx = Some(ctx);
         self.consumed = gen_tokens;
         result
+    }
+
+    /// Token-level stable-history fast path for a text-only turn.
+    ///
+    /// Returns `Ok(Some(reply))` when the turn was handled entirely through the
+    /// persistent KV cache; `Ok(None)` when the fast path does not apply and
+    /// the caller must fall through to the full-prefill path (always correct).
+    ///
+    /// ## Cache layout (all token IDs, in order)
+    ///
+    /// ```text
+    /// [sys prefix] [user0 asst0] [user1 asst1] ... [current user tail]
+    /// ```
+    ///
+    /// - **sys prefix**: the system prompt rendered through the chat template
+    ///   as a standalone message, decoded once when the cache is seeded.
+    /// - **user_i**: the user message rendered through the template as a
+    ///   standalone message (with the generation-prompt tail), tokenized
+    ///   **once** when the turn is sent.
+    /// - **asst_i**: the assistant reply's tokens, recorded **at sample time**
+    ///   never re-tokenized. This is what eliminates the BPE divergence
+    ///   that caused the rebuild storms: the cache always holds the exact
+    ///   sampled token run, so the next turn never re-derives it.
+    ///
+    /// ## Sync check
+    ///
+    /// The conversation is trusted to be append-only on top of the cache when
+    /// its signature `(system-prompt hash, history length)` matches what the
+    /// cache was last synced to. A replaced/loaded/reset conversation fails
+    /// the check, falling back to full-prefill rebuild. The old `starts_with`
+    /// BPE comparison in the slow path remains as a last-resort net.
+    fn try_stable_turn(
+        &mut self,
+        conversation: &Conversation,
+        sampler: &mut LlamaSampler,
+        on_token: &mut dyn FnMut(String),
+    ) -> Result<Option<String>> {
+        let history = conversation.history();
+        // Shape: k completed (user, assistant) exchanges + one pending user
+        // message. The last message must be the user turn being answered.
+        if history.is_empty() || history.last().map(|m| m.role) != Some(crate::Role::User) {
+            return Ok(None);
+        }
+        if history.len() != 2 * self.stable_history.len() + 1 {
+            // History grew/shrank outside the append-only flow (loaded from
+            // disk, replaced, reset): the cache no longer mirrors it.
+            return Ok(None);
+        }
+        // Every completed exchange must start with a user message.
+        for i in 0..self.stable_history.len() {
+            if history[2 * i].role != crate::Role::User {
+                return Ok(None);
+            }
+        }
+        // System-prompt stability + content check: the cache holds the system
+        // prefix and every committed message's tokens. A content hash of
+        // (system prompt + all *committed* message texts — everything except
+        // the pending user tail being answered now) catches any replacement:
+        // a loaded/edited/reset conversation with different text fails here
+        // even when its length coincidentally matches.
+        let sys = conversation.system();
+        // Committed = every message except the pending user tail being
+        // answered now. The signature must match what the last successful
+        // turn predicted (see `content_sig`).
+        //
+        // Bootstrap: a pristine backend (nothing decoded, no signature yet) is
+        // the canonical append-only state — the fast path seeds its own cache
+        // below. Without this, `conv_sig` starts as `None` and nothing else
+        // ever sets it, so the check `None != Some(..)` rejects every first
+        // turn and the fast path could never activate at all.
+        let sig_ok = match self.conv_sig {
+            None => self.consumed.is_empty(),
+            Some(sig) => sig == content_sig(sys, history, None),
+        };
+        if !sig_ok {
+            return Ok(None);
+        }
+
+        let n_ctx = NonZeroU32::new(self.n_ctx).unwrap_or(NonZeroU32::new(4096).unwrap());
+
+        // -- seed the cache on the first fast-path turn ---------------------
+        if self.consumed.is_empty() {
+            self.text_ctx = None;
+            self.stable_history.clear();
+            self.ensure_text_ctx(n_ctx)?;
+            // System prefix: render [system] standalone (no generation
+            // prompt) and decode it. The template renders a lone system
+            // message identically wherever it appears (role-tagged), so this
+            // prefix is byte-for-byte what the full-prompt render would put
+            // at this position.
+            let sys_prompt = self
+                .model
+                .apply_chat_template(
+                    &self.chat_template,
+                    &[LlamaChatMessage::new("system".into(), sys.to_string())
+                        .map_err(|e| Error::Other(format!("system message: {e}")))?],
+                    false,
+                )
+                .map_err(|e| Error::Model(format!("apply chat template: {e}")))?;
+            let sys_tokens = self.model.vocab().tokenize(sys_prompt.as_bytes(), true, true);
+            self.decode_prompt_chunks(&sys_tokens, 0)?;
+            self.consumed.extend_from_slice(&sys_tokens);
+        }
+
+        // -- token</think><tool_call>
+
+        // -- token</think><tool_call>
+
+        // -- token</think><tool_call>
+        let new_user = &history[history.len() - 1];
+        let tail_prompt = self
+            .model
+            .apply_chat_template(
+                &self.chat_template,
+                &[LlamaChatMessage::new("user".into(), new_user.text.clone())
+                    .map_err(|e| Error::Other(format!("message: {e}")))?],
+                true, // add_generation_prompt -> the assistant tail
+            )
+            .map_err(|e| Error::Model(format!("apply chat template: {e}")))?;
+        let tail_tokens = self.model.vocab().tokenize(tail_prompt.as_bytes(), true, true);
+        if tail_tokens.is_empty() {
+            return Ok(None);
+        }
+        // Budget: cache + new tail + the max generation must fit the window.
+        // Overflow declines so the slow path can evict (trim history) instead.
+        let total = self.consumed.len() + tail_tokens.len();
+        if total as i32 > self.n_ctx as i32 - self.max_tokens as i32 {
+            return Ok(None);
+        }
+
+        // -- decode the new user tail into the persistent context -----------
+        let start = self.consumed.len();
+        self.decode_prompt_chunks(&tail_tokens, start)?;
+        self.consumed.extend_from_slice(&tail_tokens);
+
+        // -- generate ----------------------------------------------------
+        let mut ctx = self.text_ctx.take().expect("text context");
+        let mut gen_tokens = std::mem::take(&mut self.consumed);
+        let result = self.run_generation(
+            &mut ctx,
+            sampler,
+            (start + tail_tokens.len()) as i32,
+            -1,
+            on_token,
+            &mut gen_tokens,
+        );
+        self.text_ctx = Some(ctx);
+        // Snapshot the reply's tokens before `gen_tokens` moves into
+        // `self.consumed`: `gen_tokens[start + tail_tokens.len()..]` is
+        // exactly the assistant reply (EOG is never tracked).
+        let asst_tokens: Vec<LlamaToken> =
+            gen_tokens[start + tail_tokens.len()..].iter().copied().collect();
+        self.consumed = gen_tokens;
+
+        match result {
+            Ok(full) => {
+                self.stable_history.push(StableTurn {
+                    user_text: new_user.text.clone(),
+                    assistant_tokens: asst_tokens,
+                });
+                // Sync signature: the cache now holds one more exchange.
+                // The signature covers the conversation as it will look next
+                // turn: system prompt + every message of the history at
+                // generate time + the reply just generated (which the caller
+                // commits as the next committed message).
+                self.conv_sig = Some(content_sig(sys, history, Some(full.as_str())));
+                Ok(Some(full))
+            }
+            Err(e) => {
+                // Generation failed/cancelled mid-way: the cache holds the new
+                // tail but no complete reply. Invalidate the signature so the
+                // next turn rebuilds rather than trusting a partial state.
+                self.conv_sig = None;
+                Err(e)
+            }
+        }
     }
 
     /// Context parameters shared by every context creation.
@@ -551,9 +889,10 @@ impl LlamaBackend {
         Ok(())
     }
 
-    /// Decode `tokens[start..]` into the persistent text context in chunks of
-    /// at most `n_batch` tokens (llama.cpp's per-call limit). Positions are
-    /// global token indices, continuing across turns.
+    /// Decode `tokens` into the persistent text context at the absolute
+    /// positions `start..start+tokens.len()`, in chunks of at most `n_batch`
+    /// (llama.cpp's per-call limit). `tokens` is exactly the slice to decode
+    /// (the caller decides what is new); positions are global token indices.
     fn decode_prompt_chunks(&mut self, tokens: &[LlamaToken], start: usize) -> Result<()> {
         let n_batch = self
             .text_ctx
@@ -561,17 +900,17 @@ impl LlamaBackend {
             .ok_or_else(|| Error::Other("no text context".into()))?
             .n_batch() as usize;
         let total = tokens.len();
-        let mut done = start;
-        while done < total {
-            let end = (done + n_batch).min(total);
-            let mut batch = LlamaBatch::new(end - done, 1);
-            for (i, token) in tokens[done..end].iter().enumerate() {
+        let mut i = 0;
+        while i < total {
+            let end = (i + n_batch).min(total);
+            let mut batch = LlamaBatch::new(end - i, 1);
+            for (j, token) in tokens[i..end].iter().enumerate() {
                 // Logits are only needed for the very last prompt token (the
                 // position the first generated token samples from); earlier
                 // chunks need none.
-                let want_logits = end == total && i == end - done - 1;
+                let want_logits = end == total && j == end - i - 1;
                 batch
-                    .add(*token, (done + i) as i32, &[0], want_logits)
+                    .add(*token, (start + i + j) as i32, &[0], want_logits)
                     .map_err(|e| Error::Model(format!("batch add: {e}")))?;
             }
             self.text_ctx
@@ -579,7 +918,7 @@ impl LlamaBackend {
                 .ok_or_else(|| Error::Other("no text context".into()))?
                 .decode(&mut batch)
                 .map_err(|e| Error::Model(format!("decode prompt: {e}")))?;
-            done = end;
+            i = end;
         }
         Ok(())
     }

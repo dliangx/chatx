@@ -217,6 +217,19 @@ pub fn kv_budget_mb() -> u64 {
     }
 }
 
+/// Max generated tokens for one assistant turn — see `config.toml`. This is a
+/// runaway guard, not the real message bound: prompt + reply must fit the
+/// context window (`n_ctx`), and the backend clamps this value to `n_ctx - 512`
+/// at load time. Non-positive or missing values fall back to 4096.
+pub fn max_output_tokens() -> u32 {
+    const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 4096;
+    let cfg = load();
+    match cfg.get("max_output_tokens") {
+        Some(Value::Integer(n)) if *n > 0 => *n as u32,
+        _ => DEFAULT_MAX_OUTPUT_TOKENS,
+    }
+}
+
 /// One file belonging to a voice model (STT or TTS).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoiceFile {

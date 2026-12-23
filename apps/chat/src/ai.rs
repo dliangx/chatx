@@ -637,6 +637,13 @@ fn run_turn(
         image_path: String::new(),
     }));
 
+    // Speed instrumentation: total turn time, first-piece latency (prefill /
+    // context-rebuild indicator), piece count (≈ tokens) and the gap since the
+    // previous turn — together these expose context-growth slowdown and any
+    // idle/resume effects from real usage (see ~/.chatx/chatx.log).
+    let turn_start = std::time::Instant::now();
+    let mut first_piece: Option<std::time::Duration> = None;
+    let mut pieces = 0u32;
     let mut collected = String::new();
     // When a sentence sink is provided, accumulate the streamed tokens and emit
     // each completed sentence the moment its terminator is decoded, so the
@@ -656,6 +663,10 @@ fn run_turn(
         &chatx_agent::AgentConfig::default(),
         &mut |tok: String| {
             // Stream each piece to the UI the moment it is decoded.
+            if first_piece.is_none() {
+                first_piece = Some(turn_start.elapsed());
+            }
+            pieces += 1;
             collected.push_str(&tok);
             let _ = tx.send(UiEvent::Text(tok.clone()));
             if let Some(cb) = on_sentence.as_mut() {
@@ -703,6 +714,27 @@ fn run_turn(
         }
     }
     tracing::warn!("[turn] LLM returned: {:?}", result.as_ref().map(|s| s.chars().take(60).collect::<String>()).map_err(|e| e.to_string()));
+    {
+        // Speed instrumentation (see the counters at the top of this fn).
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST_TURN_MS: AtomicU64 = AtomicU64::new(0);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let prev_ms = LAST_TURN_MS.swap(now_ms, Ordering::SeqCst);
+        let gap_s = if prev_ms == 0 {
+            -1.0
+        } else {
+            now_ms.saturating_sub(prev_ms) as f64 / 1000.0
+        };
+        let elapsed = turn_start.elapsed().as_secs_f64();
+        let first_s = first_piece.map(|d| d.as_secs_f64()).unwrap_or(-1.0);
+        let tps = if elapsed > 0.0 { pieces as f64 / elapsed } else { 0.0 };
+        tracing::warn!(
+            "[turn] speed: {elapsed:.1}s total, first-piece {first_s:.1}s, {pieces} pieces, ~{tps:.1} tok/s, gap-since-last {gap_s:.0}s"
+        );
+    }
     match result {
         Ok(full) => {
             collected = full;
@@ -954,6 +986,11 @@ pub fn pump(weak: slint::Weak<MainWindow>) {
                     break;
                 }
                 UiEvent::Done => {
+                    // Formula rendering: when the finished reply contains
+                    // `$...$` / `$$...$$`, typeset the whole message through
+                    // Typst and swap the text row for one image row. Falls
+                    // back to the plain text row on any failure.
+                    render_last_math_row(&a);
                     finalize(&a);
                     // NOTE: the spoken playback of a typed reply is NOT started
                     // here anymore — the TTS-on input-box path streams each
@@ -970,6 +1007,36 @@ pub fn pump(weak: slint::Weak<MainWindow>) {
         *OUT_RX.lock().unwrap() = Some(rx);
         let _ = finished;
     });
+}
+
+/// Typeset the last (assistant) row into one image when its text contains
+/// math. The row keeps its raw `text` (persistence / future copy); only the
+/// display switches to the image. On any rendering failure the text row
+/// remains — graceful degradation.
+fn render_last_math_row(a: &AiAssistantState) {
+    use slint::Model as _;
+    let n = a.get_messages().row_count();
+    if n == 0 {
+        return;
+    }
+    let mut last = match a.get_messages().row_data(n - 1) {
+        Some(r) => r,
+        None => return,
+    };
+    if !last.image_path.is_empty() || !crate::math::has_math(&last.text) {
+        return;
+    }
+    let text = last.text.to_string();
+    match crate::math::render_message(&text, 520, 2.0) {
+        Some((img, w, h)) => {
+            last.image_path = "math".into();
+            last.image_img = img;
+            last.image_w = w as i32;
+            last.image_h = h as i32;
+            a.get_messages().set_row_data(n - 1, last);
+        }
+        None => tracing::warn!("[math] render failed — keeping text row"),
+    }
 }
 
 /// Append a new chat row in place.

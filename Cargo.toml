@@ -85,3 +85,9 @@ qrcode = "0.14"
 notify-rust = "4"
 chrono = "0.4"
 wasmer = { version = "=7.2.1" }
+
+[profile.release]
+# Strip the symbol table: saves ~43 MB on the chat app binary (the typst math
+# stack pushed it to 199 MB unstripped; stripped it is *smaller* than the
+# pre-typst 158 MB build). Trade-off: crash reports lose symbol names.
+strip = true

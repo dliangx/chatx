@@ -36,6 +36,13 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 pinyin = "0.11"
 chrono = { workspace = true }
+# Formula rendering for the AI assistant (math.rs): LaTeX math -> Typst ->
+# SVG (glyphs outlined) -> resvg -> RGBA. Pure Rust, no browser, no network.
+typst-as-lib = { version = "0.18", features = ["typst-kit-fonts"] }
+typst = "0.15"
+typst-layout = "0.15"
+typst-svg = "0.15"
+resvg = { version = "0.51", default-features = false }
 webbrowser = "0.8"
 libc = "0.2"
 
