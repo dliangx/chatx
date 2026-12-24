@@ -12,13 +12,30 @@
 //! - `llama` feature + `CHATX_MODEL` set → the on-device GGUF model.
 //! - otherwise → the echo `MockBackend` (page works end-to-end with no model).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use slint::ComponentHandle;
 use slint::SharedString;
 
-use crate::{AiAssistantState, AiMessageRow, MainWindow};
+use crate::{AiAssistantState, AiMessageRow, MainWindow, MsgSeg};
+
+/// Monotonic row identifier — every [`AiMessageRow`] gets a unique one at
+/// construction. `apply_math_seg` matches rows by it: text matching is
+/// ambiguous when several math-only rows share an empty text (a loaded
+/// conversation can contain many of them).
+static NEXT_ROW_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The next unique row id.
+pub(crate) fn next_row_id() -> i32 {
+    NEXT_ROW_ID.fetch_add(1, Ordering::Relaxed) as i32
+}
+
+/// Formula ink on the user's own bubble: the theme's `fg-on-accent`
+/// (#ffffff, fixed in theme.slint — the brand-purple user bubble always
+/// carries white text). Rendered into the formula image so it reads on the
+/// purple background, exactly like the bubble's text segments.
+const USER_MATH_COLOR: (u8, u8, u8) = (0xFF, 0xFF, 0xFF);
 
 const SYSTEM_PROMPT: &str = "You are ChatX's built-in assistant. Be concise and helpful. \
      You are running fully locally; you have no network access. \
@@ -73,6 +90,11 @@ static PENDING_TOOL_IMAGES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::ne
 /// as a special "scene" row (with view buttons) at turn end.
 static PENDING_SCENE_PNG: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
 
+/// Empty `segs` model for rows that are not math-bearing messages.
+pub(crate) fn no_segs() -> slint::ModelRc<MsgSeg> {
+    slint::ModelRc::new(slint::VecModel::from(Vec::new()))
+}
+
 /// Materialize a [`RowDesc`] into the slint model row — decoding the tool
 /// image here (UI thread): pixels never cross the actor→UI channel.
 fn materialize_row(d: RowDesc) -> AiMessageRow {
@@ -92,6 +114,9 @@ fn materialize_row(d: RowDesc) -> AiMessageRow {
         image_img: img,
         image_w: w as i32,
         image_h: h as i32,
+        segs: no_segs(),
+        segs_img_h: 0,
+        row_id: next_row_id(),
     }
 }
 
@@ -596,7 +621,6 @@ fn run_turn(
     on_sentence: &mut Option<Box<dyn FnMut(&str)>>,
     emit_user_row: bool,
 ) -> String {
-    tracing::warn!("[turn] got text: {:?}", text.chars().take(60).collect::<String>());
     let tx = OUT_TX.lock().unwrap().clone();
     let Some(tx) = tx else {
         return String::new();
@@ -713,7 +737,6 @@ fn run_turn(
             cb(&s);
         }
     }
-    tracing::warn!("[turn] LLM returned: {:?}", result.as_ref().map(|s| s.chars().take(60).collect::<String>()).map_err(|e| e.to_string()));
     {
         // Speed instrumentation (see the counters at the top of this fn).
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -763,11 +786,6 @@ fn is_tool_protocol(s: &str) -> bool {
 
 pub fn send(text: &str, images: Vec<std::path::PathBuf>) {
     ensure_actor();
-    tracing::warn!(
-        "[send] typed input → actor: {:?} (+{} image(s))",
-        text.chars().take(60).collect::<String>(),
-        images.len()
-    );
     let Some(cmd_tx) = CMD.lock().unwrap().clone() else {
         return;
     };
@@ -786,11 +804,6 @@ pub fn send(text: &str, images: Vec<std::path::PathBuf>) {
 /// channel closes when the turn ends (success or error).
 pub fn send_streaming(text: &str, images: Vec<std::path::PathBuf>) -> Receiver<String> {
     ensure_actor();
-    tracing::warn!(
-        "[send] typed input → actor (streaming): {:?} (+{} image(s))",
-        text.chars().take(60).collect::<String>(),
-        images.len()
-    );
     let (tx, rx) = channel::<String>();
     if let Some(cmd_tx) = CMD.lock().unwrap().clone() {
         let _ = cmd_tx.send(Cmd::Send {
@@ -974,7 +987,20 @@ pub fn pump(weak: slint::Weak<MainWindow>) {
         let mut finished = false;
         while let Some(ev) = rx.try_recv().ok() {
             match ev {
-                UiEvent::Row(desc) => push_row(&a, materialize_row(desc)),
+                UiEvent::Row(desc) => {
+                    use slint::Model as _;
+                    // A user-sent message carrying math gets the same
+                    // treatment as the assistant's reply: split into text
+                    // segs + formula-image segs so the user's own bubble
+                    // shows the typeset formula (white ink on the brand
+                    // purple bubble).
+                    let user_math = desc.side == 0 && crate::math::has_math(&desc.text);
+                    push_row(&a, materialize_row(desc));
+                    if user_math {
+                        let n = a.get_messages().row_count();
+                        split_math_row_at(&a, &weak, n - 1, Some(USER_MATH_COLOR));
+                    }
+                }
                 UiEvent::Text(tok) => append_token(&a, tok),
                 UiEvent::UserText(partial) => set_user_row(&a, partial, false),
                 UiEvent::UserFinal(final_text) => set_user_row(&a, final_text, true),
@@ -987,10 +1013,12 @@ pub fn pump(weak: slint::Weak<MainWindow>) {
                 }
                 UiEvent::Done => {
                     // Formula rendering: when the finished reply contains
-                    // `$...$` / `$$...$$`, typeset the whole message through
-                    // Typst and swap the text row for one image row. Falls
-                    // back to the plain text row on any failure.
-                    render_last_math_row(&a);
+                    // `$...$` / `$$...$$`, split the message into text rows +
+                    // math image rows (rendered on a background thread — the
+                    // pixels fill in via `apply_math_rows`). Text stays text;
+                    // only the math becomes pixels. Falls back to the plain
+                    // text row on any failure.
+                    render_last_math_row(&a, &weak);
                     finalize(&a);
                     // NOTE: the spoken playback of a typed reply is NOT started
                     // here anymore — the TTS-on input-box path streams each
@@ -1009,34 +1037,213 @@ pub fn pump(weak: slint::Weak<MainWindow>) {
     });
 }
 
-/// Typeset the last (assistant) row into one image when its text contains
-/// math. The row keeps its raw `text` (persistence / future copy); only the
-/// display switches to the image. On any rendering failure the text row
-/// remains — graceful degradation.
-fn render_last_math_row(a: &AiAssistantState) {
+/// Split the row at `idx` into text segs + math image segs when it carries
+/// math, and spawn parallel render threads for the math segs. Rows without
+/// math (or image rows) are left untouched.
+///
+/// `math_color`: the RGB the formula ink is rendered in (`None` = theme fg,
+/// for assistant bubbles; white for the user's brand-purple bubble).
+///
+/// The math segs are placeholders until the render threads deliver their
+/// pixels; on any rendering failure a math seg falls back to showing its raw
+/// source text — the message is never lost.
+///
+/// Rendering runs on background threads (`std::thread`, one per math line):
+/// the Typst compile is CPU-heavy and must not stall the UI. Only the final
+/// `slint::Image`s are built on the UI thread (in [`apply_math_seg`], via
+/// `invoke_from_event_loop`).
+fn split_math_row_at(
+    a: &AiAssistantState,
+    weak: &slint::Weak<MainWindow>,
+    idx: usize,
+    math_color: Option<(u8, u8, u8)>,
+) {
+    use slint::Model as _;
+    let n = a.get_messages().row_count();
+    if idx >= n {
+        return;
+    }
+    let row = match a.get_messages().row_data(idx) {
+        Some(r) => r,
+        None => return,
+    };
+    if !row.image_path.is_empty() || !crate::math::has_math(&row.text) {
+        return;
+    }
+    let text = row.text.to_string();
+    let row_id = row.row_id;
+    let units = crate::math::split_lines(&text);
+
+    // Build the segments + the render job list. Text segments keep their text
+    // (selectable); math segments carry the raw line as fallback text and an
+    // empty image until rendered.
+    let mut segs: Vec<MsgSeg> = Vec::new();
+    let mut math_jobs: Vec<(usize, String)> = Vec::new();
+    let mut text_lines: Vec<String> = Vec::new();
+    for unit in units {
+        match unit {
+            crate::math::LineUnit::Text(t) => {
+                if t.trim().is_empty() {
+                    continue; // whitespace-only piece: the seg gap separates
+                }
+                text_lines.push(t.clone());
+                segs.push(MsgSeg {
+                    text: t.into(),
+                    img: slint::Image::default(),
+                    img_w: 0,
+                    img_h: 0,
+                    is_math: false,
+                });
+            }
+            crate::math::LineUnit::Math(line) => {
+                let pos = segs.len();
+                math_jobs.push((pos, line.clone()));
+                segs.push(MsgSeg {
+                    text: line.into(),
+                    img: slint::Image::default(),
+                    img_w: 0,
+                    img_h: 0,
+                    is_math: true,
+                });
+            }
+        }
+    }
+    if math_jobs.is_empty() {
+        return;
+    }
+    let matcher = text_lines.join("\n");
+    {
+        // Replace the row in place (the model stays append-only during a
+        // turn). The row keeps its `row_id`, which `apply_math_seg` matches
+        // on; `row.text` (= the joined text segments) feeds the hidden
+        // measure TextInput that sizes the bubble.
+        let mut row = row;
+        row.text = matcher.into();
+        row.segs = slint::ModelRc::new(slint::VecModel::from(segs));
+        row.segs_img_h = 0;
+        a.get_messages().set_row_data(idx, row);
+    }
+
+    // Render the math lines IN PARALLEL — one thread per line. The shared
+    // Typst engine is Send+Sync (the `OnceLock` static would not compile
+    // otherwise) and every compile builds its own world from immutable
+    // engine state, so concurrent compiles are safe. Each finished line is
+    // posted back to the UI thread and fills its segment as soon as it is
+    // ready — formulas appear one by one instead of all at the end.
+    for (pos, line) in math_jobs {
+        let weak2 = weak.clone();
+        std::thread::spawn(move || {
+            let result = crate::math::render_line_pixels_with_color(&line, 2.0, math_color);
+            let _ = slint::invoke_from_event_loop(move || {
+                apply_math_seg(&weak2, row_id, pos, result)
+            });
+        });
+    }
+}
+
+/// Split + render the math in the LAST row (the one that just finished
+/// streaming) — the live-turn path. Assistant bubbles use the theme fg ink.
+fn render_last_math_row(a: &AiAssistantState, weak: &slint::Weak<MainWindow>) {
     use slint::Model as _;
     let n = a.get_messages().row_count();
     if n == 0 {
         return;
     }
-    let mut last = match a.get_messages().row_data(n - 1) {
+    split_math_row_at(a, weak, n - 1, None);
+}
+
+/// Split + render the math in EVERY row of the conversation that was just
+/// loaded from the database — so switching back to a chat shows the rendered
+/// formulas again instead of raw `$...$` text (both the user's own messages
+/// and the assistant's replies).
+pub fn render_math_rows_on_load(a: &AiAssistantState, weak: &slint::Weak<MainWindow>) {
+    use slint::Model as _;
+    let n = a.get_messages().row_count();
+    for i in 0..n {
+        let side = a
+            .get_messages()
+            .row_data(i)
+            .map(|r| r.side)
+            .unwrap_or(1);
+        // User bubbles (brand purple) get white formula ink; assistant
+        // bubbles use the theme fg.
+        let color = if side == 0 {
+            Some(USER_MATH_COLOR)
+        } else {
+            None
+        };
+        split_math_row_at(a, weak, i, color);
+    }
+}
+
+/// Fill ONE rendered formula into its segment of the math-bearing message row
+/// (UI thread). The row is identified by its unique `row_id` (text matching
+/// would be ambiguous when several math-only rows share an empty text); a
+/// row that is no longer present (conversation switched / cleared) is
+/// skipped.
+fn apply_math_seg(
+    weak: &slint::Weak<MainWindow>,
+    row_id: i32,
+    pos: usize,
+    result: Option<crate::math::RenderedMath>,
+) {
+    let Some(ui) = weak.upgrade() else {
+        return;
+    };
+    let a = ui.global::<AiAssistantState>();
+    use slint::Model as _;
+    let model = a.get_messages();
+    // Locate the row by its unique id.
+    let n = model.row_count();
+    let mut found: Option<usize> = None;
+    for i in (0..n).rev() {
+        let Some(r) = model.row_data(i) else { continue };
+        if r.row_id == row_id && r.segs.row_count() > 0 {
+            found = Some(i);
+            break;
+        }
+    }
+    let Some(i) = found else {
+        tracing::warn!("[math] apply: row_id {row_id} not found (switched?)");
+        return; // the row is gone (conversation switched) — drop
+    };
+    let mut row = match model.row_data(i) {
         Some(r) => r,
         None => return,
     };
-    if !last.image_path.is_empty() || !crate::math::has_math(&last.text) {
-        return;
+    if result.is_none() {
+        tracing::warn!("[math] apply: row_id {row_id} seg {pos}: RENDER FAILED (raw source kept)");
     }
-    let text = last.text.to_string();
-    match crate::math::render_message(&text, 520, 2.0) {
-        Some((img, w, h)) => {
-            last.image_path = "math".into();
-            last.image_img = img;
-            last.image_w = w as i32;
-            last.image_h = h as i32;
-            a.get_messages().set_row_data(n - 1, last);
+    if let Some(m) = result {
+        // Rebuild the whole seg model rather than mutating in place: slint's
+        // ForEach over a model nested in a struct row does not always
+        // re-render items when the inner model is mutated via set_row_data
+        // (some formula images stayed hidden while the raw-source fallback
+        // kept showing). Replacing row.segs with a fresh ModelRc forces the
+        // outer ForEach to update and the inner ForEach to rebind.
+        let old = row.segs.clone();
+        let count = old.row_count();
+        let mut all_segs: Vec<MsgSeg> = Vec::with_capacity(count);
+        for j in 0..count {
+            if let Some(s) = old.row_data(j) {
+                all_segs.push(s);
+            }
         }
-        None => tracing::warn!("[math] render failed — keeping text row"),
+        if pos < all_segs.len() {
+            let mut seg = all_segs[pos].clone();
+            let mut buf =
+                slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(m.buf_w, m.buf_h);
+            buf.make_mut_bytes().copy_from_slice(&m.rgba);
+            seg.img = slint::Image::from_rgba8(buf);
+            seg.img_w = m.logical_w as i32;
+            seg.img_h = m.logical_h as i32;
+            all_segs[pos] = seg;
+        }
+        row.segs = slint::ModelRc::new(slint::VecModel::from(all_segs));
+        row.segs_img_h += m.logical_h as i32;
     }
+    // A failed render (None) leaves the segment's raw-source text fallback.
+    model.set_row_data(i, row);
 }
 
 /// Append a new chat row in place.
@@ -1081,6 +1288,9 @@ fn append_token(a: &AiAssistantState, tok: String) {
             image_img: slint::Image::default(),
             image_w: 0,
             image_h: 0,
+            segs: no_segs(),
+            segs_img_h: 0,
+            row_id: next_row_id(),
         });
     }
     let n = a.get_messages().row_count();
@@ -1110,6 +1320,9 @@ fn set_user_row(a: &AiAssistantState, text: String, final_text: bool) {
                     image_img: slint::Image::default(),
                     image_w: 0,
                     image_h: 0,
+                    segs: no_segs(),
+                    segs_img_h: 0,
+                    row_id: next_row_id(),
                 });
                 *slot = Some(i);
                 i
@@ -1189,6 +1402,9 @@ fn flush_pending_media(a: &AiAssistantState) {
             image_img: img,
             image_w: w as i32,
             image_h: h as i32,
+            segs: no_segs(),
+            segs_img_h: 0,
+            row_id: next_row_id(),
         });
     }
 }

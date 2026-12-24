@@ -185,7 +185,7 @@ fn main() {
     println!("\nPhase C: VPIO silent, separate cpal output plays the tone");
     // A completely separate cpal output stream — if VPIO's AEC only references
     // its own rendered audio, the mic will hear this echo (C ≫ A).
-    let cpal_stream = build_cpal_tone_stream();
+    let _cpal_stream = build_cpal_tone_stream();
     let c_db = phase("C  cpal tone, VPIO silent", Duration::from_secs(4));
 
     // Phase D (control): with VPIO stopped, measure the RAW mic via a plain

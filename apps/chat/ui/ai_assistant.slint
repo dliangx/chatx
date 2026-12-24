@@ -276,7 +276,15 @@ export component AiAssistantView inherits Rectangle {
                 // scene preview (sentinel path "scene"). The card is sized by
                 // the image; the text bubble is hidden. Scene rows add a row
                 // of view-angle buttons under the render.
-                out property <length> img-w: min(row.image_w * 1px, parent.width - 32px);
+                //
+                // Seg rows (math-bearing messages): `row.segs` holds the
+                // message's segments — text pieces and rendered formula
+                // images — stacked inside the row's ONE bubble (one bubble
+                // per message, no fragmentation).
+                out property <bool> is-seg-row: row.segs.length > 0;
+                out property <length> img-w: row.image_w > 0
+                    ? min(row.image_w * 1px, parent.width - 32px)
+                    : 0px;
                 out property <length> img-h:
                     row.image_w > 0 ? img-w * row.image_h / row.image_w : 0px;
                 out property <bool> is-scene: row.image_path == "scene";
@@ -284,7 +292,15 @@ export component AiAssistantView inherits Rectangle {
                 width: 100%;
                 height: row.image_path != ""
                     ? (img-h + 2 * root.bubble-pad + (is-scene ? 32px : 0px))
-                    : card.bubble-h;
+                    : is-seg-row
+                        ? max(
+                            root.bubble-min-h,
+                            measure.preferred-height
+                                + row.segs_img_h * 1px
+                                + (row.segs.length - 1) * 4px
+                                + 2 * root.bubble-pad,
+                        )
+                        : card.bubble-h;
 
                 if row.image_path != "":
                 Image {
@@ -318,8 +334,60 @@ export component AiAssistantView inherits Rectangle {
                     in-out property <length> sel-x: 0px;
                     in-out property <length> sel-y: 0px;
 
+                    // Seg rows: the message's segments stacked inside this
+                    // one bubble — text pieces stay text, formula pieces are
+                    // images (raw-source text while a formula is pending /
+                    // failed to render).
+                    if is-seg-row:
+                    VerticalLayout {
+                        x: root.bubble-pad;
+                        y: root.bubble-pad;
+                        width: parent.width - 2 * root.bubble-pad;
+                        height: parent.height - 2 * root.bubble-pad;
+                        spacing: 4px;
+                        for seg[i] in row.segs: Rectangle {
+                            width: 100%;
+                            // Text segments size to their content (the
+                            // TextInput's preferred height); rendered formula
+                            // segments size to the image. `tinput` is
+                            // unconditional so the wrapper can reference it.
+                            height: seg.is_math && seg.img_w > 0
+                                ? seg.img_h * 1px
+                                : tinput.preferred-height;
+
+                            tinput := TextInput {
+                                read-only: true;
+                                visible: !seg.is_math || seg.img_w == 0;
+                                width: 100%;
+                                height: parent.height;
+                                text: seg.text;
+                                wrap: word-wrap;
+                                font-size: 14px;
+                                color: row.side == 0 ? Theme.fg-on-accent : Theme.fg;
+                                line-height-factor: 1.5;
+                                accessible-role: none;
+                            }
+                            // UNCONDITIONAL element (visibility-bound, not an
+                            // `if`): slint's ForEach does not reliably
+                            // re-evaluate conditional children when the bound
+                            // data changes in place, so a formula image that
+                            // arrives via apply_math_seg could stay hidden
+                            // while the raw-source tinput kept showing. A
+                            // visibility binding on an always-present element
+                            // updates correctly.
+                            Image {
+                                visible: seg.is_math && seg.img_w > 0;
+                                x: 0;
+                                width: min(seg.img_w * 1px, parent.width);
+                                height: 100%;
+                                source: seg.img;
+                            }
+                        }
+                    }
+
                     binput := TextInput {
                         read-only: true;
+                        visible: !is-seg-row;
                         x: root.bubble-pad;
                         y: root.bubble-pad;
                         width: parent.width - 2 * root.bubble-pad;

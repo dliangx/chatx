@@ -142,6 +142,21 @@ export struct GroupMemberRow {
     peer: string,
 }
 
+/// One rendered segment inside a math-bearing assistant message: either a
+/// plain-text piece or a typeset formula image. Segments of one message are
+/// stacked inside the message's single bubble (text stays text, formulas are
+/// images — but the whole message is ONE bubble).
+export struct MsgSeg {
+    /// Plain-text piece (empty for formula segments).
+    text: string,
+    /// Typeset formula image (default/empty for text segments).
+    img: image,
+    /// Formula display dimensions in px (0 for text segments).
+    img_w: int,
+    img_h: int,
+    is_math: bool,
+}
+
 /// One line in the AI-assistant conversation. `side`: 0 = user (right),
 /// 1 = assistant (left). `pending`: true while the assistant is still
 /// streaming this line (drives the spinner); cleared when the turn ends.
@@ -157,6 +172,16 @@ export struct AiMessageRow {
     image_img: image,
     image_w: int,
     image_h: int,
+    /// Math-bearing message segments (empty for plain rows): stacked inside
+    /// this row's bubble — one bubble per message, text + formula images.
+    segs: [MsgSeg],
+    /// Sum of the math segments' image heights (logical px) — the bubble
+    /// height needs it because slint cannot sum across a ForEach.
+    segs_img_h: int,
+    /// Unique id for this row (monotonic, assigned at construction).
+    /// `apply_math_seg` matches rows by it — text matching is ambiguous
+    /// when several math-only rows share an empty text.
+    row_id: int,
 }
 
 /// One row in the AI-assistant model picker. `status` is one of

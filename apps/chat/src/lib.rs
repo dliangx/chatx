@@ -131,6 +131,9 @@ fn open_ai_conv(weak: &slint::Weak<MainWindow>, name: &str) {
                                     image_img: slint::Image::default(),
                                     image_w: 0,
                                     image_h: 0,
+                                    segs: ai::no_segs(),
+                                    segs_img_h: 0,
+                                    row_id: ai::next_row_id(),
                                 })
                                 .collect();
                             a.set_messages(slint::ModelRc::new(slint::VecModel::from(rows)));
@@ -139,6 +142,11 @@ fn open_ai_conv(weak: &slint::Weak<MainWindow>, name: &str) {
                             // Restore the saved scroll position for this conversation.
                             a.set_scroll_dist(dist);
                             a.set_scroll_token(a.get_scroll_token() + 1);
+                            // Re-render the math in every assistant row: the DB
+                            // stores raw `$...$` text, so switching back to a
+                            // chat must typeset the formulas again instead of
+                            // showing the source.
+                            ai::render_math_rows_on_load(&a, &weak2);
                         }
                     });
                 }
