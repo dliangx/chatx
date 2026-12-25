@@ -17,6 +17,13 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+/// The fence info string that marks a tool call in model output (Track B
+/// protocol). The system-prompt manifest teaches the model to emit it, and
+/// the llama backend watches for it in the conversation's system prompt to
+/// switch on grammar-constrained decoding of the call block (Track A) — one
+/// constant keeps the parser, the manifest and the backend gate in lock-step.
+pub const TOOL_CALL_FENCE: &str = "```tool";
+
 /// Danger class of a tool — drives its default [`Policy`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -666,7 +673,9 @@ mod tests {
         assert!(m.contains("- echo(x: integer)"));
         assert!(m.contains("- write"));
         assert!(!m.contains("- system")); // System defaults to Deny → hidden
-        assert!(m.contains("```tool"));
+        // The fence the backend gates grammar-constrained decoding on must
+        // appear in the manifest (drift guard for TOOL_CALL_FENCE).
+        assert!(m.contains(TOOL_CALL_FENCE));
         assert!(m.contains("<<tool_result>>"));
     }
 

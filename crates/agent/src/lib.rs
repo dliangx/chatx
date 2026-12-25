@@ -43,7 +43,7 @@ pub use conversation::{Conversation, Message, Role};
 pub use conversation::ImageRef;
 pub use tools::{
     parse_tool_calls, AuditRecord, Decision, Danger, Policy, Tool, ToolCall, ToolCallParse,
-    ToolRegistry,
+    ToolRegistry, TOOL_CALL_FENCE,
 };
 
 /// Set to `true` to cancel an in-flight [`Llm::generate`] call. Backends check

@@ -60,6 +60,32 @@ const MAX_N_BATCH: u32 = 4096;
 /// requires).
 const KV_CACHE_TYPE: KvCacheType = KvCacheType::Q8_0;
 
+/// GBNF grammar that makes tool-call blocks structurally infallible (Track
+/// A). It is wired up as a **lazy** sampler: decoding is unconstrained until
+/// the model emits the [`crate::tools::TOOL_CALL_FENCE`] trigger (so plain
+/// prose costs nothing), and from the trigger on every token must continue a
+/// well-formed call —
+///
+/// ```tool
+/// {"name": "<tool>", "args": {...}}
+/// ```
+///
+/// — up to the closing fence, after which the grammar is complete and only
+/// EOS can be sampled: the model stops and waits for tool results, exactly
+/// what the manifest instructs. The malformed-JSON feedback loops that small
+/// models fall into (Track B's failure mode) cannot occur inside a triggered
+/// block. The grammar's first production must stay in sync with
+/// [`crate::tools::TOOL_CALL_FENCE`] (a test checks it).
+const TOOL_CALL_GRAMMAR: &str = r#"
+root   ::= "```tool" [ \t\n]* obj [ \t\n]* "```"
+obj    ::= "{" ( member ( "," member )* )? "}"
+member ::= string ":" val
+val    ::= obj | arr | string | number | "true" | "false" | "null"
+arr    ::= "[" ( val ( "," val )* )? "]"
+string ::= "\"" ( [^"\\] | "\\" ( ["\\/bfnrt"] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] ) )* "\""
+number ::= "-"? ( "0" | [1-9] [0-9]* ) ( "." [0-9]+ )? ( [eE] [-+]? [0-9]+ )?
+"#;
+
 /// Minimal FNV-1a 64-bit hasher, used for the conversation content signature
 /// (`content_sig`). Not cryptographic — it only needs to change whenever the
 /// conversation's committed content changes.
@@ -542,6 +568,33 @@ impl LlamaBackend {
     /// Run one completion over `conversation`. Each decoded text piece is
     /// passed to `on_token` as it is generated; the full reply is returned.
     ///
+    /// The sampler chain for tool-protocol generations: the lazy GBNF sampler
+    /// (constrains a call block once the [`crate::tools::TOOL_CALL_FENCE`]
+    /// trigger fires) ahead of the usual temp/dist pair. Falls back to the
+    /// unconstrained chain when the grammar cannot be built.
+    fn tool_call_sampler(&self) -> LlamaSampler {
+        match LlamaSampler::grammar_lazy_patterns(
+            &self.model,
+            TOOL_CALL_GRAMMAR,
+            "root",
+            &[crate::tools::TOOL_CALL_FENCE.to_string()],
+            &[],
+        ) {
+            Ok(grammar) => {
+                tracing::debug!("[llama] tool-call grammar active");
+                LlamaSampler::chain_simple([
+                    grammar,
+                    LlamaSampler::temp(0.8f32),
+                    LlamaSampler::dist(1234),
+                ])
+            }
+            Err(e) => {
+                tracing::warn!("[llama] tool-call grammar unavailable ({e}) — unconstrained");
+                LlamaSampler::chain_simple([LlamaSampler::temp(0.8f32), LlamaSampler::dist(1234)])
+            }
+        }
+    }
+
     /// ## Token-level stable history (option 3)
     ///
     /// The persistent KV cache holds, in order: the system-prompt prefix, every
@@ -572,7 +625,15 @@ impl LlamaBackend {
         // a stale cancel from a prior turn doesn't immediately abort this one.
         crate::begin_generation();
 
-        let mut sampler = LlamaSampler::chain_simple([LlamaSampler::temp(0.8f32), LlamaSampler::dist(1234)]);
+        // Track A: when the tool protocol is in effect (the system prompt
+        // carries the manifest — marked by the fence constant), constrain
+        // tool-call blocks with the lazy GBNF sampler so the JSON shape is
+        // guaranteed at decode time. Plain chat keeps the unconstrained chain.
+        let mut sampler = if conversation.system().contains(crate::tools::TOOL_CALL_FENCE) {
+            self.tool_call_sampler()
+        } else {
+            LlamaSampler::chain_simple([LlamaSampler::temp(0.8f32), LlamaSampler::dist(1234)])
+        };
 
         // ── fast path: token-level stable history ─────────────────────────
         // Applies to text-only turns whose history is append-only on top of
@@ -947,8 +1008,12 @@ impl LlamaBackend {
             }
             let idx = if first { first_idx } else { 0 };
             first = false;
+            // NB: no explicit `sampler.accept(token)` here — the C
+            // `llama_sampler_sample` already accepts the sampled token into
+            // the chain (llama-sampler.cpp). A second accept would double
+            // every token, which corrupts stateful samplers (the grammar
+            // runs a token ahead -> empty stacks -> C++ exception -> abort).
             let token = sampler.sample(ctx, idx);
-            sampler.accept(token);
             if self.model.vocab().is_eog(token) {
                 break;
             }
@@ -1185,4 +1250,106 @@ fn resolve_gpu_refs(refs: &[GpuDeviceRef]) -> Vec<usize> {
     let mut seen = std::collections::HashSet::new();
     idxs.retain(|i| seen.insert(*i));
     idxs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::{parse_tool_calls, Danger, Tool, ToolRegistry};
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+
+    #[test]
+    fn grammar_stays_in_sync_with_the_fence_trigger() {
+        // The lazy sampler triggers on TOOL_CALL_FENCE and its first
+        // production must accept exactly that text — if the two ever drift,
+        // every triggered call is forced into a grammar dead end.
+        assert!(TOOL_CALL_GRAMMAR.contains(crate::tools::TOOL_CALL_FENCE));
+    }
+
+    /// A mock of the assistant's network tool — the call target for the
+    /// real-model test below.
+    struct HttpTool;
+    impl Tool for HttpTool {
+        fn name(&self) -> &'static str {
+            "http_request"
+        }
+        fn description(&self) -> &'static str {
+            "Fetch an http(s) URL and return the body"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]})
+        }
+        fn danger(&self) -> Danger {
+            Danger::Network
+        }
+        fn execute(&self, _args: Value) -> std::result::Result<Value, String> {
+            Ok(json!({"ok": true}))
+        }
+    }
+
+    /// Resolve a GGUF for the test: `CHATX_MODEL`, else the app's default
+    /// selected model (`~/.chatx/default/models/selected-model`). `None` →
+    /// the test skips itself.
+    fn test_model_path() -> Option<std::path::PathBuf> {
+        if let Some(p) = std::env::var_os("CHATX_MODEL") {
+            let p = std::path::PathBuf::from(p);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        let home = std::env::var("HOME").ok()?;
+        let models = std::path::Path::new(&home).join(".chatx/default/models");
+        let name = std::fs::read_to_string(models.join("selected-model")).ok()?;
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let p = models.join(format!("{name}.gguf"));
+        p.is_file().then_some(p)
+    }
+
+    /// End-to-end proof of Track A: with a real model and the tool manifest
+    /// in the system prompt, every emitted tool call is well-formed — the
+    /// lazy grammar guarantees the JSON shape at decode time, so Track B's
+    /// "malformed tool-call JSON" feedback loops cannot occur inside a
+    /// triggered block. Skipped when no GGUF is available.
+    #[test]
+    fn real_model_tool_calls_are_well_formed() {
+        let Some(path) = test_model_path() else {
+            eprintln!("skip: no GGUF model (set CHATX_MODEL or select one in the app)");
+            return;
+        };
+        let mut backend = LlamaBackend::load_default(path).expect("load GGUF");
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(HttpTool));
+        let mut conv = Conversation::new(format!(
+            "You are ChatX's built-in assistant. Be concise.{}",
+            reg.manifest()
+        ));
+        conv.user(
+            "Fetch https://example.com right now: call the http_request tool \
+             with its url argument. Emit the tool block immediately.",
+        );
+        let out = backend.generate(&conv, &mut |_| {}).expect("generate");
+        tracing::info!("[test] model output:\n{out}");
+        let parse = parse_tool_calls(&out);
+        assert!(
+            parse.malformed.is_empty(),
+            "grammar must prevent malformed blocks: {:?}",
+            parse.malformed
+        );
+        assert!(
+            !parse.calls.is_empty(),
+            "the model should have called the tool; output:\n{out}"
+        );
+        for call in &parse.calls {
+            assert_eq!(call.name, "http_request");
+            assert!(
+                call.args.get("url").and_then(|v| v.as_str()).is_some(),
+                "args: {}",
+                call.args
+            );
+        }
+    }
 }
