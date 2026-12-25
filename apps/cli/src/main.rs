@@ -128,6 +128,7 @@ fn main() {
         };
         let mut on_event = |ev: chatx_agent::ToolEvent| match ev {
             chatx_agent::ToolEvent::Call { name, .. } => eprintln!("🔧 {name} …"),
+            chatx_agent::ToolEvent::Output { chunk, .. } => eprint!("{chunk}"),
             chatx_agent::ToolEvent::Result { name, ok, .. } => {
                 eprintln!("🔧 {name} {}", if ok { "✓" } else { "✗" })
             }

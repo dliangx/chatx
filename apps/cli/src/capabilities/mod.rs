@@ -4,6 +4,8 @@
 
 pub mod audit;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub mod background;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub mod computer;
 pub mod file;
 pub mod mcp;
@@ -69,6 +71,10 @@ pub fn default_tools() -> Vec<Arc<dyn Tool>> {
     tools.push(Arc::new(computer::Computer::new()));
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     tools.push(Arc::new(shell::Shell::new()));
+    // The background-task registry belongs to the shell tool (its `background`
+    // argument is the only producer) — desktop-gated alongside it.
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    tools.push(Arc::new(background::BackgroundTask::new()));
     tools.extend(mcp::mcp_tools());
     tools
 }
@@ -100,6 +106,7 @@ mod tests {
             "sculta",
             "computer",
             "shell",
+            "background_task",
         ];
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         let expected: &[&str] = &[

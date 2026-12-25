@@ -219,6 +219,9 @@ enum UiEvent {
     /// A tool call resolved: its outcome (✓/✗ + preview) is appended to the
     /// matching activity row in place.
     ToolOutcome { name: String, ok: bool, preview: String },
+    /// Interim output from a streaming tool (the shell tool's lines while a
+    /// command runs): appended live to the call's activity row.
+    ToolOutput { name: String, chunk: String },
     /// One assistant text chunk (append to last row).
     Text(String),
     /// Generation failed with `msg`.
@@ -742,6 +745,9 @@ fn run_turn(
                     args: clip_chars(&args, 240),
                 });
             }
+            chatx_agent::agent_loop::ToolEvent::Output { name, chunk } => {
+                let _ = tx.send(UiEvent::ToolOutput { name, chunk });
+            }
             chatx_agent::agent_loop::ToolEvent::Result {
                 name,
                 ok,
@@ -1044,6 +1050,7 @@ pub fn pump(weak: slint::Weak<MainWindow>) {
                     }
                 }
                 UiEvent::ToolCall { name, args } => push_tool_call_row(&a, &name, &args),
+                UiEvent::ToolOutput { name, chunk } => append_tool_output(&a, &name, &chunk),
                 UiEvent::ToolOutcome { name, ok, preview } => {
                     update_tool_row(&a, &name, ok, &preview)
                 }
@@ -1352,6 +1359,39 @@ fn update_tool_row(a: &AiAssistantState, name: &str, ok: bool, preview: &str) {
         }
     }
     push_tool_call_row(a, name, preview);
+}
+
+/// Bytes of streamed tool output a single activity row keeps: lines append
+/// until the cap, then the row freezes (a chatty command must not bloat the
+/// UI model).
+const TOOL_ROW_TEXT_CAP: usize = 64 * 1024;
+
+/// Append one interim-output chunk to the named tool's pending activity row.
+/// Chunks are dropped once no pending row matches (e.g. output arriving after
+/// finalisation) — the resolved row already carries the result preview.
+fn append_tool_output(a: &AiAssistantState, name: &str, chunk: &str) {
+    use slint::Model as _;
+    let n = a.get_messages().row_count();
+    for i in (0..n).rev() {
+        let mut row = a.get_messages().row_data(i).unwrap_or_default();
+        if row.tool.as_str() == name && row.pending {
+            if row.text.len() >= TOOL_ROW_TEXT_CAP {
+                return; // frozen at the cap
+            }
+            let mut text = format!("{}{}", row.text, chunk);
+            if text.len() > TOOL_ROW_TEXT_CAP {
+                let mut end = TOOL_ROW_TEXT_CAP;
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.truncate(end);
+                text.push('…');
+            }
+            row.text = text.into();
+            a.get_messages().set_row_data(i, row);
+            return;
+        }
+    }
 }
 
 /// Clip a string to `max` chars (on a char boundary), marking truncation.

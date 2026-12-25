@@ -123,6 +123,20 @@ pub trait Tool: Send + Sync {
     fn danger(&self) -> Danger;
     /// Execute the call. `args` is the parsed arguments object.
     fn execute(&self, args: Value) -> Result<Value, String>;
+    /// Streaming execution: interim output is reported through `on_chunk`
+    /// while the call runs (the agent loop surfaces it as
+    /// [`crate::agent_loop::ToolEvent::Output`]). The default runs
+    /// [`execute`](Tool::execute) without chunks — tools that can produce
+    /// interim output (the shell tool) override this. `on_chunk` must not
+    /// outlive the call.
+    fn execute_streaming(
+        &self,
+        args: Value,
+        on_chunk: &mut dyn FnMut(String),
+    ) -> Result<Value, String> {
+        let _ = on_chunk;
+        self.execute(args)
+    }
 }
 
 /// One parsed tool call from model output.
@@ -334,9 +348,22 @@ impl ToolRegistry {
         args: Value,
         approve: &dyn Fn(&str, &Value) -> Decision,
     ) -> Result<Value, String> {
+        self.execute_with_output(name, args, approve, &mut |_| {})
+    }
+
+    /// [`execute`](Self::execute) with interim-output streaming: every chunk
+    /// the tool reports goes to `on_chunk` (the agent loop turns those into
+    /// [`crate::agent_loop::ToolEvent::Output`]). Same gating + audit.
+    pub fn execute_with_output(
+        &self,
+        name: &str,
+        args: Value,
+        approve: &dyn Fn(&str, &Value) -> Decision,
+        on_chunk: &mut dyn FnMut(String),
+    ) -> Result<Value, String> {
         // Summarise before `args` is moved into the gated execution.
         let summary = args_summary(&args);
-        let result = self.execute_gated(name, args, approve);
+        let result = self.execute_gated(name, args, approve, on_chunk);
         // Audit every resolved call (mandatory trail; see [`AuditRecord`]).
         self.audit(AuditRecord {
             ts: std::time::SystemTime::now()
@@ -361,6 +388,7 @@ impl ToolRegistry {
         name: &str,
         args: Value,
         approve: &dyn Fn(&str, &Value) -> Decision,
+        on_chunk: &mut dyn FnMut(String),
     ) -> Result<Value, String> {
         let tool = self
             .get(name)
@@ -368,10 +396,10 @@ impl ToolRegistry {
         match self.policy(name) {
             Policy::Deny => Err(format!("tool '{name}' is denied by policy")),
             Policy::Ask => match approve(name, &args) {
-                Decision::Allow => tool.execute(args),
+                Decision::Allow => tool.execute_streaming(args, on_chunk),
                 Decision::Deny => Err(format!("the user denied the call to '{name}'")),
             },
-            Policy::Allow => tool.execute(args),
+            Policy::Allow => tool.execute_streaming(args, on_chunk),
         }
     }
 
@@ -664,6 +692,55 @@ mod tests {
         let r = ToolRegistry::new();
         assert!(r.is_empty());
         assert_eq!(r.manifest(), "");
+    }
+
+    /// A tool that reports interim output through `on_chunk` while running.
+    struct StreamingTool;
+    impl Tool for StreamingTool {
+        fn name(&self) -> &'static str {
+            "stream"
+        }
+        fn description(&self) -> &'static str {
+            "Streams chunks then echoes"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn danger(&self) -> Danger {
+            Danger::ReadOnly
+        }
+        fn execute(&self, _args: Value) -> Result<Value, String> {
+            Ok(json!({"echo": "fallback"}))
+        }
+        fn execute_streaming(
+            &self,
+            _args: Value,
+            on_chunk: &mut dyn FnMut(String),
+        ) -> Result<Value, String> {
+            on_chunk("chunk-1".to_string());
+            on_chunk("chunk-2".to_string());
+            Ok(json!({"echo": "streamed"}))
+        }
+    }
+
+    #[test]
+    fn streaming_chunks_reach_the_caller() {
+        let mut r = ToolRegistry::new();
+        r.register(Arc::new(StreamingTool));
+        let chunks: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = chunks.clone();
+        let out = r
+            .execute_with_output(
+                "stream",
+                json!({}),
+                &allow_all,
+                &mut move |c: String| sink.lock().unwrap().push(c),
+            )
+            .unwrap();
+        assert_eq!(out, json!({"echo": "streamed"}));
+        assert_eq!(*chunks.lock().unwrap(), vec!["chunk-1", "chunk-2"]);
+        // The plain `execute` path still works (default streaming impl).
+        assert_eq!(r.execute("stream", json!({}), &allow_all).unwrap(), json!({"echo": "streamed"}));
     }
 
     #[test]
