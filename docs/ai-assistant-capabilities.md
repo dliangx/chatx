@@ -435,6 +435,7 @@ New `UiEvent` variants: `ToolCall{name}`, `ToolResult{name, ok}` (Phase 1 minima
 - [x] MCP external tools (the registry accepts them naturally): minimal stdio JSON-RPC client (`capabilities/mcp.rs`); servers declared as `[mcp.<name>]` in tool-policies.toml; tools registered as `<server>.<tool>` (prefixed — an MCP `read_file` must not replace the sandboxed one); `Danger::Network` → ask by default; live round-trip test with a fake python3 server
 - [x] Tool-result compression: middle-out truncation (head + tail kept, marker between; agent_loop `truncate`)
 - [x] Tool-result **images contract**: a tool may return `"images": [path, …]` — the agent loop attaches them to the `<<tool_result>>` user turn, so a vision model sees tool-produced images (the screenshot tool uses this → the visual strategy works: screenshot → model sees the screen → click coordinates)
+- [x] `search_chats` tool (the assistant's cross-session memory, after Llama Chat's equivalent): substring search over the persisted AI conversations (`messages.db`, `conversations.type = 2`) — `sqlite::messages::search_ai_turns` (LIKE-escaped patterns, newest-first, capped); the tool bridges the async sqlx pool from the sync tool thread on a private current-thread runtime; each hit's excerpt is windowed around the first match. `Danger::ReadOnly` → allow by default, like the file readers.
 
 ---
 

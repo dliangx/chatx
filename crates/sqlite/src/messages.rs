@@ -243,6 +243,57 @@ pub async fn load_ai_turns(pool: &Pool, name: &str) -> anyhow::Result<Vec<(bool,
         .collect())
 }
 
+/// One hit from [`search_ai_turns`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AiTurnHit {
+    /// Conversation name (`ai:<id>`).
+    pub conv: String,
+    /// Send time, milliseconds since the epoch.
+    pub ts: i64,
+    /// True for assistant turns (`sender_peer_id = "bot"`).
+    pub is_assistant: bool,
+    /// The matching message text.
+    pub text: String,
+}
+
+/// Search the AI-assistant conversations (`conversations.type = 2`) for
+/// `pattern` — a case-insensitive substring of message text (LIKE
+/// metacharacters in it are escaped, so they match literally). Newest
+/// first; at most `limit` hits. Powers the assistant's `search_chats`
+/// tool: its cross-session memory.
+pub async fn search_ai_turns(
+    pool: &Pool,
+    pattern: &str,
+    limit: u32,
+) -> anyhow::Result<Vec<AiTurnHit>> {
+    let escaped = pattern
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let rows: Vec<(String, i64, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT c.name, m.timestamp, m.sender_peer_id, m.text_content
+           FROM messages m
+           JOIN conversations c ON c.id = m.conversation_id
+          WHERE c.type = 2
+            AND m.text_content LIKE '%' || ?1 || '%' ESCAPE '\\'
+          ORDER BY m.timestamp DESC, m.id DESC
+          LIMIT ?2",
+    )
+    .bind(escaped)
+    .bind(limit as i64)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(conv, ts, sender, text)| AiTurnHit {
+            conv,
+            ts,
+            is_assistant: sender.as_deref() == Some("bot"),
+            text: text.unwrap_or_default(),
+        })
+        .collect())
+}
+
 /// Append one AI-assistant turn (user or assistant) to the conversation keyed
 /// by `name` (`ai:<id>`), stamping the denormalized last-message fields.
 pub async fn insert_ai_turn(
@@ -626,5 +677,44 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].0, name);
         assert_eq!(list[0].1, "hello?");
+    }
+
+    #[tokio::test]
+    async fn search_ai_turns_finds_substrings() {
+        let pool = open_memory().await.unwrap();
+        insert_ai_turn(&pool, "ai:1", false, "translate this webpage: https://ollama.com/x")
+            .await
+            .unwrap();
+        insert_ai_turn(&pool, "ai:1", true, "The MedGemma 1.5 model card says ...")
+            .await
+            .unwrap();
+        insert_ai_turn(&pool, "ai:2", false, "unrelated: 3D printing tips")
+            .await
+            .unwrap();
+
+        // Case-insensitive substring hit, tagged by sender.
+        let hits = search_ai_turns(&pool, "OLLAMA", 10).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].conv, "ai:1");
+        assert!(!hits[0].is_assistant);
+        assert!(hits[0].text.contains("ollama.com"));
+
+        // Assistant-side hits are tagged.
+        let hits = search_ai_turns(&pool, "medgemma", 10).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].is_assistant);
+
+        // Limit caps the hits; a miss is empty.
+        assert_eq!(search_ai_turns(&pool, "e", 1).await.unwrap().len(), 1);
+        assert!(search_ai_turns(&pool, "zzz-no-such-text", 10).await.unwrap().is_empty());
+
+        // LIKE metacharacters in the pattern match literally.
+        assert!(search_ai_turns(&pool, "%", 10).await.unwrap().is_empty());
+        assert!(search_ai_turns(&pool, "1_5", 10).await.unwrap().is_empty());
+        // ...but a literal underscore in the text is findable.
+        insert_ai_turn(&pool, "ai:3", false, "model card 1_5 notes")
+            .await
+            .unwrap();
+        assert_eq!(search_ai_turns(&pool, "1_5", 10).await.unwrap().len(), 1);
     }
 }

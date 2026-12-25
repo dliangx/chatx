@@ -11,6 +11,7 @@ pub mod net;
 pub mod permissions;
 pub mod sculta;
 pub mod screen;
+pub mod search_chats;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub mod shell;
 
@@ -51,6 +52,9 @@ pub fn default_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(file::ReadFile::new()),
         Arc::new(file::ListDir::new()),
         Arc::new(file::SearchFiles::new()),
+        // The assistant's cross-session memory: searches the persisted AI
+        // conversations in messages.db (available on every platform).
+        Arc::new(search_chats::SearchChats::new()),
         Arc::new(file::WriteFile::new()),
         Arc::new(net::HttpRequest::new()),
         Arc::new(screen::Screenshot::new()),
@@ -89,6 +93,7 @@ mod tests {
             "read_file",
             "list_dir",
             "search_files",
+            "search_chats",
             "write_file",
             "http_request",
             "screenshot",
@@ -101,6 +106,7 @@ mod tests {
             "read_file",
             "list_dir",
             "search_files",
+            "search_chats",
             "write_file",
             "http_request",
             "screenshot",

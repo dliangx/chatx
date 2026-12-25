@@ -17,6 +17,12 @@ path = "src/main.rs"
 chatx-agent = { path = "../../crates/agent" }
 chatx-core = { path = "../../crates/core" }
 screen = { path = "../../crates/screen" }
+# The assistant's cross-session memory (`search_chats` tool): the message
+# database lives behind the sqlite crate; the tool bridges its async queries
+# from the (sync) tool thread on a private current-thread runtime.
+sqlite = { path = "../../crates/sqlite" }
+tokio = { workspace = true }
+chrono = { workspace = true }
 
 sculta-lang = { path = "../../vendor/sculta/crates/sculta-lang" }
 sculta-core = { path = "../../vendor/sculta/crates/sculta-core" }
