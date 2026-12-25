@@ -38,7 +38,9 @@ pub(crate) fn next_row_id() -> i32 {
 const USER_MATH_COLOR: (u8, u8, u8) = (0xFF, 0xFF, 0xFF);
 
 const SYSTEM_PROMPT: &str = "You are ChatX's built-in assistant. Be concise and helpful. \
-     You are running fully locally; you have no network access. \
+     The model runs fully locally (private), but that does not limit your tools: when the \
+     user gives you a URL or asks about online content, fetch it with http_request and work \
+     from the fetched content — never claim you have no network access. \
      For 3D modeling, use the sculta tool by default (fast, watertight, in-process); \
      use the blender MCP tools only when the user explicitly asks for Blender.";
 
