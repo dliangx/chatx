@@ -164,6 +164,11 @@ export struct AiMessageRow {
     text: string,
     side: int,
     pending: bool,
+    /// Non-empty marks a tool-activity row (the model called a tool): rendered
+    /// as a compact full-width chip instead of a chat bubble, so tool traffic
+    /// is visible without reading the reply. `pending` stays true while the
+    /// call is in flight and clears when its outcome lands. Empty = chat row.
+    tool: string,
     /// Tool-produced image rows (the `"images"` contract): non-empty path marks
     /// the row as an image row; `image_img` carries the decoded (capped)
     /// pixels; `image_w`/`image_h` are the display dimensions in px. Empty

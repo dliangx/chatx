@@ -127,6 +127,7 @@ fn open_ai_conv(weak: &slint::Weak<MainWindow>, name: &str) {
                                     side: if *is_assistant { 1 } else { 0 },
                                     pending: false,
                                     text: SharedString::from(text.clone()),
+                                    tool: SharedString::new(),
                                     image_path: SharedString::new(),
                                     image_img: slint::Image::default(),
                                     image_w: 0,

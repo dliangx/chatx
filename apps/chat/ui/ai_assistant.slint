@@ -239,7 +239,7 @@ export component AiAssistantView inherits Rectangle {
                     read-only: true;
                     width: card.bubble-cap - 2 * root.bubble-pad;
                     text: row.text;
-                    font-size: 14px;
+                    font-size: row.tool != "" ? 12px : 14px;
                     wrap: word-wrap;
                     visible: false;
                     line-height-factor: 1.5;
@@ -326,11 +326,18 @@ export component AiAssistantView inherits Rectangle {
 
                 bubble := Rectangle {
                     visible: row.image_path == "";
-                    width: card.bubble-w;
+                    // Tool-activity rows span the full width (a compact chip,
+                    // not a conversation bubble); chat rows keep the measured
+                    // capped width.
+                    width: row.tool != "" ? parent.width - 32px : card.bubble-w;
                     height: parent.height;
-                    x: row.side == 0 ? parent.width - 16px - self.width : 16px;
+                    x: row.tool != "" || row.side != 0 ? 16px : parent.width - 16px - self.width;
                     border-radius: 14px;
-                    background: row.side == 0 ? Theme.brand : Theme.surface;
+                    border-width: row.tool != "" ? 1px : 0;
+                    border-color: Theme.border;
+                    background: row.tool != ""
+                        ? Theme.surface-2
+                        : row.side == 0 ? Theme.brand : Theme.surface;
                     in-out property <length> sel-x: 0px;
                     in-out property <length> sel-y: 0px;
 
@@ -394,8 +401,10 @@ export component AiAssistantView inherits Rectangle {
                         height: parent.height - 2 * root.bubble-pad;
                         text: row.text;
                         wrap: word-wrap;
-                        font-size: 14px;
-                        color: row.side == 0 ? Theme.fg-on-accent : Theme.fg;
+                        font-size: row.tool != "" ? 12px : 14px;
+                        color: row.tool != ""
+                            ? Theme.fg-muted
+                            : row.side == 0 ? Theme.fg-on-accent : Theme.fg;
                         horizontal-alignment: left;
                         vertical-alignment: top;
                         line-height-factor: 1.5;

@@ -131,6 +131,7 @@ fn materialize_row(d: RowDesc) -> AiMessageRow {
         side: d.side,
         pending: d.pending,
         text: d.text.into(),
+        tool: SharedString::new(),
         image_path: d.image_path.into(),
         image_img: img,
         image_w: w as i32,
@@ -213,6 +214,11 @@ struct RowDesc {
 enum UiEvent {
     /// A new conversation row.
     Row(RowDesc),
+    /// The model called a tool: shown as a compact activity row (name + args).
+    ToolCall { name: String, args: String },
+    /// A tool call resolved: its outcome (✓/✗ + preview) is appended to the
+    /// matching activity row in place.
+    ToolOutcome { name: String, ok: bool, preview: String },
     /// One assistant text chunk (append to last row).
     Text(String),
     /// Generation failed with `msg`.
@@ -728,10 +734,21 @@ fn run_turn(
             }
         },
         &mut |ev: chatx_agent::agent_loop::ToolEvent| match ev {
-            // Tool-call activity is no longer surfaced in the UI; only the
-            // deferred media buffering (below) matters.
-            chatx_agent::agent_loop::ToolEvent::Call { .. } => {}
-            chatx_agent::agent_loop::ToolEvent::Result { name, ok, images, .. } => {
+            // Tool activity is surfaced as first-class rows: one compact chip
+            // per call, its outcome appended in place when it resolves.
+            chatx_agent::agent_loop::ToolEvent::Call { name, args } => {
+                let _ = tx.send(UiEvent::ToolCall {
+                    name,
+                    args: clip_chars(&args, 240),
+                });
+            }
+            chatx_agent::agent_loop::ToolEvent::Result {
+                name,
+                ok,
+                preview,
+                images,
+                ..
+            } => {
                 // Tool images + scene renders are DEFERRED to turn end: they
                 // group below the assistant's reply (finalize) instead of
                 // scattering mid-conversation. Buffers are Mutex statics —
@@ -749,6 +766,8 @@ fn run_turn(
                             Some(bytes);
                     }
                 }
+                // Surface the outcome on the activity row (moves `name` last).
+                let _ = tx.send(UiEvent::ToolOutcome { name, ok, preview });
             }
         },
         &approval_bridge,
@@ -1024,6 +1043,10 @@ pub fn pump(weak: slint::Weak<MainWindow>) {
                         split_math_row_at(&a, &weak, n - 1, Some(USER_MATH_COLOR));
                     }
                 }
+                UiEvent::ToolCall { name, args } => push_tool_call_row(&a, &name, &args),
+                UiEvent::ToolOutcome { name, ok, preview } => {
+                    update_tool_row(&a, &name, ok, &preview)
+                }
                 UiEvent::Text(tok) => append_token(&a, tok),
                 UiEvent::UserText(partial) => set_user_row(&a, partial, false),
                 UiEvent::UserFinal(final_text) => set_user_row(&a, final_text, true),
@@ -1288,6 +1311,58 @@ fn push_row(a: &AiAssistantState, row: AiMessageRow) {
     let _ = a.get_messages().push_row(row);
 }
 
+/// One compact activity row per tool call (Llama Chat shows tool traffic as
+/// first-class rows; chatx keeps it minimal): name + clipped args while the
+/// call is in flight, outcome appended in place by [`update_tool_row`].
+/// Tool rows are UI-only — they are not part of the persisted conversation.
+fn push_tool_call_row(a: &AiAssistantState, name: &str, args: &str) {
+    use slint::Model as _;
+    let _ = a.get_messages().push_row(AiMessageRow {
+        side: 1,
+        pending: true,
+        text: format!("⚒ {name}  {args}").into(),
+        tool: SharedString::from(name),
+        image_path: SharedString::new(),
+        image_img: slint::Image::default(),
+        image_w: 0,
+        image_h: 0,
+        segs: no_segs(),
+        segs_img_h: 0,
+        row_id: next_row_id(),
+    });
+}
+
+/// Append a tool call's outcome (✓/✗ + preview) to its activity row, in place.
+/// Calls resolve in order (the agent loop runs them sequentially), so the LAST
+/// row carrying this tool name and still pending is the one awaiting this
+/// outcome. When no such row exists — the "(malformed)" pseudo-tool: protocol
+/// errors have no call row — show the outcome as its own row so it stays
+/// visible.
+fn update_tool_row(a: &AiAssistantState, name: &str, ok: bool, preview: &str) {
+    use slint::Model as _;
+    let n = a.get_messages().row_count();
+    for i in (0..n).rev() {
+        let mut row = a.get_messages().row_data(i).unwrap_or_default();
+        if row.tool.as_str() == name && row.pending {
+            let mark = if ok { "✓" } else { "✗" };
+            row.text = format!("{}\n{mark} {}", row.text, preview).into();
+            row.pending = false;
+            a.get_messages().set_row_data(i, row);
+            return;
+        }
+    }
+    push_tool_call_row(a, name, preview);
+}
+
+/// Clip a string to `max` chars (on a char boundary), marking truncation.
+fn clip_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(max).collect();
+    format!("{cut}…")
+}
+
 /// Append a streamed LLM token to the last (assistant) row, in place.
 fn append_token(a: &AiAssistantState, tok: String) {
     use slint::Model as _;
@@ -1295,18 +1370,20 @@ fn append_token(a: &AiAssistantState, tok: String) {
     if n == 0 {
         return;
     }
-    // Tool-image rows are not text rows: generated text after one starts a
-    // fresh row (appending would feed the image row's invisible text field).
-    let last_is_image = a
+    // Tool-image and tool-activity rows are not text rows: generated text
+    // after one starts a fresh row (appending would feed the image row's
+    // invisible text field, or corrupt a tool chip's text).
+    let last_is_non_text = a
         .get_messages()
         .row_data(n - 1)
-        .map(|r| !r.image_path.is_empty())
+        .map(|r| !r.image_path.is_empty() || !r.tool.is_empty())
         .unwrap_or(false);
-    if last_is_image {
+    if last_is_non_text {
         let _ = a.get_messages().push_row(AiMessageRow {
             side: 1,
             pending: true,
             text: SharedString::new(),
+            tool: SharedString::new(),
             image_path: SharedString::new(),
             image_img: slint::Image::default(),
             image_w: 0,
@@ -1339,6 +1416,7 @@ fn set_user_row(a: &AiAssistantState, text: String, final_text: bool) {
                     side: 0,
                     pending: true,
                     text: SharedString::new(),
+                    tool: SharedString::new(),
                     image_path: SharedString::new(),
                     image_img: slint::Image::default(),
                     image_w: 0,
@@ -1421,6 +1499,7 @@ fn flush_pending_media(a: &AiAssistantState) {
             side: 1,
             pending: false,
             text: SharedString::new(),
+            tool: SharedString::new(),
             image_path: SharedString::from("scene"),
             image_img: img,
             image_w: w as i32,
