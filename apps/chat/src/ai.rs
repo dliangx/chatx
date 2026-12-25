@@ -37,12 +37,22 @@ pub(crate) fn next_row_id() -> i32 {
 /// purple background, exactly like the bubble's text segments.
 const USER_MATH_COLOR: (u8, u8, u8) = (0xFF, 0xFF, 0xFF);
 
-const SYSTEM_PROMPT: &str = "You are ChatX's built-in assistant. Be concise and helpful. \
-     The model runs fully locally (private), but that does not limit your tools: when the \
-     user gives you a URL or asks about online content, fetch it with http_request and work \
-     from the fetched content — never claim you have no network access. \
-     For 3D modeling, use the sculta tool by default (fast, watertight, in-process); \
-     use the blender MCP tools only when the user explicitly asks for Blender.";
+/// Base persona — always true, whatever the tool set is.
+const SYSTEM_BASE: &str = "You are ChatX's built-in assistant. Be concise and helpful. \
+     The model runs fully locally (private); any ability to act beyond answering from \
+     knowledge comes from your tools — use them proactively, and never claim you lack \
+     a capability a tool provides.";
+
+/// Capability lines are asserted **only while the tool they name is registered
+/// and not denied** (the manifest hides denied tools — the prompt must not
+/// promise what the manifest withholds). This is the "capability-true" rule:
+/// no static claim the registry cannot back.
+const CAPABILITY_NETWORK: &str = " When the user gives you a URL or asks about online \
+     content, fetch it with http_request and work from the fetched content — never claim \
+     you have no network access.";
+const CAPABILITY_3D: &str = " For 3D modeling, use the sculta tool by default (fast, \
+     watertight, in-process); use the blender MCP tools only when the user explicitly \
+     asks for Blender.";
 
 /// The assistant's tool registry (D1/D2): the low-level capabilities live in
 /// `apps/cli`, the framework in `chatx-agent`. Built once on first use; the
@@ -67,16 +77,25 @@ fn tools() -> &'static chatx_agent::tools::ToolRegistry {
     })
 }
 
-/// The system prompt for the *main* conversation: base prompt + the tool
-/// manifest (empty when no tools are registered → byte-identical to the base,
+/// The system prompt for the *main* conversation: base persona + one line per
+/// capability the live registry actually backs + the tool manifest (empty when
+/// no tools are visible → the prompt promises nothing the model cannot do,
 /// which keeps the plain-chat / MockBackend path regression-free).
 fn system_prompt() -> String {
-    let m = tools().manifest();
-    if m.is_empty() {
-        SYSTEM_PROMPT.to_string()
-    } else {
-        format!("{SYSTEM_PROMPT}{m}")
+    format!("{}{}", capability_base(tools()), tools().manifest())
+}
+
+/// Base persona + the capability lines the registry can back. Pure (takes the
+/// registry) so tests can exercise every policy combination.
+fn capability_base(reg: &chatx_agent::tools::ToolRegistry) -> String {
+    let mut s = String::from(SYSTEM_BASE);
+    if reg.policy("http_request") != chatx_agent::tools::Policy::Deny {
+        s.push_str(CAPABILITY_NETWORK);
     }
+    if reg.policy("sculta") != chatx_agent::tools::Policy::Deny {
+        s.push_str(CAPABILITY_3D);
+    }
+    s
 }
 
 // ── sculta 3D scene preview + deferred tool images ─────────────────────────
@@ -526,7 +545,9 @@ fn actor_loop(cmd_rx: Receiver<Cmd>) {
                 question,
                 reply,
             } => {
-                let mut c = chatx_agent::Conversation::new(SYSTEM_PROMPT);
+                // One-shot @bot reply path: base persona only, no tool manifest
+                // (kept tool-free deliberately — it answers from knowledge).
+                let mut c = chatx_agent::Conversation::new(SYSTEM_BASE);
                 for (is_assistant, text) in context {
                     if is_assistant {
                         c.assistant(text);
@@ -1408,5 +1429,67 @@ fn flush_pending_media(a: &AiAssistantState) {
             segs_img_h: 0,
             row_id: next_row_id(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chatx_agent::tools::{Danger, Policy, Tool};
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+
+    /// A stand-in capability: named, ReadOnly (so the danger-class default is
+    /// Allow), and inert.
+    struct Stub(&'static str);
+
+    impl Tool for Stub {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        fn description(&self) -> &'static str {
+            "stub"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn danger(&self) -> Danger {
+            Danger::ReadOnly
+        }
+        fn execute(&self, _args: Value) -> Result<Value, String> {
+            Ok(json!({"ok": true}))
+        }
+    }
+
+    fn registry_with(names: &[&'static str]) -> chatx_agent::tools::ToolRegistry {
+        let mut reg = chatx_agent::tools::ToolRegistry::new();
+        for n in names {
+            reg.register(Arc::new(Stub(n)));
+        }
+        reg
+    }
+
+    /// The prompt may only claim a capability the registry actually backs:
+    /// a denied (or absent) tool must not leave its promise in the prompt.
+    #[test]
+    fn capability_lines_follow_the_registry() {
+        let empty = chatx_agent::tools::ToolRegistry::new();
+        let base = capability_base(&empty);
+        assert!(base.contains("ChatX's built-in assistant"));
+        assert!(!base.contains("http_request"), "no network promise without the tool");
+        assert!(!base.contains("sculta"), "no 3D promise without the tool");
+
+        let net = registry_with(&["http_request"]);
+        assert!(capability_base(&net).contains("http_request"));
+        net.set_policy("http_request", Policy::Deny);
+        assert!(
+            !capability_base(&net).contains("http_request"),
+            "a denied tool must not be promised"
+        );
+
+        let three_d = registry_with(&["sculta"]);
+        assert!(capability_base(&three_d).contains("sculta"));
+        three_d.set_policy("sculta", Policy::Deny);
+        assert!(!capability_base(&three_d).contains("sculta"));
     }
 }
