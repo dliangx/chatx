@@ -326,12 +326,12 @@ export component AiAssistantView inherits Rectangle {
 
                 bubble := Rectangle {
                     visible: row.image_path == "";
-                    // Tool-activity rows span the full width (a compact chip,
-                    // not a conversation bubble); chat rows keep the measured
-                    // capped width.
-                    width: row.tool != "" ? parent.width - 32px : card.bubble-w;
+                    // Tool-activity rows use the SAME width rules as chat
+                    // bubbles (content-sized, capped) — they differ only in
+                    // fill/border/type, not geometry.
+                    width: card.bubble-w;
                     height: parent.height;
-                    x: row.tool != "" || row.side != 0 ? 16px : parent.width - 16px - self.width;
+                    x: row.side == 0 ? parent.width - 16px - self.width : 16px;
                     border-radius: 14px;
                     border-width: row.tool != "" ? 1px : 0;
                     border-color: Theme.border;
