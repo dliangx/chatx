@@ -104,6 +104,14 @@ pub trait Llm {
         conversation: &Conversation,
         on_token: &mut dyn FnMut(String),
     ) -> Result<String>;
+
+    /// The context window (tokens) this backend can hold, if known. The app
+    /// derives its compaction threshold from it
+    /// ([`AgentConfig::compact_above_tokens`]); `None` (the default) means
+    /// unknown or not applicable — compaction stays off.
+    fn context_window(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// A process-local override of the active model, set at runtime (e.g. after a

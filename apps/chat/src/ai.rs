@@ -707,6 +707,14 @@ fn run_turn(
     // sentence 2 (true LLM↔TTS overlap). Tool-call protocol lines (fences and
     // the call JSON) are filtered out — they must never be spoken.
     let mut sentence_buf = String::new();
+    // Context compaction: once the conversation approaches the model's context
+    // window, the oldest turns are summarised into one `<<compaction>>` marker
+    // turn (3/4 of the window) — far more signal preserved than the backend's
+    // render-time turn dropping. Backends without a known window (mock) keep
+    // compaction off.
+    let mut agent_cfg = chatx_agent::AgentConfig::default();
+    agent_cfg.compact_above_tokens = backend.context_window().map(|w| w * 3 / 4);
+
     let result = chatx_agent::agent_loop(
         // `&mut **backend`: `agent_loop` takes `&mut dyn Llm`, but `backend` is
         // `&mut Box<dyn Llm>`. The unsize coercion `&mut Box<dyn Llm>` →
@@ -716,7 +724,7 @@ fn run_turn(
         &mut **backend,
         conv,
         tools(),
-        &chatx_agent::AgentConfig::default(),
+        &agent_cfg,
         &mut |tok: String| {
             // Stream each piece to the UI the moment it is decoded.
             if first_piece.is_none() {

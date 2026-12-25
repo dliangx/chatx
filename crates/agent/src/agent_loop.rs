@@ -21,6 +21,15 @@ pub struct AgentConfig {
     /// Per-tool-result truncation, in characters (the JSON value is serialised
     /// first, then truncated on a char boundary). Default 8000.
     pub max_result_chars: usize,
+    /// Context compaction (see [`maybe_compact`]): when the conversation's
+    /// estimated prompt exceeds this many tokens, the oldest turns are
+    /// summarised by the model into one `<<compaction>>` marker turn. `None`
+    /// (the default) disables compaction — the backend's render-time eviction
+    /// then stays the only overflow guard.
+    pub compact_above_tokens: Option<usize>,
+    /// Recent messages kept verbatim when compaction fires. Default 6 (≈3
+    /// exchanges) — enough immediate context for the model to continue.
+    pub compact_keep: usize,
 }
 
 impl Default for AgentConfig {
@@ -28,8 +37,68 @@ impl Default for AgentConfig {
         Self {
             max_steps: 8,
             max_result_chars: 8_000,
+            compact_above_tokens: None,
+            compact_keep: 6,
         }
     }
+}
+
+/// The system prompt for the summarisation pass (see [`maybe_compact`]).
+const COMPACTION_SYSTEM: &str = "You compact a conversation so an AI assistant \
+     can continue with less context. Summarize the conversation below: preserve \
+     the user's goals and requests, decisions made, facts established (names, \
+     paths, numbers, preferences), work completed, and open questions. Drop \
+     pleasantries and repetition. Be faithful — never invent. Output only the \
+     summary, in the language the conversation used, as plain text (no \
+     preamble, no quotes, no markdown headings).";
+
+/// Context compaction: when the conversation's estimated prompt exceeds
+/// `cfg.compact_above_tokens`, the model summarises its oldest turns into one
+/// `<<compaction>>` marker turn (keeping the `cfg.compact_keep` most recent
+/// messages verbatim) — far more signal preserved than dropping turns, and it
+/// composes (an aged summary is re-summarised on a later pass).
+///
+/// Failure is non-fatal: a summarisation error is logged and the conversation
+/// is left untouched (the backend's render-time eviction remains the overflow
+/// guard). The summarisation pass runs the same backend as the turn itself, so
+/// it costs one extra generation the first time compaction fires.
+pub fn maybe_compact(backend: &mut dyn Llm, conv: &mut Conversation, cfg: &AgentConfig) {
+    let Some(above) = cfg.compact_above_tokens else {
+        return; // compaction disabled
+    };
+    if conv.estimate_tokens() <= above {
+        return;
+    }
+    let history = conv.history();
+    let keep = cfg.compact_keep.min(history.len());
+    if history.len() - keep == 0 {
+        return; // nothing old enough to summarise
+    }
+    // The summarisation conversation: the old turns verbatim (roles kept),
+    // rendered in the conversation's own stable format by `generate`.
+    let mut summary_conv = Conversation::new(COMPACTION_SYSTEM);
+    for m in &history[..history.len() - keep] {
+        summary_conv.push(m.clone());
+    }
+    let mut collected = String::new();
+    match backend.generate(&summary_conv, &mut |tok| collected.push_str(&tok)) {
+        Ok(full) => collected = full,
+        Err(e) => {
+            tracing::warn!("[agent] compaction failed ({e}) — leaving history intact");
+            return;
+        }
+    }
+    let summary = collected.trim();
+    if summary.is_empty() {
+        tracing::warn!("[agent] compaction produced an empty summary — leaving history intact");
+        return;
+    }
+    tracing::info!(
+        "[agent] compacted {} old message(s) into {} chars",
+        history.len() - keep,
+        summary.chars().count()
+    );
+    conv.compact(summary, keep);
 }
 
 /// Tool activity, surfaced to the UI so the user can see what the assistant is
@@ -74,6 +143,9 @@ pub fn agent_loop(
     mut on_event: impl FnMut(ToolEvent),
     approve: &dyn Fn(&str, &Value) -> Decision,
 ) -> Result<String> {
+    // Context compaction (opt-in via cfg): summarise the oldest turns into
+    // one marker turn before the first generation of this user turn.
+    maybe_compact(backend, conv, cfg);
     let mut final_text = String::new();
     let mut steps = 0usize;
     loop {
@@ -636,6 +708,75 @@ mod tests {
         let hist = conv.history();
         let result_turn = hist.iter().find(|m| m.text.starts_with("<<tool_result>>")).unwrap();
         assert!(result_turn.text.contains("denied by policy"));
+    }
+
+    #[test]
+    fn compaction_summarises_the_oldest_turns() {
+        let _guard = lock();
+        let mut b = ScriptedBackend::new(vec![
+            // The compaction pass (the first generate call of the turn).
+            "The user asked about medical models; the assistant fetched a webpage.",
+            // The main turn's reply (no tool calls → final).
+            "continued answer",
+        ]);
+        let mut conv = Conversation::new("sys");
+        conv.user("old question 1");
+        conv.assistant("old answer 1");
+        conv.user("old question 2");
+        conv.assistant("old answer 2");
+        conv.user("new question");
+        let cfg = AgentConfig {
+            compact_above_tokens: Some(8), // tiny → compaction fires
+            compact_keep: 2,
+            ..Default::default()
+        };
+        let out = agent_loop(
+            &mut b,
+            &mut conv,
+            &ToolRegistry::new(),
+            &cfg,
+            &mut no_tokens,
+            &mut no_events,
+            &deny,
+        )
+        .unwrap();
+        assert_eq!(out, "continued answer");
+        // One compaction generate + one main generate.
+        assert_eq!(b.call_count(), 2);
+        let hist = conv.history();
+        assert_eq!(
+            hist[0].text,
+            "<<compaction>>The user asked about medical models; the assistant fetched a webpage."
+        );
+        // The kept recent messages survive verbatim, in order.
+        assert_eq!(hist[1].text, "old answer 2");
+        assert_eq!(hist[2].text, "new question");
+        assert_eq!(hist[3].text, "continued answer");
+        assert_eq!(hist.len(), 4);
+    }
+
+    #[test]
+    fn compaction_disabled_is_byte_identical() {
+        let _guard = lock();
+        let mut b = ScriptedBackend::new(vec!["plain reply"]);
+        let mut conv = Conversation::new("sys");
+        conv.user("old question 1");
+        conv.assistant("old answer 1");
+        conv.user("new question");
+        let out = agent_loop(
+            &mut b,
+            &mut conv,
+            &ToolRegistry::new(),
+            &AgentConfig::default(),
+            &mut no_tokens,
+            &mut no_events,
+            &deny,
+        )
+        .unwrap();
+        assert_eq!(out, "plain reply");
+        // Exactly one generate, history untouched (no marker turn).
+        assert_eq!(b.call_count(), 1);
+        assert!(!conv.history().iter().any(|m| m.text.starts_with("<<compaction>>")));
     }
 
     #[test]

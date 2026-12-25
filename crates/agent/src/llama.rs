@@ -1116,6 +1116,10 @@ impl Llm for LlamaBackend {
     ) -> Result<String> {
         self.complete(conversation, on_token)
     }
+
+    fn context_window(&self) -> Option<usize> {
+        Some(self.n_ctx as usize)
+    }
 }
 
 // ── [gpu] config: device selection ───────────────────────────────────────────

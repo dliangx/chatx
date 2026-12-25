@@ -122,6 +122,25 @@ impl Conversation {
         (self.render().len() + CHARS_PER_TOKEN - 1) / CHARS_PER_TOKEN
     }
 
+    /// Context compaction: replace the oldest turns with a single summary turn,
+    /// keeping the `keep` most recent messages verbatim. The summary rides as a
+    /// user-role marker turn (`<<compaction>>…`, same precedent as the
+    /// `<<tool_result>>` turns) so the persisted format stays stable. No-op
+    /// when there is nothing old to summarize. A previous summary turn that has
+    /// aged into the dropped region is simply re-summarized (summary of
+    /// summary) — compaction composes.
+    pub fn compact(&mut self, summary: &str, keep: usize) {
+        let n = self.history.len();
+        let keep = keep.min(n);
+        if n - keep == 0 {
+            return; // nothing old enough to summarize
+        }
+        let recent: Vec<Message> = self.history[n - keep..].to_vec();
+        self.history.clear();
+        self.history.push(Message::user(format!("<<compaction>>{summary}")));
+        self.history.extend(recent);
+    }
+
     /// Render the full prompt (system + history) in a stable chat format.
     ///
     /// The format is deliberately simple and model-agnostic:
@@ -195,5 +214,37 @@ mod tests {
         c.user("a").user("b");
         c.trim_to_budget(0);
         assert_eq!(c.history().len(), 2);
+    }
+
+    #[test]
+    fn compact_replaces_old_turns_with_a_summary() {
+        let mut c = Conversation::new("s");
+        for i in 0..6 {
+            c.user(format!("user {i}"));
+            c.assistant(format!("assistant {i}"));
+        }
+        assert_eq!(c.history().len(), 12);
+
+        c.compact("the summary", 4);
+        let hist = c.history();
+        assert_eq!(hist.len(), 5); // summary + the 4 kept recent messages
+        assert_eq!(hist[0].text, "<<compaction>>the summary");
+        assert_eq!(hist[0].role, Role::User);
+        // The kept recent turns survive verbatim, in order.
+        assert_eq!(hist[1].text, "user 4");
+        assert_eq!(hist[4].text, "assistant 5");
+
+        // keep >= len is a no-op (nothing old to summarize).
+        c.compact("x", 100);
+        assert_eq!(c.history().len(), 5);
+        // Compaction composes: the summary itself ages into the dropped
+        // region on a later pass and is re-summarized.
+        for i in 0..6 {
+            c.user(format!("later {i}"));
+        }
+        c.compact("summary of summary", 2);
+        let hist = c.history();
+        assert_eq!(hist[0].text, "<<compaction>>summary of summary");
+        assert_eq!(hist.len(), 3);
     }
 }
