@@ -16,7 +16,7 @@ A cross-platform P2P chat application written in Rust. Private messaging, group 
 - **Media in chat** — images, voice messages (record and play), camera photos
 - **Moments / Discover** — a post feed with photos, likes, comments and recommendations
 - **Accounts & devices** — a local sealed keystore, device approval, multi-profile and autologin
- - **AI assistant** — local, on-device LLM copilot (no network) via `llama.cpp`/GGUF: a built-in assistant page with **persistent conversation history**, an in-chat **`@bot`** question that answers from the conversation's context and posts the reply, and a **model download manager** (resumable, pulls from the Ollama registry) — details in [`apps/bot/README.md`](apps/bot/README.md)
+- **AI assistant** — local, on-device LLM copilot via `llama.cpp`/GGUF: a built-in assistant page with **persistent conversation history**, an in-chat **`@bot`** question that answers from the conversation's context and posts the reply, a **model download manager** (resumable, pulls from the Ollama registry), and a permissioned **tool set** (files, web fetch, screen, desktop, shell, 3D, MCP) with **grammar-constrained tool calls** — full details in [AI assistant (on-device)](#ai-assistant-on-device); the terminal variant in [`apps/bot/README.md`](apps/bot/README.md)
  - **Voice conversation** — fully on-device voice I/O for the AI assistant (no network): tap the mic to talk, and each utterance is segmented by **Silero VAD**, transcribed by **Qwen3-ASR** (llama.cpp/GGUF — Metal on Apple Silicon, Vulkan on Linux/Windows, CPU on Android), answered by the local LLM, and spoken back by **matcha** (sherpa-onnx) — with the STT/TTS/VAD models downloaded on demand and mock fallbacks when none are loaded
 - **UI** — Slint, light/dark themes, and i18n (English, 中文, 日本語, Español, Français, Русский…)
 - **Storage** — local SQLite database; log file under the user's home directory
@@ -134,6 +134,18 @@ Calls are **1:1 P2P WebRTC** — the media path is DTLS-SRTP over UDP, negotiate
 For most network pairs, NAT hole-punching (STUN-learned public addresses) is enough. The exception is the **symmetric NAT ↔ symmetric NAT** case (common on mobile CGNAT and corporate egress), where the media has no channel. An optional **TURN relay** (coturn) fixes those pairs and is entirely opt-in — with no TURN configured, behavior is the hole-punch-only path above.
 
 **Deploying TURN**: coturn config, systemd, firewall, security trade-offs, and verification all live in [`signaling/README.md`](signaling/README.md) — section **3.5 Enabling TURN (coturn)**. In short: install coturn, point the signaling server at it with `CHATX_TURN_ADDR` + `CHATX_TURN_SECRET`, and the client picks it up automatically on login (`GET /v1/turn`) with no further client configuration.
+
+## AI assistant (on-device)
+
+The assistant runs a local LLM entirely on-device (`llama.cpp`/GGUF — Metal on Apple Silicon, Vulkan on Linux/Windows, CPU elsewhere), with a resumable model download manager and instant model switching. Inference never leaves the machine; the only ways it can reach the network or your files are the tools below — each behind an explicit permission.
+
+- **Tools** — the built-in set: `read_file` / `list_dir` / `search_files` / `write_file` (path-sandboxed to your home), `http_request` (fetch URLs and translate web pages), `search_chats` (search the assistant's own persisted conversations — cross-session memory), `screenshot` (the model *sees* the screen), `computer` (mouse/keyboard automation, desktop, opt-in), `shell` (opt-in), `sculta` (in-process 3D modeling), plus any **MCP server** declared in `tool-policies.toml`. The same registry powers the headless terminal assistant.
+- **Reliable tool calls on small models** — a lazy GBNF grammar (llama.cpp sampler) constrains tool-call JSON at decode time: once the model starts a call block, malformed JSON is impossible. The prompt-based parser stays as a safety net, and tool errors are fed back so the model can self-correct.
+- **Permissions & audit** — per-tool allow/ask/deny policies (persisted; "ask" pops a GUI approval dialog or a terminal y/n/a/d prompt); every resolved call lands in a mandatory audit log. The system prompt only claims capabilities the live tool set actually provides — deny a tool and its promise disappears from the prompt.
+- **Visible, streamable activity** — each call is a first-class chat row: name + args while it runs, live output for long commands, ✓/✗ + preview when it resolves. Long shell commands detach (`background: true`) into a task registry and are collected later with the `background_task` tool — the conversation never wedges.
+- **Memory that survives** — assistant conversations persist in SQLite and the model can search them itself (`search_chats`). When a conversation approaches the context window, the oldest turns are **compacted**: the model summarises them into a single marker turn, keeping the most recent exchanges verbatim — far more signal than dropping turns.
+- **Multimodal & voice** — image attachments are understood by vision models (Gemma-3 mmproj); the tap-to-talk voice loop (Silero VAD → Qwen3-ASR → LLM → neural TTS) starts speaking each reply sentence as it completes; math in replies is typeset via Typst.
+- **@bot in chat** — ask the assistant from a 1:1 or group conversation; it answers from the context and posts the reply.
 
 ### Roadmap — WASM as an X extension (planned)
 
