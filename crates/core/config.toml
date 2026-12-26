@@ -66,9 +66,10 @@ split_mode = "none"
 #     models fail to load with "no chat template")
 #   * an architecture llama.cpp supports (Qwen, Llama, Mistral, Gemma, …)
 #
-# Two families are offered as alternatives to pick between:
+# Three families are offered as alternatives to pick between:
 #   * **Qwen3** (Alibaba) — `Q4_K_M` / `Q8_0` quantized GGUF.
 #   * **Gemma 3** (Google) — `Q4_K_M` GGUF.
+#   * **Qwen4-35B-A3B** (Alibaba, MoE) — big-capacity entry; see its note below.
 #
 # Models are downloaded from the **Ollama registry** (`registry.ollama.ai`),
 # not Hugging Face: Ollama's CDN is faster (Cloudflare-fronted) and the blob
@@ -94,6 +95,18 @@ split_mode = "none"
 [models.desktop."Gemma-3-4B"]
 url = "https://registry.ollama.ai/v2/library/gemma3/blobs/sha256:f06e91e18fc74295d0c781bf91622508c75655e2c18ed869d52447ffe1e667e1"
 mmproj_url = "https://registry.ollama.ai/v2/library/gemma3/blobs/sha256:7a50f9607a47389c028f2598c1f2d3e23b61913b4ce3c4a9eaaca62de1b9e098"
+
+# Qwen4-35B-A3B (MoE) — Q4_K_M-class layer from the Ollama registry (~36 GB).
+# NOTE: despite the name, the model's total weight count is 56.8B params; "A3B"
+# means only ~3B are ACTIVE per token, so generation speed is Qwen3-4B-class —
+# but capacity must hold all 56.8B: it needs a ~48 GB+ RAM+VRAM pool (e.g. a
+# 3×V100 box with split_mode="layer", or 48-64 GB of RAM). A 32 GB machine
+# cannot run it (no smaller Qwen4 size exists). The mmproj layer (0.9 GB)
+# enables image input when llama.cpp's mtmd supports qwen4exp vision; if not,
+# the backend logs a warning and falls back to text-only (no failure).
+[models.desktop."Qwen4-35B-A3B"]
+url = "https://registry.ollama.ai/v2/library/qwen4/blobs/sha256:daea797ee6a0390bb39e5326cc8655400d2adaff038a9ef663991723546af1f5"
+mmproj_url = "https://registry.ollama.ai/v2/library/qwen4/blobs/sha256:fa3362663e3f003bf4b5af85b263beab3f9ca2deb1375b4237445cba3e159b2e"
 
 [models.ios]
 "Qwen3-0.6B" = "https://registry.ollama.ai/v2/library/qwen3/blobs/sha256:7f4030143c1c477224c5434f8272c662a8b042079a0a584f0a27a1684fe2e1fa"
