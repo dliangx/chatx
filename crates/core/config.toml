@@ -66,10 +66,11 @@ split_mode = "none"
 #     models fail to load with "no chat template")
 #   * an architecture llama.cpp supports (Qwen, Llama, Mistral, Gemma, …)
 #
-# Three families are offered as alternatives to pick between:
+# Families offered as alternatives to pick between:
 #   * **Qwen3** (Alibaba) — `Q4_K_M` / `Q8_0` quantized GGUF.
 #   * **Gemma 3** (Google) — `Q4_K_M` GGUF.
 #   * **Qwen4-35B-A3B** (Alibaba, MoE) — big-capacity entry; see its note below.
+#   * **MedGemma-2-26B-A4B** (Google, medical MoE) — see its note below.
 #
 # Models are downloaded from the **Ollama registry** (`registry.ollama.ai`),
 # not Hugging Face: Ollama's CDN is faster (Cloudflare-fronted) and the blob
@@ -107,6 +108,17 @@ mmproj_url = "https://registry.ollama.ai/v2/library/gemma3/blobs/sha256:7a50f960
 [models.desktop."Qwen4-35B-A3B"]
 url = "https://registry.ollama.ai/v2/library/qwen4/blobs/sha256:daea797ee6a0390bb39e5326cc8655400d2adaff038a9ef663991723546af1f5"
 mmproj_url = "https://registry.ollama.ai/v2/library/qwen4/blobs/sha256:fa3362663e3f003bf4b5af85b263beab3f9ca2deb1375b4237445cba3e159b2e"
+
+# MedGemma-2-26B-A4B (Google's medical Gemma; MoE — 26B total params, ~4B
+# active per token, so 4B-class speed) — Q4_K_M weights (~16.4 GB) + vision
+# projector (~0.8 GB → image input, e.g. medical images) via hf-mirror.
+# Capacity: Q4 needs a ~20 GB+ RAM+VRAM pool — it FITS a 32 GB machine
+# (unlike Qwen4-35B above); bigger machines can take the Q6_K/Q8_0 files
+# from the same repo. Medical Q&A: select it in the model manager; the tool
+# manifest, grammar-constrained tool calls and voice loop are model-agnostic.
+[models.desktop."MedGemma-2-26B"]
+url = "https://hf-mirror.com/ggml-org/medgemma-2-26B-A4B-it-GGUF/resolve/main/medgemma-2-26B-A4B-it-Q4_K_M.gguf"
+mmproj_url = "https://hf-mirror.com/ggml-org/medgemma-2-26B-A4B-it-GGUF/resolve/main/mmproj-medgemma-2-26B-A4B-it-Q8_0.gguf"
 
 [models.ios]
 "Qwen3-0.6B" = "https://registry.ollama.ai/v2/library/qwen3/blobs/sha256:7f4030143c1c477224c5434f8272c662a8b042079a0a584f0a27a1684fe2e1fa"
