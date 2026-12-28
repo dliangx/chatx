@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+
 members = [
     "apps/cli",
     "apps/chat",
@@ -11,6 +12,11 @@ members = [
     "apps/bot",
     "apps/nat-probe",
 ]
+# The vendored llama.cpp bindings are patched in below ([patch.crates-io]) but
+# are NOT workspace members. Excluding them lets cargo commands run inside those
+# directories as standalone packages (they carry their own Cargo.lock); excluded
+# packages can still serve as path/patch dependencies of the workspace.
+exclude = ["vendor/llama-cpp-2", "vendor/llama-cpp-sys-2"]
 
 # Use the vendored llama.cpp source + bindings (latest upstream) for BOTH the
 # agent's LLM backend (chatx-agent) and the STT backend (chatx-voice). One
