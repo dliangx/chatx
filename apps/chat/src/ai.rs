@@ -51,9 +51,8 @@ const CAPABILITY_NETWORK: &str = " When the user gives you a URL or asks about o
      content, fetch it with http_request and work from the fetched content — never claim \
      you have no network access.";
 const CAPABILITY_3D: &str = " For 3D modeling, Blender is the default engine: use the \
-     blender MCP tools (execute_blender_code & friends); for complex scenes the \
-     reliable path is headless scripting via the shell tool \
-     (`blender --background --python scene.py`).";
+     blender MCP tools (execute_blender_code & friends) — they run Python code \
+     directly inside Blender.";
 
 /// The assistant's tool registry (D1/D2): the low-level capabilities live in
 /// `apps/cli`, the framework in `chatx-agent`. Built once on first use; the

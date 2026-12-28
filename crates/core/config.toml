@@ -89,13 +89,22 @@ split_mode = "none"
 # next to the weights and the LLM backend enables image input automatically.
 # Text-only models keep the plain string form (`"Name" = "<url>"`).
 
+# Per-model sampling (plan risk #9 → per-model metadata): `temp` / `seed`
+# keys on a table-form entry override the defaults (temp 0.8 / seed 1234)
+# for that model. Tool-call workloads degenerate at high temperature
+# (repetition loops / corrupted JSON envelopes) — the catalog ships
+# temp = 0.2 for the desktop assistant models.
 [models.desktop]
 "Qwen3-4B" = "https://hf-mirror.com/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
-"Qwen3-8B" = "https://registry.ollama.ai/v2/library/qwen3/blobs/sha256:a3de86cd1c132c822487ededd47a324c50491393e6565cd14bafa40d0b8e686f"
+
+[models.desktop."Qwen3-8B"]
+url = "https://registry.ollama.ai/v2/library/qwen3/blobs/sha256:a3de86cd1c132c822487ededd47a324c50491393e6565cd14bafa40d0b8e686f"
+temp = 0.2
 
 [models.desktop."Gemma-3-4B"]
 url = "https://registry.ollama.ai/v2/library/gemma3/blobs/sha256:f06e91e18fc74295d0c781bf91622508c75655e2c18ed869d52447ffe1e667e1"
 mmproj_url = "https://registry.ollama.ai/v2/library/gemma3/blobs/sha256:7a50f9607a47389c028f2598c1f2d3e23b61913b4ce3c4a9eaaca62de1b9e098"
+temp = 0.2
 
 # Qwen4-35B-A3B (MoE) — Q4_K_M-class layer from the Ollama registry (~36 GB).
 # NOTE: despite the name, the model's total weight count is 56.8B params; "A3B"
@@ -108,6 +117,7 @@ mmproj_url = "https://registry.ollama.ai/v2/library/gemma3/blobs/sha256:7a50f960
 [models.desktop."Qwen4-35B-A3B"]
 url = "https://registry.ollama.ai/v2/library/qwen4/blobs/sha256:daea797ee6a0390bb39e5326cc8655400d2adaff038a9ef663991723546af1f5"
 mmproj_url = "https://registry.ollama.ai/v2/library/qwen4/blobs/sha256:fa3362663e3f003bf4b5af85b263beab3f9ca2deb1375b4237445cba3e159b2e"
+temp = 0.2
 
 # MedGemma-2-26B-A4B (Google's medical Gemma; MoE — 26B total params, ~4B
 # active per token, so 4B-class speed) — Q4_K_M weights (~16.4 GB) + vision
@@ -119,6 +129,7 @@ mmproj_url = "https://registry.ollama.ai/v2/library/qwen4/blobs/sha256:fa3362663
 [models.desktop."MedGemma-2-26B"]
 url = "https://hf-mirror.com/ggml-org/medgemma-2-26B-A4B-it-GGUF/resolve/main/medgemma-2-26B-A4B-it-Q4_K_M.gguf"
 mmproj_url = "https://hf-mirror.com/ggml-org/medgemma-2-26B-A4B-it-GGUF/resolve/main/mmproj-medgemma-2-26B-A4B-it-Q8_0.gguf"
+temp = 0.2
 
 [models.ios]
 "Qwen3-0.6B" = "https://registry.ollama.ai/v2/library/qwen3/blobs/sha256:7f4030143c1c477224c5434f8272c662a8b042079a0a584f0a27a1684fe2e1fa"

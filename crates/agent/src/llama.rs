@@ -23,8 +23,8 @@ use std::num::NonZeroU32;
 use std::path::Path;
 
 use chatx_core::config::{
-    gpu_device, gpu_split_mode, kv_budget_mb, max_output_tokens, GpuDeviceRef, GpuDeviceSpec,
-    GpuSplitMode,
+    gpu_device, gpu_split_mode, kv_budget_mb, max_output_tokens, model_sampling, GpuDeviceRef,
+    GpuDeviceSpec, GpuSplitMode, SamplingSpec,
 };
 use crate::conversation::{Conversation, ImageRef};
 use crate::{Error, Llm, Result};
@@ -82,9 +82,58 @@ obj    ::= "{" ( member ( "," member )* )? "}"
 member ::= string ":" val
 val    ::= obj | arr | string | number | "true" | "false" | "null"
 arr    ::= "[" ( val ( "," val )* )? "]"
-string ::= "\"" ( [^"\\] | "\\" ( ["\\/bfnrt"] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] ) )* "\""
+string ::= "\"" ( [^"\\\x00-\x1F] | "\\" ( ["\\/bfnrt"] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] ) )* "\""
 number ::= "-"? ( "0" | [1-9] [0-9]* ) ( "." [0-9]+ )? ( [eE] [-+]? [0-9]+ )?
 "#;
+
+/// Schema-level tool-call grammar template (Track A upgrade): identical in
+/// shape to [`TOOL_CALL_GRAMMAR`] except the call object's `"name"` value is
+/// constrained to the registered tool names — a malformed name (null, missing
+/// `blender.`-style prefix, garbage) is impossible at decode time once the
+/// fence trigger fires. `__TOOL_NAMES__` is replaced with the quoted
+/// alternation by [`tool_call_grammar`]; falls back to the generic grammar
+/// when no tool names are known.
+///
+/// NOTE: llama.cpp's GBNF parser only allows `[a-zA-Z0-9-]` in rule names
+/// (no underscores!) — `parse_name`/`is_word_char` in the vendored
+/// llama-grammar.cpp. Rule names here are camelCase for that reason.
+const TOOL_CALL_GRAMMAR_TEMPLATE: &str = r#"
+root        ::= "```tool" [ \t\n]* call [ \t\n]* "```"
+call        ::= "{" [ \t\n]* nameMember [ \t\n]* ( [ \t\n]* "," [ \t\n]* member )* [ \t\n]* "}"
+nameMember  ::= "\"name\"" [ \t\n]* ":" [ \t\n]* toolName
+toolName    ::= "\"" ( __TOOL_NAMES__ ) "\""
+member      ::= string ":" val
+val         ::= obj | arr | string | number | "true" | "false" | "null"
+obj         ::= "{" ( member ( "," member )* )? "}"
+arr         ::= "[" ( val ( "," val )* )? "]"
+string      ::= "\"" ( [^"\\\x00-\x1F] | "\\" ( ["\\/bfnrt"] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] ) )* "\""
+number      ::= "-"? ( "0" | [1-9] [0-9]* ) ( "." [0-9]+ )? ( [eE] [-+]? [0-9]+ )?
+"#;
+
+/// Names that can ride inside a GBNF string literal unescaped: ASCII
+/// alphanumerics plus `_.-:` (MCP server names come from user config).
+fn is_schema_safe_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | ':'))
+}
+
+/// The grammar the tool-call sampler constrains with: schema-level when any
+/// tool name is registered, generic [`TOOL_CALL_GRAMMAR`] otherwise.
+fn tool_call_grammar() -> String {
+    let safe: Vec<String> = crate::tools::active_tool_names()
+        .into_iter()
+        .filter(|n| is_schema_safe_name(n))
+        .collect();
+    if safe.is_empty() {
+        return TOOL_CALL_GRAMMAR.to_string();
+    }
+    let alternation: Vec<String> = safe
+        .iter()
+        .map(|n| format!("\"{}\"", n))
+        .collect();
+    TOOL_CALL_GRAMMAR_TEMPLATE.replace("__TOOL_NAMES__", &alternation.join(" | "))
+}
 
 /// Minimal FNV-1a 64-bit hasher, used for the conversation content signature
 /// (`content_sig`). Not cryptographic — it only needs to change whenever the
@@ -206,6 +255,10 @@ pub struct LlamaBackend {
     n_ctx: u32,
     /// Hard cap on generated tokens per turn (guard against runaway output).
     max_tokens: u32,
+    /// Per-model sampling (temp/seed) — resolved from the catalog by model
+    /// name at load time (plan risk #9 → per-model metadata); defaults to
+    /// [`SamplingSpec::default`] when the entry carries no keys.
+    sampling: SamplingSpec,
 }
 
 impl LlamaBackend {
@@ -259,6 +312,15 @@ impl LlamaBackend {
         // is moved into `Self`).
         let mmproj = Self::load_mmproj(&model, path.as_ref());
 
+        // Per-model sampling: catalog `temp`/`seed` keys matched by file stem
+        // (= catalog name for downloaded models); defaults otherwise.
+        let sampling = path
+            .as_ref()
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(model_sampling)
+            .unwrap_or_default();
+
         Ok(Self {
             text_ctx: None,
             _runtime: backend,
@@ -270,6 +332,7 @@ impl LlamaBackend {
             n_ctx,
             max_tokens,
             mmproj,
+            sampling,
         })
     }
 
@@ -573,9 +636,10 @@ impl LlamaBackend {
     /// trigger fires) ahead of the usual temp/dist pair. Falls back to the
     /// unconstrained chain when the grammar cannot be built.
     fn tool_call_sampler(&self) -> LlamaSampler {
+        let grammar = tool_call_grammar();
         match LlamaSampler::grammar_lazy_patterns(
             &self.model,
-            TOOL_CALL_GRAMMAR,
+            &grammar,
             "root",
             &[crate::tools::TOOL_CALL_FENCE.to_string()],
             &[],
@@ -584,13 +648,13 @@ impl LlamaBackend {
                 tracing::debug!("[llama] tool-call grammar active");
                 LlamaSampler::chain_simple([
                     grammar,
-                    LlamaSampler::temp(0.8f32),
-                    LlamaSampler::dist(1234),
+                    LlamaSampler::temp(self.sampling.temp),
+                    LlamaSampler::dist(self.sampling.seed),
                 ])
             }
             Err(e) => {
                 tracing::warn!("[llama] tool-call grammar unavailable ({e}) — unconstrained");
-                LlamaSampler::chain_simple([LlamaSampler::temp(0.8f32), LlamaSampler::dist(1234)])
+                LlamaSampler::chain_simple([LlamaSampler::temp(self.sampling.temp), LlamaSampler::dist(self.sampling.seed)])
             }
         }
     }
@@ -632,7 +696,7 @@ impl LlamaBackend {
         let mut sampler = if conversation.system().contains(crate::tools::TOOL_CALL_FENCE) {
             self.tool_call_sampler()
         } else {
-            LlamaSampler::chain_simple([LlamaSampler::temp(0.8f32), LlamaSampler::dist(1234)])
+            LlamaSampler::chain_simple([LlamaSampler::temp(self.sampling.temp), LlamaSampler::dist(self.sampling.seed)])
         };
 
         // ── fast path: token-level stable history ─────────────────────────
@@ -1269,6 +1333,37 @@ mod tests {
         // production must accept exactly that text — if the two ever drift,
         // every triggered call is forced into a grammar dead end.
         assert!(TOOL_CALL_GRAMMAR.contains(crate::tools::TOOL_CALL_FENCE));
+    }
+
+    #[test]
+    fn schema_grammar_constrains_registered_names() {
+        // Populate the process-global name list through a real registry, then
+        // check the built grammar constrains "name" to it (Track A: a
+        // malformed name is impossible at decode time).
+        struct Named(&'static str);
+        impl Tool for Named {
+            fn name(&self) -> &'static str {
+                self.0
+            }
+            fn description(&self) -> &'static str {
+                "stub"
+            }
+            fn parameters(&self) -> Value {
+                json!({"type": "object"})
+            }
+            fn danger(&self) -> Danger {
+                Danger::ReadOnly
+            }
+            fn execute(&self, _args: Value) -> std::result::Result<Value, String> {
+                Ok(Value::Null)
+            }
+        }
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(Named("schema_probe_tool")));
+        let g = tool_call_grammar();
+        assert!(g.contains(crate::tools::TOOL_CALL_FENCE), "fence trigger");
+        assert!(g.contains("\"schema_probe_tool\""), "name alternation");
+        assert!(g.contains("nameMember"), "name production");
     }
 
     /// A mock of the assistant's network tool — the call target for the

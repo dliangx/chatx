@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use toml::Value;
 
 /// A single AI-assistant model in the built-in download catalog.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModelEntry {
     pub name: String,
     pub url: String,
@@ -23,6 +23,34 @@ pub struct ModelEntry {
     /// (`<name>.mmproj.gguf`); the LLM backend picks it up automatically.
     /// `None` = text-only model.
     pub mmproj_url: Option<String>,
+    /// Per-model sampling temperature (plan risk #9 → per-model metadata):
+    /// `[models.<platform>."Name"] temp = 0.2`. `None` = [`DEFAULT_SAMPLING_TEMP`].
+    pub temp: Option<f32>,
+    /// Per-model sampling seed; `None` = [`DEFAULT_SAMPLING_SEED`].
+    pub seed: Option<u32>,
+}
+
+/// Sampling defaults for on-device generation. The historical hard-coded pair
+/// (temp 0.8 / seed 1234) lives on as [`SamplingSpec::default`]; per-model
+/// overrides are catalog keys (`temp` / `seed` on a model entry).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SamplingSpec {
+    pub temp: f32,
+    pub seed: u32,
+}
+
+/// Legacy hard-coded defaults — the fallback when a catalog entry carries no
+/// sampling keys.
+pub const DEFAULT_SAMPLING_TEMP: f32 = 0.8;
+pub const DEFAULT_SAMPLING_SEED: u32 = 1234;
+
+impl Default for SamplingSpec {
+    fn default() -> Self {
+        Self {
+            temp: DEFAULT_SAMPLING_TEMP,
+            seed: DEFAULT_SAMPLING_SEED,
+        }
+    }
 }
 
 /// Hosts the model download URL is allowed to point at. The catalog is
@@ -125,6 +153,45 @@ fn merge(base: Value, over: Value) -> Value {
 pub fn model_catalog(platform: &str) -> Vec<ModelEntry> {
     let cfg = load();
     catalog_from_value(&cfg, platform)
+}
+
+/// Resolve the sampling spec for a model by catalog name: the entry's
+/// `temp`/`seed` keys when present, else [`SamplingSpec::default`]. Scans
+/// every `[models.*]` platform section (first match wins); the string-form
+/// entry (`"Name" = "url"`) carries no sampling keys → defaults.
+pub fn model_sampling(name: &str) -> SamplingSpec {
+    let cfg = load();
+    let mut spec = SamplingSpec::default();
+    let Some(models) = cfg.get("models").and_then(|m| m.as_table()) else {
+        return spec;
+    };
+    for platform in models.values() {
+        let Some(table) = platform.as_table() else {
+            continue;
+        };
+        let Some(entry) = table.get(name) else {
+            continue;
+        };
+        let Some(tb) = entry.as_table() else {
+            continue;
+        };
+        if let Some(temp) = tb
+            .get("temp")
+            .and_then(|v| v.as_float())
+            .map(|f| f as f32)
+        {
+            spec.temp = temp;
+        }
+        if let Some(seed) = tb
+            .get("seed")
+            .and_then(|v| v.as_integer())
+            .and_then(|v| u32::try_from(v).ok())
+        {
+            spec.seed = seed;
+        }
+        break;
+    }
+    spec
 }
 
 /// One GPU device reference from `[gpu] device` in config.toml.
@@ -365,12 +432,20 @@ pub fn catalog_from_value(cfg: &Value, platform: &str) -> Vec<ModelEntry> {
         // Two accepted shapes (the string form is the original, kept working):
         //   "Name" = "https://…"                                  → text-only
         //   [models.<platform>."Name"] url = "…" mmproj_url = "…"  → vision
-        let (url, mmproj_url) = if let Some(s) = val.as_str() {
-            (s, None)
+        let (url, mmproj_url, temp, seed) = if let Some(s) = val.as_str() {
+            (s, None, None, None)
         } else if let Some(tb) = val.as_table() {
             let url = tb.get("url").and_then(|v| v.as_str()).unwrap_or("");
             let mmproj = tb.get("mmproj_url").and_then(|v| v.as_str());
-            (url, mmproj)
+            let temp = tb
+                .get("temp")
+                .and_then(|v| v.as_float())
+                .map(|f| f as f32);
+            let seed = tb
+                .get("seed")
+                .and_then(|v| v.as_integer())
+                .and_then(|v| u32::try_from(v).ok());
+            (url, mmproj, temp, seed)
         } else {
             continue;
         };
@@ -399,6 +474,8 @@ pub fn catalog_from_value(cfg: &Value, platform: &str) -> Vec<ModelEntry> {
             name: name.trim().to_string(),
             url: url.trim().to_string(),
             mmproj_url: mmproj_url.map(|s| s.trim().to_string()),
+            temp,
+            seed,
         });
     }
     out
@@ -407,6 +484,31 @@ pub fn catalog_from_value(cfg: &Value, platform: &str) -> Vec<ModelEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_parses_per_model_sampling() {
+        let cfg: Value = r#"
+[models.desktop."Sampling-Model"]
+url = "https://registry.ollama.ai/v2/library/x/blobs/sha256:abc"
+temp = 0.2
+seed = 7
+
+[models.desktop."Plain-Model"]
+url = "https://registry.ollama.ai/v2/library/y/blobs/sha256:def"
+"#
+        .parse()
+        .unwrap();
+        let models = catalog_from_value(&cfg, "desktop");
+        assert_eq!(models.len(), 2);
+        let m = models.iter().find(|m| m.name == "Sampling-Model").unwrap();
+        assert_eq!(m.temp, Some(0.2));
+        assert_eq!(m.seed, Some(7));
+        let p = models.iter().find(|m| m.name == "Plain-Model").unwrap();
+        assert_eq!(p.temp, None);
+        assert_eq!(p.seed, None);
+        assert_eq!(SamplingSpec::default().temp, DEFAULT_SAMPLING_TEMP);
+        assert_eq!(SamplingSpec::default().seed, DEFAULT_SAMPLING_SEED);
+    }
 
     const WHISPER_SMALL: &str = r#"
 [stt.desktop.whisper-small]
