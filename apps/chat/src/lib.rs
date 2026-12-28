@@ -1257,9 +1257,6 @@ pub fn run_app() {
             let wr = weak.clone();
             move || {
                 attach::clear();
-                // A fresh conversation gets a fresh sculta scene (no geometry
-                // leaks between conversations).
-                cli::capabilities::sculta::reset_scene();
                 ai::reset(wr.clone())
             }
         });
@@ -1267,7 +1264,6 @@ pub fn run_app() {
             let wr = weak.clone();
             move || {
                 attach::clear();
-                cli::capabilities::sculta::reset_scene();
                 new_ai_conv(&wr)
             }
         });
@@ -1285,17 +1281,6 @@ pub fn run_app() {
                 // ask arrives; timeout/headless paths deny on their own).
                 if let Some(ui) = wa.upgrade() {
                     ui.global::<AiAssistantState>().set_approval_id(-1);
-                }
-            }
-        });
-        // sculta 3D preview: a view button was tapped → re-render the scene
-        // from that angle (user-initiated, one-shot; runs on the UI thread).
-        ui.global::<AiAssistantState>().on_scene_view({
-            let wa = weak.clone();
-            move |view: SharedString| {
-                if let Some(ui) = wa.upgrade() {
-                    let a = ui.global::<AiAssistantState>();
-                    ai::switch_scene_view(&a, view.as_str());
                 }
             }
         });

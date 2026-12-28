@@ -468,12 +468,6 @@ export global AiAssistantState {
     /// code is 0 = allow once, 1 = always allow, 2 = deny.
     callback approval-decision(int, int);
 
-    // ── sculta 3D scene preview ───────────────────────────────────────────
-    // The live preview rides in the message list as a special row
-    // (`image_path == "scene"`), positioned under the assistant's reply —
-    // no floating overlay. This callback re-renders it from another angle.
-    callback scene-view(string);
-
     // ── Vision input (Phase 3, D3) ────────────────────────────────────────
     /// True when the selected model can see images (its mmproj projector is
     /// downloaded) — drives the attachment button (Gemma-3 → ON, Qwen3 → OFF).

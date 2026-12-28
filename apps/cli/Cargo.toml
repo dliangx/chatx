@@ -24,8 +24,6 @@ sqlite = { path = "../../crates/sqlite" }
 tokio = { workspace = true }
 chrono = { workspace = true }
 
-sculta-lang = { path = "../../vendor/sculta/crates/sculta-lang" }
-sculta-core = { path = "../../vendor/sculta/crates/sculta-core" }
 serde_json = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }

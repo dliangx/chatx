@@ -1,6 +1,3 @@
 [submodule "vendor/llama-cpp-sys-2/llama.cpp"]
 	path = vendor/llama-cpp-sys-2/llama.cpp
 	url = git@github.com:dliangx/llama.cpp.git
-[submodule "vendor/sculta"]
-	path = vendor/sculta
-	url = https://github.com/wrong-nebula/sculta.git

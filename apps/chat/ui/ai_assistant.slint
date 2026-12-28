@@ -4,30 +4,6 @@ import { Icon, Glyph } from "components/icon.slint";
 import { AiAssistantState, AiMessageRow, AppState } from "components/app_state.slint";
 import { ScrollView } from "std-widgets.slint";
 
-/// Small view-angle button for the 3D scene preview sheet header.
-component SceneViewBtn inherits Rectangle {
-    in property <string> label;
-    in property <string> view;
-    height: 26px;
-    width: 50px;
-    border-radius: 13px;
-    background: Theme.surface-2;
-    Text {
-        width: 100%;
-        height: 100%;
-        text: root.label;
-        font-size: 11px;
-        color: Theme.fg-muted;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-    TouchArea {
-        width: 100%;
-        height: 100%;
-        clicked => { AiAssistantState.scene-view(root.view); }
-    }
-}
-
 export component AiAssistantView inherits Rectangle {
     width: 100%;
     height: 100%;
@@ -272,10 +248,8 @@ export component AiAssistantView inherits Rectangle {
                 }
 
                 // Image rows: tool-produced images (the `"images"` contract —
-                // sculta renders, screenshot captures) and the live sculta
-                // scene preview (sentinel path "scene"). The card is sized by
-                // the image; the text bubble is hidden. Scene rows add a row
-                // of view-angle buttons under the render.
+                // Blender renders, screenshot captures). The card is sized by
+                // the image; the text bubble is hidden.
                 //
                 // Seg rows (math-bearing messages): `row.segs` holds the
                 // message's segments — text pieces and rendered formula
@@ -287,11 +261,10 @@ export component AiAssistantView inherits Rectangle {
                     : 0px;
                 out property <length> img-h:
                     row.image_w > 0 ? img-w * row.image_h / row.image_w : 0px;
-                out property <bool> is-scene: row.image_path == "scene";
 
                 width: 100%;
                 height: row.image_path != ""
-                    ? (img-h + 2 * root.bubble-pad + (is-scene ? 32px : 0px))
+                    ? (img-h + 2 * root.bubble-pad)
                     : is-seg-row
                         ? max(
                             root.bubble-min-h,
@@ -309,19 +282,6 @@ export component AiAssistantView inherits Rectangle {
                     width: img-w;
                     height: img-h;
                     source: row.image_img;
-                }
-
-                if row.image_path == "scene":
-                HorizontalLayout {
-                    x: 16px;
-                    y: root.bubble-pad + img-h + 4px;
-                    width: parent.width - 32px;
-                    height: 26px;
-                    spacing: 6px;
-                    SceneViewBtn { label: @tr("Quad"); view: "quad"; }
-                    SceneViewBtn { label: @tr("Front"); view: "front"; }
-                    SceneViewBtn { label: @tr("Top"); view: "top"; }
-                    SceneViewBtn { label: @tr("Iso"); view: "iso"; }
                 }
 
                 bubble := Rectangle {

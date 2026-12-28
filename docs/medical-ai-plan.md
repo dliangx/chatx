@@ -72,7 +72,7 @@ The conversations' six-system framing, mapped onto ChatX:
 │ L3 OUTPUT (S5 + responsibility closure)                                   │
 │  explainable diagnostic report: reasoning chain + evidence + confidence   │
 │  + digital signature (ed25519, existing device identity) + timestamp +    │
-│  decision log; trajectory visualization (X runtime / sculta 3D)           │
+│  decision log; trajectory visualization (X runtime / Blender 3D)          │
 ├────────────────────────────────────────────────────────────────────────┤
 │ L4 GOVERNANCE                                                              │
 │  permissions (existing tri-state) · mandatory audit (existing) · red-flag  │
@@ -139,7 +139,7 @@ The conversations correctly rank image-to-model registration (pose/respiration/s
 
 - **Stage A (Phase 1): 2D localization** — MedGemma 2 vision reads attached images; `report_extract` produces structured findings with 2D annotation (region labels from MKG anatomical nodes: "right lower lobe, posterior segment"). No 3D registration; anatomical *semantics* come from the MKG's `part_of` hierarchy (lobe → segment → subsegment), solving the conversations' "anatomical semantics unclear" difficulty via standardized naming.
 - **Stage B (Phase 2): offline 3D** — open anatomical models (3D Slicer sample data, Visible Human-derived datasets — license check) + ITK/Elastix registration run **offline** (Python pipeline in `scripts/`), producing per-patient anatomical coordinate outputs the app consumes as data.
-- **Stage C (Phase 3+): in-app registration** — only if Stage B proves the clinical value; the 3D view renders via the X mini-program runtime (canvas) or sculta (existing 3D engine) for lesion-in-context visualization.
+- **Stage C (Phase 3+): in-app registration** — only if Stage B proves the clinical value; the 3D view is rendered offline by Blender (the default 3D engine — mask→mesh, MPR/CPR reformation) and displayed via the X mini-program runtime (canvas) for lesion-in-context visualization.
 
 ### 3.5 Explainable report & responsibility closure (S5 + liability)
 

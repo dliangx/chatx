@@ -217,7 +217,6 @@ apps/cli/
 │       ├── screen.rs   # screenshot
 │       ├── computer.rs # computer (Phase 4): open_app / click / type / key / scroll / move
 │       ├── shell.rs    # shell (Phase 5): command execution — the scripting channel
-│       ├── sculta.rs   # sculta (Phase 5+): the DEFAULT 3D-modeling engine (in-process lib)
 │       ├── mcp.rs      # MCP external tools (Phase 5): stdio JSON-RPC client
 │       ├── audit.rs    # audit-log appender (mandatory trail)
 │       └── permissions.rs  # policy store (tool-policies.toml), path sandbox, domain ACL
@@ -268,14 +267,13 @@ The **execution channel for scripting professional software**: the model writes 
 
 Servers are declared in `tool-policies.toml` (`[mcp.<name>]` command/args/env); each server's tools register as `<server>.<tool>` (prefixed — an MCP `read_file` cannot replace the sandboxed one). `Danger::Network` → ask by default. Example — **blender-mcp** (mcp-for-blender): install the Blender addon (`uvx mcp-for-blender install-addon`, enable it in Blender's preferences), then `[mcp.blender] command = "uvx" args = ["mcp-for-blender"]` gives the assistant `execute_blender_code` & friends — structured Blender control, far more reliable than input events for complex scenes.
 
-### 4.7 sculta — the default 3D-modeling engine (Phase 5+, in-process)
+### 4.7 Blender — the default 3D engine (MCP + headless scripting)
 
-**sculta** (a ~1.7 MB pure-Rust headless 3D polyhedral engine, GPL-3.0) is integrated **directly as a library** (path dependency), not via MCP: the assistant builds watertight models in-process with the compact Sculta-Pipe language — no Blender, no process spawn. One `sculta` tool (action enum, like `computer`): `eval` (Sculta-Pipe → `Observation` invariants), `tx` (checkpoint/rollback/undo/reset), `export` (glb/step/3mf/stl/obj/svg/png, sandboxed paths; PNG renders return via the `"images"` contract → a vision model *sees* its render).
+**Blender** (GPL-3.0 — license-compatible with the app) is the **default 3D path**, reached through the two existing channels: the **blender-mcp** server (§4.6: `execute_blender_code` & friends — structured control) and the **shell tool** (§4.5: `blender --background --python scene.py` — one audited command for complex scenes). PNG renders return via the `"images"` contract → a vision model *sees* its render.
 
-- **State**: one persistent `Scene` per process (sculta's core value: incremental modeling, persistent scalars, undo). Reset on a new conversation (`sculta::reset_scene`, wired like `attach::clear`) so geometry never leaks between conversations.
-- **Safety**: `allow_fs_import = false` (the model can't read arbitrary files via `load(...)`); export paths go through the permissions sandbox (home + roots). `Danger::ReadOnly` → smooth default (allow).
-- **Cross-platform**: sculta is pure math (no platform code), so the tool is NOT desktop-gated — 3D modeling works on mobile too.
-- **Routing policy** (user decision): **sculta is the default** for 3D work; the **blender MCP tools are used only when the user explicitly asks for Blender**. Carried by the system prompt + the sculta tool description. Both paths coexist (blender config is kept, not removed).
+- **Routing policy** (user decision, 2026-12-28): **Blender is the default** for all 3D work. The former in-process engine (sculta — a CAD polyhedral kernel) was removed: a CAD kernel is the wrong tool for medical/volume 3D work; Blender covers modeling, rendering, and — via its Python API — the offline medical 3D pipelines (mask→mesh, MPR/CPR reformation) with one consistent toolchain.
+- **Prompt gating**: the 3D capability line (`CAPABILITY_3D`, `apps/chat/src/ai.rs`) is appended only while a `blender.*` MCP tool is registered and not denied — the "capability-true" rule (a denied/absent tool leaves no promise in the prompt).
+- **Platform**: Blender is an external process — 3D authoring requires it installed (desktop). Mobile keeps the text/2D paths; medical 3D artifacts are produced by the offline pipelines and viewed on-device.
 
 ---
 

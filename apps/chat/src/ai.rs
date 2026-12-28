@@ -50,9 +50,10 @@ const SYSTEM_BASE: &str = "You are ChatX's built-in assistant. Be concise and he
 const CAPABILITY_NETWORK: &str = " When the user gives you a URL or asks about online \
      content, fetch it with http_request and work from the fetched content — never claim \
      you have no network access.";
-const CAPABILITY_3D: &str = " For 3D modeling, use the sculta tool by default (fast, \
-     watertight, in-process); use the blender MCP tools only when the user explicitly \
-     asks for Blender.";
+const CAPABILITY_3D: &str = " For 3D modeling, Blender is the default engine: use the \
+     blender MCP tools (execute_blender_code & friends); for complex scenes the \
+     reliable path is headless scripting via the shell tool \
+     (`blender --background --python scene.py`).";
 
 /// The assistant's tool registry (D1/D2): the low-level capabilities live in
 /// `apps/cli`, the framework in `chatx-agent`. Built once on first use; the
@@ -92,24 +93,25 @@ fn capability_base(reg: &chatx_agent::tools::ToolRegistry) -> String {
     if reg.policy("http_request") != chatx_agent::tools::Policy::Deny {
         s.push_str(CAPABILITY_NETWORK);
     }
-    if reg.policy("sculta") != chatx_agent::tools::Policy::Deny {
+    // 3D = Blender via MCP: the promise rides only while a `blender.*` tool
+    // is registered and not denied (the "capability-true" rule).
+    if reg
+        .names()
+        .iter()
+        .any(|n| n.starts_with("blender.") && reg.policy(n) != chatx_agent::tools::Policy::Deny)
+    {
         s.push_str(CAPABILITY_3D);
     }
     s
 }
 
-// ── sculta 3D scene preview + deferred tool images ─────────────────────────
+// ── deferred tool images ────────────────────────────────────────────────────
 
-/// The preview view selected via the scene row's view buttons ("" = default
-/// "iso"). The actor thread renders with it on every sculta success.
-static SCENE_VIEW: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-/// Tool-produced image paths (the `"images"` contract), deferred until the
-/// turn ends so they group below the assistant's reply instead of scattering
-/// mid-conversation. Flushed by `finalize` (UI thread).
+/// Tool-produced image paths (the `"images"` contract — Blender renders,
+/// screenshot captures), deferred until the turn ends so they group below the
+/// assistant's reply instead of scattering mid-conversation. Flushed by
+/// `finalize` (UI thread).
 static PENDING_TOOL_IMAGES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-/// Latest sculta scene render (PNG bytes), deferred the same way and flushed
-/// as a special "scene" row (with view buttons) at turn end.
-static PENDING_SCENE_PNG: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
 
 /// Empty `segs` model for rows that are not math-bearing messages.
 pub(crate) fn no_segs() -> slint::ModelRc<MsgSeg> {
@@ -142,55 +144,9 @@ fn materialize_row(d: RowDesc) -> AiMessageRow {
     }
 }
 
-/// Render the sculta scene to PNG bytes (None = empty scene). Thread-safe
-/// (SCENE is mutex-guarded); callers decode for display.
-fn render_scene_preview() -> Option<Vec<u8>> {
-    let view = {
-        let v = SCENE_VIEW.lock().unwrap_or_else(|e| e.into_inner());
-        if v.is_empty() {
-            "iso".to_string()
-        } else {
-            v.clone()
-        }
-    };
-    cli::capabilities::sculta::render_scene_png_bytes(&view, 512)
-}
-
-/// A view button was tapped (UI thread): remember the view + refresh the
-/// scene row in place (mid-turn there is no row yet — it appears at turn end,
-/// rendered with the remembered view).
-pub fn switch_scene_view(a: &AiAssistantState, view: &str) {
-    *SCENE_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = view.to_string();
-    if let Some(bytes) = render_scene_preview() {
-        update_last_scene_row(a, &bytes);
-    }
-}
-
-/// Replace the last "scene" row's image in place (view-button clicks). No-op
-/// when no scene row exists yet.
-fn update_last_scene_row(a: &AiAssistantState, bytes: &[u8]) {
-    use slint::Model as _;
-    let n = a.get_messages().row_count();
-    for i in (0..n).rev() {
-        if let Some(mut row) = a.get_messages().row_data(i) {
-            if row.image_path.as_str() == "scene" {
-                let (img, w, h) = crate::image::doc_image_from_bytes(bytes, 512);
-                row.image_img = img;
-                row.image_w = w as i32;
-                row.image_h = h as i32;
-                a.get_messages().set_row_data(i, row);
-                return;
-            }
-        }
-    }
-}
-
-/// New conversation: the sculta scene resets — clear the view choice and any
-/// deferred rows.
-fn reset_scene_state() {
-    *SCENE_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
+/// New conversation: drop any deferred tool images (Blender renders, etc.).
+fn reset_media_state() {
     PENDING_TOOL_IMAGES.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    *PENDING_SCENE_PNG.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 const TRANSLATE_SYSTEM_PROMPT: &str = "You are a precise translator. You translate the user's text into the requested \
@@ -763,22 +719,15 @@ fn run_turn(
                 images,
                 ..
             } => {
-                // Tool images + scene renders are DEFERRED to turn end: they
-                // group below the assistant's reply (finalize) instead of
-                // scattering mid-conversation. Buffers are Mutex statics —
-                // Send-safe across the actor→UI boundary (no slint types).
+                // Tool images are DEFERRED to turn end: they group below the
+                // assistant's reply (finalize) instead of scattering
+                // mid-conversation. Buffers are Mutex statics — Send-safe
+                // across the actor→UI boundary (no slint types).
                 if !images.is_empty() {
                     PENDING_TOOL_IMAGES
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .extend(images.iter().cloned());
-                }
-                // sculta success → remember the latest scene render.
-                if name == "sculta" && ok {
-                    if let Some(bytes) = render_scene_preview() {
-                        *PENDING_SCENE_PNG.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(bytes);
-                    }
                 }
                 // Surface the outcome on the activity row (moves `name` last).
                 let _ = tx.send(UiEvent::ToolOutcome { name, ok, preview });
@@ -1019,7 +968,7 @@ pub fn reset(weak: slint::Weak<MainWindow>) {
         return;
     };
     let _ = cmd_tx.send(Cmd::Reset);
-    reset_scene_state();
+    reset_media_state();
     let _ = slint::invoke_from_event_loop(move || {
         let Some(ui) = weak.upgrade() else { return };
         let a = ui.global::<AiAssistantState>();
@@ -1513,15 +1462,13 @@ fn finalize(a: &AiAssistantState) {
         last.pending = false;
         a.get_messages().set_row_data(n - 1, last);
     }
-    // Flush the deferred tool images + scene render: they group below the
-    // turn's reply (images first, scene row last — the live viewport stays
-    // at the bottom of the list).
+    // Flush the deferred tool images: they group below the turn's reply.
     flush_pending_media(a);
     a.set_busy(false);
     a.set_voice_busy(false);
 }
 
-/// Push the buffered tool-image rows + the scene preview row (UI thread).
+/// Push the buffered tool-image rows (UI thread).
 fn flush_pending_media(a: &AiAssistantState) {
     use slint::Model as _;
     let images: Vec<String> = {
@@ -1536,26 +1483,6 @@ fn flush_pending_media(a: &AiAssistantState) {
             image_path: path.clone(),
         });
         let _ = a.get_messages().push_row(row);
-    }
-    let scene: Option<Vec<u8>> = {
-        let mut s = PENDING_SCENE_PNG.lock().unwrap_or_else(|e| e.into_inner());
-        s.take()
-    };
-    if let Some(bytes) = scene {
-        let (img, w, h) = crate::image::doc_image_from_bytes(&bytes, 512);
-        let _ = a.get_messages().push_row(AiMessageRow {
-            side: 1,
-            pending: false,
-            text: SharedString::new(),
-            tool: SharedString::new(),
-            image_path: SharedString::from("scene"),
-            image_img: img,
-            image_w: w as i32,
-            image_h: h as i32,
-            segs: no_segs(),
-            segs_img_h: 0,
-            row_id: next_row_id(),
-        });
     }
 }
 
@@ -1604,7 +1531,7 @@ mod tests {
         let base = capability_base(&empty);
         assert!(base.contains("ChatX's built-in assistant"));
         assert!(!base.contains("http_request"), "no network promise without the tool");
-        assert!(!base.contains("sculta"), "no 3D promise without the tool");
+        assert!(!base.contains("Blender"), "no 3D promise without the tool");
 
         let net = registry_with(&["http_request"]);
         assert!(capability_base(&net).contains("http_request"));
@@ -1614,9 +1541,9 @@ mod tests {
             "a denied tool must not be promised"
         );
 
-        let three_d = registry_with(&["sculta"]);
-        assert!(capability_base(&three_d).contains("sculta"));
-        three_d.set_policy("sculta", Policy::Deny);
-        assert!(!capability_base(&three_d).contains("sculta"));
+        let three_d = registry_with(&["blender.execute_blender_code"]);
+        assert!(capability_base(&three_d).contains("Blender"));
+        three_d.set_policy("blender.execute_blender_code", Policy::Deny);
+        assert!(!capability_base(&three_d).contains("Blender"));
     }
 }

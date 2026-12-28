@@ -11,12 +11,6 @@ members = [
     "apps/bot",
     "apps/nat-probe",
 ]
-# vendor/sculta is its own cargo workspace (it defines `workspace.lints` and
-# `workspace.package` that its crates inherit). Cargo resolves workspace
-# inheritance for a nested workspace against the OUTER root when it lives
-# inside the outer workspace's directory tree (rust-lang/cargo#12154), so
-# exclude it here; its crates then inherit from vendor/sculta/Cargo.toml.
-exclude = ["vendor/sculta"]
 
 # Use the vendored llama.cpp source + bindings (latest upstream) for BOTH the
 # agent's LLM backend (chatx-agent) and the STT backend (chatx-voice). One
