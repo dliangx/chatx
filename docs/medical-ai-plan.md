@@ -1,5 +1,7 @@
 # ChatX Medical Diagnostic Agent — Design & Implementation Plan (V3)
 
+> 中文译本 (Chinese translation): [`medical-ai-plan-cn.md`](medical-ai-plan-cn.md) — faithful equivalent; **update both files together / 两文件须同步更新**。
+
 a quantified **Dynamic Human State-Space Model (DHSSM)**, a **Medical Knowledge Graph (MKG)**, and a **pharmacology reasoning chain**.
 
 ---
@@ -37,6 +39,7 @@ Constraints designed around: **HAI-DEF license** (not Apache; redistribution pas
 | **DHSSM state engine** | ❌ new | `crates/dhssm` (§3.2) |
 | **Pharmacology DB + chain** | ❌ new | data + `crates/mkg` (§3.3) |
 | **Anatomical model & registration** | ❌ new (staged) | §3.4 |
+| **Vascular imaging pipeline (CTA segmentation/quantification)** | ❌ new (staged) | §3.7 |
 | **Diagnostic report & responsibility closure** | ❌ new | §3.5 |
 | **Genomic layer (variants, PGx, inheritance patterns)** | ❌ new | §11 |
 
@@ -167,6 +170,37 @@ report = {
 - Voice intake reuses the existing loop (VAD → ASR → text); E4B's native medical audio input (GEMMA4A) is the future upgrade path (unverified on Metal/Vulkan — spike before Phase 1 end).
 - Deterministic red-flag detector stays: hard-coded keyword/regex layer *in front of* the model, never relying on model self-awareness.
 
+### 3.7 Vascular imaging pipeline — CTA segmentation, reconstruction, quantification (S2 extension, staged)
+
+Vascular analysis (coronary CTA, aortic/carotid/peripheral CTA/MRA) is a **different computational species** from everything above: it needs voxel-level segmentation and morphometry. Neither MedGemma 2 nor any LLM provides that — the model's "volume" input is sliced frames (§1.1), and a language model cannot do morphometry. Per the project's founding principle (deterministic computation goes through tools/pipelines; the model narrates), the vascular track is an **offline ML pipeline → Rust quantification tools → model narration**, staged exactly like §3.4:
+
+- **V-A (Phase 1, no device claims): 2D reads + deterministic measurement assist** — CT/MR slices enter as mmproj frames; MedGemma does systematic slice reading (test-case H pattern), `report_extract` structures findings with MKG anatomical labels. Quantification is **arithmetic only**: `vasc_measure` computes stenosis % from radiologist-reported or manually-calipered diameters, calcium burden from reported Agatston scores, aneurysm diameters from given measurements, nodule sizing per Lung-RADS criterion data (§10.5). No auto-segmentation, no auto-claims.
+- **V-B (Phase 2+, partnership-gated): offline segmentation + reconstruction** — `scripts/segment_vessels.py` (same offline pattern as `register_3d.py`): TotalSegmentator-class pretrained segmenters + nnU-Net-derived models fine-tuned on public coronary/aortic CTA collections and MICCAI challenge training data (license check → **G8**). Outputs are **data artifacts** the app consumes: vessel masks/centerlines, MPR/CPR/MIP reformat slices, quantification tables (diameter/area stenosis % + length, plaque character by HU threshold — deterministic, calcified vs non-calcified burden, aneurysm diameter, Agatston score). GPU-heavy work stays offline (§12.2 compute rationale); the app never segments on-device.
+- **V-C (Phase 3+, regulatory-gated): claims** — automated stenosis detection / FFR-CT-class functionality is prescription device software (NMPA Class III in China; FDA pathway abroad) → ships only behind the deployment-mode gate (§6) inside physician-edition deployments. The consumer tier stays at measurement/education + referral (§10.7 tier split applies per organ pathway).
+
+Design decisions:
+
+1. **Segmentation is not an LLM job** — dedicated vision models do the voxels; MedGemma's roles are narration, report structuring, and hypothesis generation over the quantified findings (same neuro-symbolic split as §3.1).
+2. **Cardiac motion is a data constraint, not a software fix** — clinical coronary CTA is ECG-gated; the pipeline reads gating metadata from DICOM tags and **flags non-gated/free-breathing acquisitions structurally** (motion artifact → false stenosis is the classic failure). Ties to §12.2 registration difficulty #2.
+3. **Imaging variables enter the DHSSM state vector** — quantified organ/vascular variables (max aortic diameter, eGFR slope, nodule size, calcium burden) are stored as time series in the §3.2 `states` table → organ-specific trajectories, onset windows, and "why-disease" mechanism explanations work for vascular/organ pathways with no new infrastructure. Longitudinal growth rates (aneurysm mm/year, eGFR slope) are often more clinically meaningful than any single measurement.
+4. **Quantitative claims are gated per pathway** — every number shown to a user carries pipeline version + evidence row (§3.1) + a "requires radiologist review" marker until that pathway's regulatory gate resolves (the §12.4 pattern: G-A/G-B already do this for localization/registration).
+
+### 3.8 Organ-specific pathways — the organ matrix (depth is a decision, not an oversight)
+
+The document is organ-agnostic **by design** (§9.7: one end-to-end pathway beats horizontal coverage). Organs enter through three generic channels — MKG `anatomical_structure` nodes (§3.1), Stage A 2D localization (§3.4), deterministic scoring in `clinical_calc` (§10.5). This matrix makes per-organ depth an explicit decision; **at most one organ pathway goes deep per phase** (Phase 0: respiratory — already the bounded scenario, §6; Phase 2+: coronary/vascular candidate, §3.7). Everything else stays on generic channels: read + score + refer.
+
+| Organ | Primary modalities | Generic channels (all organs) | Organ-specific additions | Depth / phase |
+|---|---|---|---|---|
+| **Lung** | LDCT, chest X-ray, spirometry | ✓ | nodule pathway: Lung-RADS as versioned criterion data (§10.5); emphysema/airway quantification rides the V-B offline pipeline | **deepest** — Phase 0 scenario + Phase 1+ screening entry (§10.3) |
+| **Heart (coronary)** | coronary CTA, ECG, echo | ✓ | §3.7 vascular track (V-A→V-B); ECG/echo read as reports/text only in the consumer tier; quantitative echo is vendor-locked → physician edition | Phase 2+ candidate, G8-gated |
+| **Heart (electrical/valvular)** | ECG, echo | scoring: NYHA, CHA2DS2-VASc via `clinical_calc` (§10.5) | automated ECG interpretation = device software; consumer tier = report reading + education only | scores Phase 1; interpretation physician-edition |
+| **Liver** | CT/MRI, elastography, labs | ✓ | FIB-4/fibrosis scores via `clinical_calc`; PDFF steatosis quantification = offline research-grade (physician edition) | scores Phase 1 |
+| **Kidney** | CT, labs (SCr) | ✓ | eGFR/CrCl calculators (test-case category D); CT volumetry rides the V-B pattern | scores Phase 0/1 |
+| **Brain** | CT (hemorrhage), MRI | ✓ | hematoma-volume measurement = V-B pattern; stroke scales = physician edition | reads Phase 1+, quantification Phase 2+ |
+| **Vessels (aorta/carotid/peripheral)** | CTA/MRA, ultrasound | ✓ | aneurysm diameter + growth rate, IMT — longitudinal variables in the DHSSM state vector (§3.7 decision 3); carotid US is vendor-format → out of scope | V-B pattern, Phase 2+ |
+
+Boundary rules: organ-specific **quantitative claims** follow the same tier split as §10.7 (consumer = education/measurement/reference; diagnostic authority = physician edition); per-organ validation cohorts are additional institutional cost (§12.1) — one more reason for the one-pathway-per-phase discipline.
+
 ---
 
 ## 4. Code architecture
@@ -183,7 +217,8 @@ apps/
 │   └── src/capabilities/
 │       ├── medical/  # NEW tools: mkg_query, mkg_explain, drug_recommend,
 │       │             #   dhssm_track, dhssm_predict, clinical_calc, report_extract,
-│       │             #   inquiry_next, red_flag_scan, carrier_risk (Mendelian arithmetic, §11.2)
+│       │             #   inquiry_next, red_flag_scan, carrier_risk (Mendelian arithmetic, §11.2),
+│       │             #   vasc_measure (§3.7 morphometry)
 │       │             #   (all impl the existing Tool trait)
 │       └── permissions.rs  # existing: medical tool policies (ask-to-start posture)
 ├── chat/
@@ -195,7 +230,8 @@ scripts/
 ├── build_mkg.py       # NEW (Phase 1): offline KB assembly from open sources → SQLite seed
 ├── fit_dhssm.py       # NEW (Phase 1+): offline dynamics fitting → parameter TOML export
 ├── variant_effects.py  # NEW (Phase 1+): offline ESM/AlphaMissense scoring of variant nodes → evidence rows (§11.5)
-└── register_3d.py     # NEW (Phase 2): offline ITK/Elastix pipeline
+├── register_3d.py     # NEW (Phase 2): offline ITK/Elastix pipeline
+└── segment_vessels.py # NEW (Phase 2+): offline CTA vessel/organ segmentation + morphometry → artifacts (§3.7)
 ```
 
 Dependency direction stays acyclic: `crates/agent ← apps/cli ← apps/chat`; `mkg`/`dhssm` are leaf crates depended on by `apps/cli` capabilities. All new code is pure Rust + SQLite → compiles on every platform (mobile gets text intake + DHSSM tracking; vision/inquiry UX scales down gracefully).
@@ -215,6 +251,7 @@ Dependency direction stays acyclic: `crates/agent ← apps/cli ← apps/chat`; `
 | G5 regulatory path | NMPA Class III / FDA strategy per target market; which scenarios launch as "investigational/research" vs approved | deployment mode (Phase 2→3) |
 | G6 anatomical 3D data | open model licenses (Visible Human derivatives etc.) | registration Stage B (Phase 2) |
 | G7 genomic data | 人遗条例 (HGR regulation) compliance for human genetic resource information; gnomAD/ClinVar/OMIM/PharmGKB license terms; domestic population-frequency sources | genomic track (Phase 1+) |
+| G8 vascular data & claims | public coronary/aortic CTA + MICCAI challenge-data licenses; NMPA Class III / FDA pathway for automated stenosis quantification (FFR-CT class) | vascular V-B/V-C (§3.7) |
 
 ---
 
@@ -232,7 +269,7 @@ Dependency direction stays acyclic: `crates/agent ← apps/cli ← apps/chat`; `
 **Exit criteria**: DHSSM predicts onset windows on held-out longitudinal data with clinician-rated plausibility; MKG grows ≥1 verified edge/review-week; 2D localization report validated against radiologist reads on a small sample.
 
 ### Phase 2 — 3D, registration, clinical validation (year-scale; partnership-gated; deep dive §12)
-**Build**: offline registration pipeline (Stage B), pharmacology PK/PD tissue-concentration prediction, hospital collaboration → prospective validation, regulatory submission preparation (G5), trajectory visualization mini-programs (X runtime).
+**Build**: offline registration pipeline (Stage B), offline vascular segmentation/reconstruction pipeline (V-B, §3.7), pharmacology PK/PD tissue-concentration prediction, hospital collaboration → prospective validation, regulatory submission preparation (G5), trajectory visualization mini-programs (X runtime).
 **Exit criteria**: clinician blind-test agreement measured; validation report complete; regulatory pathway chosen.
 
 ### Phase 3 — Autonomous deployment in approved scenarios
@@ -249,7 +286,7 @@ Dependency direction stays acyclic: `crates/agent ← apps/cli ← apps/chat`; `
 | **M1 = Phase 0** | MKG-lite + PHR three lists + DHSSM L1 + medical tools + inquiry + signed reports + red flags + 首诊禁止 tier boundary | G4 | weeks |
 | **M2 = Phase 1a** | DHSSM L2 fitting + care-plan v1 + MKG extraction pipeline + PGx/pedigree/carrier risk (§11) + eval harness | G1–G3, G7 | months |
 | **M3 = Phase 1b** | 2D localization + dictation + quantization tiers + mobile E4B | G3 | months |
-| **M4 = Phase 2** | 3D registration + PK/PD + clinical validation | G5, G6 | year-scale |
+| **M4 = Phase 2** | 3D registration + vascular V-B + PK/PD + clinical validation | G5, G6, G8 | year-scale |
 | **M5 = Phase 3** | autonomous deployment in approved scenarios | G5 | regulatory-gated |
 
 ---
@@ -266,6 +303,7 @@ Dependency direction stays acyclic: `crates/agent ← apps/cli ← apps/chat`; `
 8. **HAI-DEF pass-through** — no weight bundling + EULA terms is the Phase 0 baseline; derivative-model distribution would trigger HAI-DEF Terms §3.1 obligations (no fine-tuning planned).
 9. **Sampling parameters** — temp=0.8 hard-coded; medical reasoning benefits from lower temp → per-model metadata (M2).
 10. **@bot path is tool-free by design** — family-group medical Q&A needs the diagnostic tool set wired into `Cmd::Ask` (M2).
+11. **Vascular/organ quantification claims are device software** — automated stenosis %, FFR-CT-class, and nodule-CAD claims trigger NMPA Class III (and FDA pathway abroad); V-A/V-B stay at "measurement, requires review" until G8 resolves (§3.7).
 
 ---
 
@@ -295,7 +333,7 @@ The design above covers the capability → architecture → path spine; the area
 - **Extraction-pipeline poisoning**: ingested literature is adversarial text → prompt-injection / knowledge-poisoning surface; the human review queue exists but must be an explicit security boundary with quarantine.
 
 ### 9.4 Clinical data standards
-- **DICOM ingestion**: real imaging is DICOM (metadata, windowing, DICOM SR) — the current design assumes photo attachments; Stages A/B need a DICOM path (pure-Rust parser or offline conversion).
+- **DICOM ingestion**: real imaging is DICOM (metadata, windowing, DICOM SR) — the current design assumes photo attachments; Stages A/B need a DICOM path (pure-Rust parser or offline conversion). The vascular track (§3.7 V-B) makes this a hard dependency, not a nice-to-have.
 - **FHIR depth**: the physician edition needs resource-level modeling (Observation / Condition / MedicationRequest) and terminology binding (depends on G1).
 - **Chinese medical content**: MKG seeds are Western-centric (MeSH/WHO/DrugCentral); Chinese guidelines (中华医学会), terminology, and formulary sources are missing — the target market is likely China; TCM if in scope.
 - **Ontology governance**: schema ownership, versioning, and a contradiction policy when sources disagree (evidence weights exist; contradiction resolution does not).
@@ -441,7 +479,7 @@ Protein AI (AlphaFold DB 200M+ structures, 2024 chemistry Nobel; ESM/ESM3; RFdif
 
 ---
 
-## 12. Phase 2 deep dive — 3D registration, PK/PD, clinical validation
+## 12. Phase 2 deep dive — 3D registration, vascular quantification, PK/PD, clinical validation
 
 ### 12.1 Why year-scale: the critical path is institutional, not technical
 
@@ -450,6 +488,7 @@ Phase 2 bundles three workstreams whose bottlenecks are all **people and institu
 | Workstream | Real bottleneck | Realistic duration |
 |---|---|---|
 | 3D registration | Ground truth needs expert annotation; training/validation data needs hospital PACS access | Method iteration on public data: months (parallelizable); real-cohort access: 6–12 months |
+| Vascular segmentation (V-B, §3.7) | Labeled CTA data scarce; cardiac motion degrades non-gated acquisitions; automated stenosis claims = Class III device software | Method on public data: months; clinical claims: regulatory pathway (years) |
 | PK/PD | Tissue-concentration data is scarce; individualized validation needs treated patients with follow-up | Model building: months; outcome-validated dosing: only via the §10.2 care loop (years) |
 | Clinical validation | 伦理审查, consent, recruitment, prospective collection, (optionally) NMPA Class III | Retrospective multi-center: 6–12 months; prospective: 12–24 months; registration route: 2–4 years |
 
