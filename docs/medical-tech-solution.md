@@ -8,7 +8,7 @@
 
 ## 1. 总体判断（三条技术主线）
 
-1. **重计算离线、轻计算在线**。体素级分割、3D 配准、模型拟合、变异打分全部在离线 Python 管线（`scripts/`）完成，产出**签名 artifact**（TOML/SQLite/JSON + manifest）；应用内只做三类计算：确定性算术（Rust 工具）、LLM 推理（llama.cpp）、呈现（Slint/WASM canvas）。这条线贯穿所有 Phase——它同时是性能策略、法规策略（避免端上医疗器械计算）与产品策略（应用面保持精简）。
+1. **重计算离线、轻计算在线**。体素级分割、3D 配准、模型拟合、变异打分全部在离线 Python 管线（`scripts/`）完成，产出**签名 artifact**（TOML/SQLite/JSON + manifest）；应用内只做三类计算：确定性算术（Rust 工具）、LLM 推理（llama.cpp）、呈现（Slint/WASM canvas/Bevy 3D）。这条线贯穿所有 Phase——它同时是性能策略、法规策略（避免端上医疗器械计算）与产品策略（应用面保持精简）。
 2. **信任边界 = 进程/沙箱边界**。Rust 核心（crypto、权限、审计、推理、存储）是信任根；X 小程序是**不可信呈现/扩展层**，经 wasmer（桌面/Android）或 WAMR（iOS）沙箱运行，能力只能经 `x_` import ABI 获得，默认拒绝 fs/net。医疗小程序永不直接触达 SQLite、权重或网络。
 3. **叠加而非 fork**。医疗能力 = 现有模型无关框架（Tool trait、注册表、三态权限、审计、压缩、语音、视觉）之上的**档案（profile）+ 工具集 overlay**；`crates/agent` 核心零改动或微改动。新代码位置遵守既有依赖方向（D1/D2）：框架在 `crates/agent`，"触碰系统"的能力实现在 `apps/cli`，接线与 UI 在 `apps/chat`。
 
@@ -26,7 +26,8 @@
 | P2P / E2E | **libp2p** + `signaling`（chatx-signal/chatx-stun）；ed25519 设备身份 | ✅ 已有 | 家庭群 = 天然级联筛查通道（计划 §11.3）；报告签名复用设备身份 |
 | 小程序宿主 | **crates/wasmhost**：wasmer（Cranelift，桌面/Android）+ WAMR（iOS，解释器 + wamrc AOT 后备），同一 `x_` ABI | 🟡 P0 冒烟 | `policy.rs`（manifest/权限/内存限额/ed25519 签名校验）已规划；`x/x-m` 为骨架（列表/上传/签名验证/分发） |
 | 小程序 SDK | **x/appsdk**（Rust bindings + 文本光栅化原语） | 🟡 仅 4 个 import | 现有 `x_log/x_now_ms/x_frame_commit/x_input_poll`；扩展提案见 §5.3 |
-| 3D | **Blender**（blender-mcp + headless 脚本；GPL-3.0，与主程序许可兼容） | MCP 配置（可选） | 3D 默认引擎（sculta 为 CAD 内核，已全面移除）：`execute_blender_code` 结构化控制 + `blender --background --python` 复杂场景；渲染 PNG 经 "images" 契约回传；离线医学 3D 管线（mask→网格、MPR/CPR）同样走 Blender Python API |
+| 3D 渲染（医学） | **Bevy**（应用内实时 3D 引擎；MIT/Apache-2.0，许可兼容） | ❌ 新增依赖 | 医学 3D 渲染一律走 Bevy：解剖视图、病灶情境、MPR/CPR 显示——应用内精细控制（Blender 无法精细控制，不用于医学渲染）；数据（mask→网格、配准）仍由离线 Python 管线产出；流程详见 §9 |
+| 3D 建模（通用） | **Blender**（blender-mcp + headless 脚本；GPL-3.0，与主程序许可兼容） | MCP 配置（可选） | 仅通用 3D 建模：`execute_blender_code` 结构化控制 + `blender --background --python` 复杂场景；渲染 PNG 经 "images" 契约回传 |
 | 语音 | **Silero VAD → Qwen3-ASR（Candle/GGUF）→ TTS（matcha-zh-en / Kokoro int8，sherpa-onnx）** | ✅ 已有 | 医疗口述 = 复用语音环；E4B GEMMA4A 原生音频输入为未来路径（§6-14） |
 | PDF | crates/pdf（+ 规划中 pdfview 小程序） | ✅/🟡 | 报告导出 PDF；pdfview 属 X 五个内建小程序规划 |
 | 移动端 | `apps/platform`（Kotlin/Swift 壳）+ **crates/bridge**（稳定 C-ABI，无依赖） | ✅ 已有 | bridge 是无 tokio/slint 的 C-ABI 面——医疗移动端能力经此暴露，不破坏壳层 |
@@ -138,7 +139,7 @@ DICOM（医院导出/设备）
     → 血管 mask/中心线、MPR/CPR/MIP 重建切片、定量表（狭窄 %、HU 斑块定性、
       Agatston、动脉瘤径线）——全部作为签名 artifact 落盘
   → 应用消费 artifact（只读）：vasc_measure（Rust）做展示层算术复核；
-    Blender（离线渲染）病灶情境；影像变量写入 DHSSM states 时间序列（计划 §3.7 决策 3）
+    Bevy（应用内渲染）病灶情境；影像变量写入 DHSSM states 时间序列（计划 §3.7 决策 3）
   → 报告：每个数字携带管线版本 + evidence 行 + "需放射科医生复核"标记
 ```
 
@@ -208,9 +209,9 @@ tel: 拨打急救、位置共享（X SDK geo）、旁观者 CPR 节奏指导（�
 | 模型下载/目录 | Rust（models.rs） | 断点续传、hf-mirror 白名单 |
 | 问诊 UI、聊天主流程 | **Slint 原生** | 原则 4：主流程降级保障 |
 | 报告视图、轨迹图 | Slint 原生（Phase 0–1）→ 小程序增强（Phase 2） | 先保可用，再谈扩展 |
-| 轨迹可视化小程序 | X（canvas） | 计划 §6 Phase 2 既定；3D 视图用 Blender 离线渲染帧 |
+| 轨迹可视化小程序 | X（canvas） | 计划 §6 Phase 2 既定；3D 视图由 Bevy 应用内渲染 |
 | 急救指南/用药清单/计算器 | X（A9，待 X 运行时成熟） | 呈现层快迭代；计算经宿主工具（原则 2） |
-| 3D 解剖渲染 | Blender（MCP/headless，默认）→ 渲染帧进 X canvas/Slint | CAD 内核不适用医学体数据；Blender 一套工具链覆盖建模+渲染+离线管线（GPL-3.0 兼容） |
+| 3D 解剖渲染 | Bevy（应用内实时渲染） | 医学渲染需精细控制——Blender 无法精细控制，不用于医学渲染；Bevy 为应用内引擎（MIT/Apache-2.0，许可兼容） |
 | PDF 查看 | pdfview 小程序（X 五内建规划） | 已有文档查看器家族 |
 | DICOM/CTA 重计算 | **离线 Python 管线**（既非小程序也非 app 内） | 主线 1：重计算离线 |
 | 家庭级联流程 | Rust E2E 通道 + X 问诊 UI（未来） | 数据主权：结果不出家庭通道 |
@@ -245,7 +246,7 @@ ABI 纪律：只增不改不删（append-only）；manifest 声明所需 import 
 9. **WASM 沙箱能力暴露面**——`x_ai_query` 是小程序触达 LLM/工具的唯一通道，暴露不当即绕过权限/审计。对策：逐工具过三态权限（复用 `tool-policies.toml`）；医疗类小程序默认 deny fs/net + 工具白名单；manifest import 集声明 + `policy.rs` 强制；内存限额。Phase 1（X 成熟后）。
 10. **SQLite 静态明文**——已验证 `text_content` 可 sqlite3 直读；患者状态/报告不能如此。对策：扩展密封密钥库模式（per-profile 数据密钥）；这是 Phase 0 阻塞项（计划 §9.3）。Phase 0。
 11. **多患者隔离与监护**——家庭设备多份健康记录；谁可查看谁需策略模型。对策：profile 级数据密钥 + 角色化访问（监护、未成年）；与 §5.2 存储决策绑定。Phase 0–1。
-12. **Slint 医疗视图**——报告对象渲染（推理链、证据链、轨迹图）非 Slint 现成组件。对策：新 `.slint` 视图 + Typst 公式；轨迹图先 Slint 原生（降级保障），X canvas 版后置；3D 视图用 Blender 离线渲染帧（已决：Blender 默认，sculta 移除）。Phase 0–2。
+12. **Slint 医疗视图**——报告对象渲染（推理链、证据链、轨迹图）非 Slint 现成组件。对策：新 `.slint` 视图 + Typst 公式；轨迹图先 Slint 原生（降级保障），X canvas 版后置；3D 视图由 Bevy 应用内渲染。Phase 0–2。
 13. **GPL-3.0 与分发组合**——主程序 GPL-3.0-only；小程序是独立 artifact 经 x-m 分发；模型权重 HAI-DEF 不捆绑；医院分发签名报告需法律审查（计划 §9.2）。对策：GPL 对小程序/离线管线产物的传染边界做法律意见；EULA 透传 HAI-DEF §3.2（G4）。Phase 0。
 14. **E4B 音频（GEMMA4A）平台验证**——Metal/Vulkan 上未验证。对策：Phase 1 spike（计划 §8-6）；不达标则语音环路径（F3）即终态。Phase 1。
 15. **26B MoE 延迟**——消费级硬件交互问诊的 tokens/s 目标未定。对策：Phase 0 实测延迟预算（计划 §9.6）；流式 UX（已有）；MoE A4B 激活量是优势但内存池 ~20GB 是门槛；移动端 E4B 降级路径（计划 §9.5 离线能力矩阵）。Phase 0。
@@ -261,7 +262,7 @@ ABI 纪律：只增不改不删（append-only）；manifest 声明所需 import 
 | **M1 = Phase 0** | `crates/mkg`、`crates/dhssm`（L1）、`apps/cli/capabilities/medical/`（11 工具中的 6 个：mkg_query、drug_recommend、dhssm_track、clinical_calc、red_flag_scan、report_extract）、`apps/chat/medical.rs` + 医疗档案、sqlite migration（states/nodes/edges/evidence/reports + 静态加密）、红旗语料、签名报告 v1、审计 | 有界场景端到端（F1）；MedQA 子集 + 红旗召回 |
 | **M2 = Phase 1a** | `fit_dhssm.py`（DHSSM L2）、照护计划引擎 v1、`variant_effects.py`、PGx/家系/carrier_risk、MKG 抽取管线 + 审核队列、评估集、采样参数元数据、@bot 医疗工具集接线 | DHSSM 留出验证；MKG 审核增速；PGx 规则金标准测试 |
 | **M3 = Phase 1b** | Stage A 2D 定位（F2 + DICOM 转换路径）、语音口述、量化档位评估、移动端 E4B、`x_ai_query` import（若 X 就绪） | G-A 门禁（vs 放射科阅片）；延迟预算实测 |
-| **M4 = Phase 2** | `register_3d.py`、`segment_vessels.py`（V-B）、Blender 3D 渲染管线、轨迹可视化小程序、PK/PD popPK 拟合、部署模式门禁执行 | G-B（TRE）、G-C（popPK）、G-D（盲态阅片） |
+| **M4 = Phase 2** | `register_3d.py`、`segment_vessels.py`（V-B）、Bevy 3D 渲染管线、轨迹可视化小程序、PK/PD popPK 拟合、部署模式门禁执行 | G-B（TRE）、G-C（popPK）、G-D（盲态阅片） |
 | **M5 = Phase 3** | V-C（法规门禁内）、获批场景上线、知识库更新节奏、设备群模型更新、家庭级联流程（F7） | G-E（法规就绪）；上市后监测钩子 |
 
 ---
@@ -270,12 +271,95 @@ ABI 纪律：只增不改不删（append-only）；manifest 声明所需 import 
 
 1. **DICOM 解析器**：纯 Rust 生态（dicom-rs 类 crate）成熟度未验证——Phase 1b 前做 spike，决定"离线 pydicom 转换"是否长期路径。
 2. **体数据 artifact 格式**：masks/体数据用 NIfTI？RRB？自定义 + SQLite 索引？——影响 `segment_vessels.py` 输出与应用消费接口，Phase 2 前定。
-3. **3D 渲染路线**：已决（2026-12-28）——**Blender 默认**，sculta（CAD 内核）全面移除；Blender 经 blender-mcp/headless 脚本做建模、体渲染（MPR/CPR）与网格重建，渲染帧进 X canvas/Slint；app 内不做实时 3D 视口（重计算离线主线）。遗留：Blender 移动端不可用 → 移动 3D 走离线 artifact 查看。
+3. **3D 渲染路线**：医学 3D 渲染走 **Bevy**（应用内实时渲染，精细控制：解剖视图、病灶情境、MPR/CPR 显示）；Blender 只用于通用 3D 建模（MCP/headless），不做医学渲染（无法精细控制）。数据层（mask→网格、配准）仍在离线 Python 管线。附带收益：Bevy 桌面/移动均可用，移动医学 3D 可应用内渲染（Blender 移动端不可用）。技术细节与流程见 §9。
 4. **Python 管线环境**：uv + lockfile？容器化（Docker）？可复现性 = 注册档案要求。
 5. **x-m 医疗小程序分发合规**：区域市场（中国）的小程序分发渠道与备案要求——与 G5 法规路径联动。
 6. **E4B 移动端可行性**：内存/电池降级矩阵未设计（计划 §9.5）。
 7. **向量检索**：MKG 文献 RAG 是否需要 SQLite 向量扩展（sqlite-vec 类）——Phase 1 抽取管线规模决定。
 8. **多模型路由**：医疗→MedGemma、日常→Qwen3 的真路由留待 Phase 1 后评估（计划 §4）；技术方案暂按"一次一个活动 LLM"。
+9. **Bevy 嵌入接法**：① Bevy 独立 winit 窗口嵌入 Slint 布局；② Bevy 离屏渲染 → 共享 wgpu texture → Slint 动态图像——Phase 2 前二选一（§9.5）。
+10. **移动端体渲染性能预算**：半分辨率阈值、步长策略、tile-based GPU 实测——Phase 2 前定降级矩阵（§9.5）。
+
+---
+
+## 9. 3D 渲染技术与流程
+
+本节展开 §8-3 已定的 3D 分工：**医学 3D 渲染一律走 Bevy（应用内、精细控制），Blender 仅通用 3D 建模**（无法精细控制、无移动端，不碰医学渲染）。铁律不变：重计算离线（主线 1），Bevy 只做"呈现"——渲染签名 artifact，永不分割/配准。
+
+### 9.1 三层分工
+
+```
+【离线数据层（Python，重计算）】
+  DICOM → dicom_convert.py → 体数据（格式 §8-2 待定）
+  → 分割（nnU-Net 衍生/TotalSegmentator 级）→ masks
+  → marching cubes → 网格；Elastix 配准（F5）；MPR/CPR 重建
+  → 签名 artifact（manifest + ed25519 设备身份）
+        │ 应用只读消费
+        ▼
+【应用内渲染层（Bevy，精细控制）】
+  体渲染（ray marching）+ 网格渲染（PBR）
+  交互：pan-orbit 相机、触摸手势、切割平面、标注
+  输出：截图/帧 → 签名报告（evidence 链）、Slint/X UI
+
+【通用建模层（Blender）】── 与医学无关，不碰医学数据
+  助手工具：blender-mcp / headless 脚本 → PNG 经 "images" 契约回传
+```
+
+### 9.2 为什么是 Bevy（选型依据）
+
+| 维度 | Bevy | Blender |
+|---|---|---|
+| 控制粒度 | **进程内 Rust 库**，shader 级精细控制（自定义 WESL/WGSL 管线） | 外部进程，只能离线出帧，无法与应用状态实时联动 |
+| 图形后端 | wgpu → Metal / Vulkan / DX12 / WebGPU，同一套代码 | 专有管线，不可嵌入 |
+| 移动端 | ✅ Android（`bevy_main` 入口）/ iOS（`WinitSettings::mobile()` 省电事件环） | ❌ 不可用 |
+| 许可 | MIT OR Apache-2.0（与 GPL-3.0 主程序兼容） | GPL-3.0 |
+| 语言 | Rust，与主程序同栈（类型/状态可直接共享） | Python（跨进程边界） |
+
+当前版本 **0.20.x**（wgpu 31）。相关特性：**pan-orbit 相机**（0.20 新增，CAD 式导航，天然适合体数据浏览）；**WESL**（WGSL 标准化扩展，自定义体渲染管线的基础）；**ASTC 移动端纹理压缩**。注意：Bevy 尚未 1.0，约每 3 个月一个破坏性版本——**锁定版本**进 lockfile，升级走 CI。
+
+### 9.3 两条渲染路径
+
+**A. 体渲染（volume rendering）——CT/MRI 体数据**
+
+1. 体数据 → **3D texture**（wgpu D3 维度，R32F 存 HU 值）
+2. 自定义 **WGSL ray-marching shader**：相机发射射线，沿视线采样 3D texture
+3. **传递函数**（transfer function）：HU → 颜色/不透明度（骨/软组织/血管分别映射）
+4. **MPR 切割平面**：shader 取任意平面与体数据相交——应用内实时切割，即 Blender 给不了的"精细控制"
+5. 性能：半分辨率渲染 + 早期射线终止、步长自适应；移动端利用 tile-based GPU（Apple Metal 尤其高效）
+
+**B. 网格渲染（mesh）——分割结果表面**
+
+1. 离线 **marching cubes**（scikit-image `measure.marching_cubes`）→ 三角网格，导出 **glTF**
+2. Bevy 内置 glTF 加载进场景，标准 PBR 管线
+3. 可加**逐顶点着色**（斑块 HU 值、狭窄风险热图）
+
+两条路径可叠加：网格做表面、体渲染做内部（如血管树透过组织显示）。
+
+### 9.4 端到端流程（DICOM → 屏幕）
+
+| 步骤 | 位置 | 技术 | 产物 |
+|---|---|---|---|
+| 1. 摄取 | 离线 Python | pydicom/dicom-rs（§8-1）；窗宽窗位、ECG 门控标签 | 管线友好体数据 |
+| 2. 分割 | 离线 GPU | nnU-Net 衍生/TotalSegmentator 级 | 血管/器官 masks |
+| 3. 几何化 | 离线 Python | marching cubes → glTF；Elastix 配准（F5，TRE 门禁 G-B）；MPR/CPR/MIP 重建 | 网格 + 重建切片 |
+| 4. 签名 | 离线/CI | ed25519 设备身份 + manifest（管线版本） | 签名 artifact |
+| 5. 加载 | **Bevy（应用内）** | 体数据 → 3D texture；glTF → mesh | ECS 场景 |
+| 6. 渲染交互 | **Bevy** | ray marching + PBR；pan-orbit 相机、触摸、切割平面、标注 | 实时视图 |
+| 7. 输出 | Bevy → Slint/X | 截图/帧回传，进报告（签名 + evidence 链）、轨迹图 | 报告对象 |
+
+第 5–7 步全在应用内——这是与旧路线（Blender 离线渲染帧进 X canvas）的本质区别：**渲染与应用状态同进程**，切割平面、标注、相机即时响应临床交互。
+
+### 9.5 UI 集成与降级
+
+- **桌面**：Bevy 渲染表面与 Slint 并存——两种接法待选型（§8-9）：① Bevy 独立 winit 窗口嵌入布局；② Bevy 离屏渲染 → 共享 wgpu texture → Slint 动态图像。
+- **移动端**：Bevy 原生跑 iOS/Android——旧路线"移动 3D 走离线 artifact 查看"的遗留问题就此消解；体渲染性能预算需实测（§8-10）。
+- **降级链**：Bevy 3D → Slint 原生 2D（轨迹图/报告）→ 离线重建切片 artifact 查看（与 §5.1 原则 4 一致）。
+- **X 小程序 canvas**：轨迹可视化等 2D 呈现仍走 X（canvas），3D 重视图归 Bevy（§5.2）。
+
+### 9.6 边界
+
+- **法规**：渲染是"呈现"不是"计算"，不触发器械软件声明；V-C 声明类功能仍被 G8 门禁卡住（与渲染引擎无关，§6）。
+- **Blender 保留用途**：仅通用 3D 建模（助手经 blender-mcp/headless 创作场景，PNG 经 "images" 契约回传给视觉模型）——**不碰医学数据**。
 
 ---
 

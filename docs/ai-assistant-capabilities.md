@@ -267,13 +267,13 @@ The **execution channel for scripting professional software**: the model writes 
 
 Servers are declared in `tool-policies.toml` (`[mcp.<name>]` command/args/env); each server's tools register as `<server>.<tool>` (prefixed — an MCP `read_file` cannot replace the sandboxed one). `Danger::Network` → ask by default. Example — **blender-mcp** (mcp-for-blender): install the Blender addon (`uvx mcp-for-blender install-addon`, enable it in Blender's preferences), then `[mcp.blender] command = "uvx" args = ["mcp-for-blender"]` gives the assistant `execute_blender_code` & friends — structured Blender control, far more reliable than input events for complex scenes.
 
-### 4.7 Blender — the default 3D engine (MCP + headless scripting)
+### 4.7 Blender — general 3D authoring (MCP + headless scripting)
 
-**Blender** (GPL-3.0 — license-compatible with the app) is the **default 3D path**, reached through the two existing channels: the **blender-mcp** server (§4.6: `execute_blender_code` & friends — structured control) and the **shell tool** (§4.5: `blender --background --python scene.py` — one audited command for complex scenes). PNG renders return via the `"images"` contract → a vision model *sees* its render.
+**Blender** (GPL-3.0 — license-compatible with the app) is the assistant's **general-purpose** 3D channel, reached through the two existing channels: the **blender-mcp** server (§4.6: `execute_blender_code` & friends — structured control) and the **shell tool** (§4.5: `blender --background --python scene.py` — one audited command for complex scenes). PNG renders return via the `"images"` contract → a vision model *sees* its render.
 
-- **Routing policy** (user decision, 2026-12-28): **Blender is the default** for all 3D work. The former in-process engine (sculta — a CAD polyhedral kernel) was removed: a CAD kernel is the wrong tool for medical/volume 3D work; Blender covers modeling, rendering, and — via its Python API — the offline medical 3D pipelines (mask→mesh, MPR/CPR reformation) with one consistent toolchain.
+- **Scope**: Blender is for **general 3D authoring only** — medical 3D rendering (anatomy, lesion-in-context, MPR/CPR views) is an in-app responsibility rendered by **Bevy** (real-time, precise control; Blender cannot offer precise in-app control).
 - **Prompt gating**: the 3D capability line (`CAPABILITY_3D`, `apps/chat/src/ai.rs`) is appended only while a `blender.*` MCP tool is registered and not denied — the "capability-true" rule (a denied/absent tool leaves no promise in the prompt).
-- **Platform**: Blender is an external process — 3D authoring requires it installed (desktop). Mobile keeps the text/2D paths; medical 3D artifacts are produced by the offline pipelines and viewed on-device.
+- **Platform**: Blender is an external process — general 3D authoring requires it installed (desktop). Mobile keeps the text/2D paths; medical 3D is rendered in-app by Bevy — no Blender involvement.
 
 ---
 
