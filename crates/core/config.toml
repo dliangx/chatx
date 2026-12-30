@@ -71,6 +71,7 @@ split_mode = "none"
 #   * **Gemma 3** (Google) — `Q4_K_M` GGUF.
 #   * **Qwen4-35B-A3B** (Alibaba, MoE) — big-capacity entry; see its note below.
 #   * **MedGemma-2-26B-A4B** (Google, medical MoE) — see its note below.
+#   * **Muse-Glimmer-1.5-30B** (Meta, dense vision) — see its note below.
 #
 # Models are downloaded from the **Ollama registry** (`registry.ollama.ai`),
 # not Hugging Face: Ollama's CDN is faster (Cloudflare-fronted) and the blob
@@ -94,17 +95,12 @@ split_mode = "none"
 # for that model. Tool-call workloads degenerate at high temperature
 # (repetition loops / corrupted JSON envelopes) — the catalog ships
 # temp = 0.2 for the desktop assistant models.
-[models.desktop]
-"Qwen3-4B" = "https://hf-mirror.com/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
-
 [models.desktop."Qwen3-8B"]
 url = "https://registry.ollama.ai/v2/library/qwen3/blobs/sha256:a3de86cd1c132c822487ededd47a324c50491393e6565cd14bafa40d0b8e686f"
-temp = 0.2
 
 [models.desktop."Gemma-3-4B"]
 url = "https://registry.ollama.ai/v2/library/gemma3/blobs/sha256:f06e91e18fc74295d0c781bf91622508c75655e2c18ed869d52447ffe1e667e1"
 mmproj_url = "https://registry.ollama.ai/v2/library/gemma3/blobs/sha256:7a50f9607a47389c028f2598c1f2d3e23b61913b4ce3c4a9eaaca62de1b9e098"
-temp = 0.2
 
 # Qwen4-35B-A3B (MoE) — Q4_K_M-class layer from the Ollama registry (~36 GB).
 # NOTE: despite the name, the model's total weight count is 56.8B params; "A3B"
@@ -117,7 +113,6 @@ temp = 0.2
 [models.desktop."Qwen4-35B-A3B"]
 url = "https://registry.ollama.ai/v2/library/qwen4/blobs/sha256:daea797ee6a0390bb39e5326cc8655400d2adaff038a9ef663991723546af1f5"
 mmproj_url = "https://registry.ollama.ai/v2/library/qwen4/blobs/sha256:fa3362663e3f003bf4b5af85b263beab3f9ca2deb1375b4237445cba3e159b2e"
-temp = 0.2
 
 # MedGemma-2-26B-A4B (Google's medical Gemma; MoE — 26B total params, ~4B
 # active per token, so 4B-class speed) — Q4_K_M weights (~16.4 GB) + vision
@@ -129,7 +124,19 @@ temp = 0.2
 [models.desktop."MedGemma-2-26B"]
 url = "https://hf-mirror.com/ggml-org/medgemma-2-26B-A4B-it-GGUF/resolve/main/medgemma-2-26B-A4B-it-Q4_K_M.gguf"
 mmproj_url = "https://hf-mirror.com/ggml-org/medgemma-2-26B-A4B-it-GGUF/resolve/main/mmproj-medgemma-2-26B-A4B-it-Q8_0.gguf"
-temp = 0.2
+
+# Muse-Glimmer-1.5-30B (Meta's open-weight dense 30B vision model — text +
+# image input; the model card claims up to 1M-token context) — Q4_K layer from
+# the Ollama registry (tag 30b-q4_K, ~15.7 GB, URL-verified) + vision projector
+# (~1.6 GB → image input; the vendored llama.cpp carries the muse-glimmer arch
+# and its mtmd image preprocessor). Capacity: DENSE — unlike the Qwen4 MoE
+# above, all 30B weights must be resident, so Q4 needs a ~20 GB+ RAM+VRAM pool;
+# per the model card it fits a single 24 GB card or a 32 GB Mac. The Ollama tag
+# also ships a DFlash speculative-decoding drafter (~1.9 GB); the catalog schema
+# has no draft field yet, so it is not downloaded here.
+[models.desktop."Muse-Glimmer-1.5-30B"]
+url = "https://registry.ollama.ai/v2/library/muse-glimmer-1.5/blobs/sha256:ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91"
+mmproj_url = "https://registry.ollama.ai/v2/library/muse-glimmer-1.5/blobs/sha256:7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827"
 
 [models.ios]
 "Qwen3-0.6B" = "https://registry.ollama.ai/v2/library/qwen3/blobs/sha256:7f4030143c1c477224c5434f8272c662a8b042079a0a584f0a27a1684fe2e1fa"
