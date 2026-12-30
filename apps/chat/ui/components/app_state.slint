@@ -312,10 +312,12 @@ export global AppState {
     callback create-group();
 
     // ── X mini-apps (wasm sandbox, see crates/wasmhost + x/) ────────────────
-    // Open the first plugin (x.hello) on the current tab. The page shows a
-    // status line until the first frame lands; `pump-mini-app` is driven by
-    // the AppHostView timer while the page is visible.
-    callback open-mini-app();
+    // open-mini-app(id) opens the named mini-program: `id` is the generated
+    // x-t registry's app id (e.g. "x.gui-demo"); the Discover X panel loops
+    // XTApps.apps and passes each tile's id. The overlay shows a status line
+    // until the first frame lands; `pump-mini-app` is driven by the
+    // MiniAppOverlay timer while the page is visible.
+    callback open-mini-app(string);
     callback pump-mini-app();
 
     // ── Native PDF viewer (crates/pdf, no wasm) ─────────────────────────────

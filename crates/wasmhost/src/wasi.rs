@@ -99,6 +99,8 @@ fn h_clock_res_get(env: FunctionEnvMut<HsEnv>, args: &[Value]) -> std::result::R
 
 fn h_clock_time_get(env: FunctionEnvMut<HsEnv>, args: &[Value]) -> std::result::Result<Vec<Value>, wasmer::RuntimeError> {
     let id = args[0].unwrap_i32() as u32;
+    // args[1] is the (i64) precision input; args[2] is the out-pointer.
+    let out_p = args[2].unwrap_i32() as u32 as u64;
     let Some((_, view)) = memview(&env) else {
         return errno(63);
     };
@@ -108,8 +110,7 @@ fn h_clock_time_get(env: FunctionEnvMut<HsEnv>, args: &[Value]) -> std::result::
             .map_or(0, |d| d.as_nanos() as u64),
         _ => monotonic_ns(),
     };
-    let _ = view.write(args[1].unwrap_i32() as u32 as u64, &ns.to_le_bytes());
-    let _ = view.write(args[2].unwrap_i32() as u32 as u64, &0u32.to_le_bytes());
+    let _ = view.write(out_p, &ns.to_le_bytes());
     errno(0)
 }
 
@@ -166,18 +167,83 @@ fn enosys() -> std::result::Result<Vec<Value>, wasmer::RuntimeError> {
     errno(52) // ENOSYS
 }
 
+// ── File-ish WASI surface: the sandbox opens no files, so these answer with
+// "not found / bad fd" and callers degrade gracefully (e.g. font probing falls
+// back to the embedded font collection). Signatures match what the plugin's
+// std/wasi bindings declare (verified against the actual import section).
+fn h_fd_filestat_get(_env: FunctionEnvMut<HsEnv>, _args: &[Value]) -> std::result::Result<Vec<Value>, wasmer::RuntimeError> {
+    errno(8) // EBADF — no preopened fds
+}
+
+fn h_fd_prestat_get(_env: FunctionEnvMut<HsEnv>, _args: &[Value]) -> std::result::Result<Vec<Value>, wasmer::RuntimeError> {
+    errno(8) // EBADF
+}
+
+fn h_fd_prestat_dir_name(_env: FunctionEnvMut<HsEnv>, _args: &[Value]) -> std::result::Result<Vec<Value>, wasmer::RuntimeError> {
+    errno(8) // EBADF
+}
+
+fn h_fd_read(_env: FunctionEnvMut<HsEnv>, _args: &[Value]) -> std::result::Result<Vec<Value>, wasmer::RuntimeError> {
+    errno(8) // EBADF — nothing readable (stdin is not wired)
+}
+
+fn h_path_open(_env: FunctionEnvMut<HsEnv>, _args: &[Value]) -> std::result::Result<Vec<Value>, wasmer::RuntimeError> {
+    errno(44) // ENOENT — all plugin I/O goes through the `x` imports
+}
+
+fn h_path_readlink(_env: FunctionEnvMut<HsEnv>, _args: &[Value]) -> std::result::Result<Vec<Value>, wasmer::RuntimeError> {
+    errno(44) // ENOENT
+}
+
 /// The whole `wasi_snapshot_preview1` namespace for one instance.
 pub fn wasi_namespace(store: &mut wasmer::Store, env: &FunctionEnv<HsEnv>) -> wasmer::Exports {
     wasmer::import_namespace! {
         {
-            "args_get" => Function::new_with_env(store, env, ty(3), h_args_get),
+            "args_get" => Function::new_with_env(store, env, ty(2), h_args_get),
             "args_sizes_get" => Function::new_with_env(store, env, ty(2), h_args_sizes_get),
             "environ_get" => Function::new_with_env(store, env, ty(2), h_environ_get),
             "environ_sizes_get" => Function::new_with_env(store, env, ty(2), h_environ_sizes_get),
             "clock_res_get" => Function::new_with_env(store, env, ty(2), h_clock_res_get),
-            "clock_time_get" => Function::new_with_env(store, env, ty(3), h_clock_time_get),
+            // clock_time_get(clid: i32, precision: i64, timout_out: i32) — the
+            // precision param is i64, so the all-i32 `ty()` helper doesn't fit.
+            "clock_time_get" => Function::new_with_env(
+                store,
+                env,
+                FunctionType::new(vec![Type::I32, Type::I64, Type::I32], vec![Type::I32]),
+                h_clock_time_get,
+            ),
             "fd_close" => Function::new_with_env(store, env, ty(1), h_fd_close),
             "fd_fdstat_get" => Function::new_with_env(store, env, ty(2), h_fd_fdstat_get),
+            // File-ish surface: the GUI stack's std paths reference these at
+            // link time; the sandbox opens no files, so they answer with an
+            // errno and callers degrade gracefully.
+            "fd_filestat_get" => Function::new_with_env(store, env, ty(2), h_fd_filestat_get),
+            "fd_prestat_get" => Function::new_with_env(store, env, ty(2), h_fd_prestat_get),
+            "fd_prestat_dir_name" => Function::new_with_env(store, env, ty(3), h_fd_prestat_dir_name),
+            "fd_read" => Function::new_with_env(store, env, ty(4), h_fd_read),
+            "path_open" => Function::new_with_env(
+                store,
+                env,
+                // path_open(fd, dirflags, path, path_len, oflags,
+                //            rights_base: i64, rights_inheriting: i64,
+                //            fdflags, opened_fd_out)
+                FunctionType::new(
+                    vec![
+                        Type::I32,
+                        Type::I32,
+                        Type::I32,
+                        Type::I32,
+                        Type::I32,
+                        Type::I64,
+                        Type::I64,
+                        Type::I32,
+                        Type::I32,
+                    ],
+                    vec![Type::I32],
+                ),
+                h_path_open,
+            ),
+            "path_readlink" => Function::new_with_env(store, env, ty(6), h_path_readlink),
             "fd_seek" => Function::new_with_env(
                 store,
                 env,

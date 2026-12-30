@@ -1,6 +1,17 @@
 [workspace]
 resolver = "2"
-members = ["appsdk", "hello"]
+members = ["appsdk", "canvas-demo", "gui-demo"]
+
+# Size-optimized release for wasm plugin artifacts (see x/README.md route B):
+# panic=abort drops unwinding tables, opt-level="s" + fat LTO + single codegen
+# unit shrink the Slint runtime stack. (wasm-opt -O3z on top would shrink more;
+# not required — binaryen is an optional build-machine dep.)
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
 
 [workspace.package]
 version = "0.1.0"

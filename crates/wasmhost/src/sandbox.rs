@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 
 /// One rendered frame handed back from a plugin: raw RGBA8, straight alpha,
 /// row-major, `width * height * 4` bytes.
@@ -45,6 +45,13 @@ pub struct Sandbox {
     pub log_sink: Arc<dyn Fn(&str) + Send + Sync>,
     pub frame: Mutex<Option<Frame>>,
     pub input: Mutex<Vec<InputEvent>>,
+    /// Pending synchronous compute requests: `(op, arg, reply sender)`. The
+    /// host UI thread pushes a request and blocks on its `Receiver`; the
+    /// plugin thread drains the queue on its tick loop, calls the plugin's
+    /// `compute` export and answers through the sender. Backs
+    /// [`PluginInstance::call_compute`] (the "compute-side" mini-program
+    /// ABI — see x/README.md route C).
+    compute: Mutex<Vec<(i32, i32, mpsc::Sender<i32>)>>,
     /// Set by the `wasi proc_exit` handler; the runner reports it on shutdown.
     pub exited_code: Mutex<Option<u32>>,
 }
@@ -56,6 +63,7 @@ impl Sandbox {
             log_sink,
             frame: Mutex::new(None),
             input: Mutex::new(Vec::new()),
+            compute: Mutex::new(Vec::new()),
             exited_code: Mutex::new(None),
         })
     }
@@ -90,6 +98,27 @@ impl Sandbox {
             None
         } else {
             Some(q.remove(0)) // FIFO
+        }
+    }
+
+    /// Queue a synchronous compute request `(op, arg)` for the plugin thread
+    /// to service on its next tick. `reply` is answered with the result.
+    /// Bounded (256 pending) like the input queue so a stalled plugin cannot
+    /// grow it without limit.
+    pub fn push_compute(&self, op: i32, arg: i32, reply: mpsc::Sender<i32>) {
+        let mut q = self.compute.lock().unwrap();
+        if q.len() < 256 {
+            q.push((op, arg, reply));
+        }
+    }
+
+    /// Drain all pending compute requests (FIFO) for the plugin thread.
+    pub fn take_compute(&self) -> Vec<(i32, i32, mpsc::Sender<i32>)> {
+        let mut q = self.compute.lock().unwrap();
+        if q.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut *q)
         }
     }
 

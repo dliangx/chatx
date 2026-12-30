@@ -1552,10 +1552,10 @@ pub fn run_app() {
     {
         let w = weak.clone();
         let w2 = weak.clone();
-        state.on_open_mini_app(move || {
+        state.on_open_mini_app(move |id: SharedString| {
             let Some(ui) = w.upgrade() else { return };
             if ui.get_logged_in() {
-                open_mini_app_page(&ui);
+                open_mini_app_page(&ui, Some(id.as_str()));
             }
         });
         state.on_pump_mini_app(move || {
@@ -1579,7 +1579,10 @@ pub fn run_app() {
             if let Some(f) = inst.take_frame() {
                 ah.set_frame(xhost::frame_image(&f));
                 if ah.get_status().as_str() == "starting…" {
-                    ah.set_status(SharedString::from("x.hello · running"));
+                    ah.set_status(SharedString::from(format!(
+                        "{} · running",
+                        inst.sandbox.app_id
+                    )));
                 }
             }
         });
@@ -1592,7 +1595,7 @@ pub fn run_app() {
             let had_instance = xhost::current().is_some();
             xhost::close();
             if had_instance {
-                tracing::info!("[x] x.hello: closed from overlay");
+                tracing::info!("[x] x.canvas-demo: closed from overlay");
             }
             if let Some(ui) = wc.upgrade() {
                 clear_global_overlay(&ui);
@@ -2806,7 +2809,7 @@ pub fn run_app() {
         });
     }
 
-    // P0 debug hook: CHATX_OPEN_X=hello opens the x.hello mini-app on launch
+    // P0 debug hook: CHATX_OPEN_X=canvas-demo opens the x.canvas-demo mini-app on launch
     // (verifies in-app rendering without clicking Me → Settings → "open
     // sandbox app"). Ignored when not logged in (auth screen blocks the UI).
     if let Ok(app_id) = std::env::var("CHATX_OPEN_X") {
@@ -2817,7 +2820,7 @@ pub fn run_app() {
                     tracing::info!("[x] CHATX_OPEN_X: skipping — not logged in");
                     return;
                 }
-                open_mini_app_page(&ui);
+                open_mini_app_page(&ui, None);
                 tracing::info!("[x] auto-opened {app_id} (CHATX_OPEN_X)");
             }
         });
@@ -2876,11 +2879,13 @@ fn install_bridge_sinks() {
     }));
 }
 
-/// Open the x.hello mini-app as a full-screen global overlay (P0 sandbox
-/// entry). Canvas = the chat window's logical size; the overlay renders the
-/// committed frame full-screen. Re-opening after a minimize is a no-op for
-/// the instance and just re-shows the overlay.
-fn open_mini_app_page(ui: &MainWindow) {
+/// Open a mini-program as a full-screen global overlay (sandbox entry).
+/// `app_id`: the generated registry's id (e.g. "x.gui-demo", from a Discover
+/// tile tap); `None` = the env default (see [`xhost::app_id`]). Canvas = the
+/// chat window's logical size; the overlay renders the committed frame
+/// full-screen. Re-opening after a minimize is a no-op for the instance and
+/// just re-shows the overlay.
+fn open_mini_app_page(ui: &MainWindow, app_id: Option<&str>) {
     let state = ui.global::<AppState>();
     let sf = ui.window().scale_factor().max(1.0);
     let phys = ui.window().size();
@@ -2888,7 +2893,11 @@ fn open_mini_app_page(ui: &MainWindow) {
     let ch = ((phys.height as f32) / sf).max(240.0).round() as u32;
     let dpr_x10 = (sf * 10.0).round() as u32;
     let ah = ui.global::<AppHost>();
-    let err = match xhost::open_hello(cw, ch, dpr_x10) {
+    let opened = match app_id {
+        Some(id) => xhost::open_app_as(id, cw, ch, dpr_x10),
+        None => xhost::open_app(cw, ch, dpr_x10),
+    };
+    let err = match opened {
         Ok(()) => {
             ah.set_failed(false);
             ah.set_running(true);

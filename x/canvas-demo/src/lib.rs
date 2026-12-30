@@ -1,4 +1,4 @@
-//! `x.hello` — the P0 smoke-test mini-program.
+//! `x.canvas-demo` — the P0 smoke-test mini-program.
 //!
 //! Proves the full loop: `init → tick → x_frame_commit → host Image`,
 //! including plugin `std` alloc/threads and stdout logging through the
@@ -14,7 +14,7 @@ const BOX: u32 = rgba(74, 124, 255, 255);
 const FG: u32 = rgba(238, 240, 248, 255);
 const MUTED: u32 = rgba(140, 146, 168, 255);
 
-struct HelloApp {
+struct CanvasDemoApp {
     box_x: f32,
     box_y: f32,
     vx: f32,
@@ -23,7 +23,7 @@ struct HelloApp {
 }
 
 thread_local! {
-    static APP: RefCell<Option<HelloApp>> = const { RefCell::new(None) };
+    static APP: RefCell<Option<CanvasDemoApp>> = const { RefCell::new(None) };
 }
 
 #[unsafe(no_mangle)]
@@ -34,7 +34,7 @@ pub extern "C" fn init(width: u32, height: u32, dpr_x10: u32) -> i32 {
     let h = height as f32;
     let size = (w.min(h) * 0.09).max(32.0);
     APP.with(|a| {
-        *a.borrow_mut() = Some(HelloApp {
+        *a.borrow_mut() = Some(CanvasDemoApp {
             box_x: w * 0.12,
             box_y: (h * 0.22).max(90.0),
             vx: 2.4,
@@ -43,7 +43,7 @@ pub extern "C" fn init(width: u32, height: u32, dpr_x10: u32) -> i32 {
         });
     });
     draw_frame(w * 0.12, (h * 0.22).max(90.0), size, 0, w, h);
-    appsdk::log(&format!("x.hello: init ok ({width}x{height} dpr x{dpr})"));
+    appsdk::log(&format!("x.canvas-demo: init ok ({width}x{height} dpr x{dpr})"));
     0
 }
 
@@ -88,7 +88,7 @@ pub extern "C" fn tick(dt_ms: i64) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn destroy() -> i32 {
-    appsdk::log("x.hello: destroy");
+    appsdk::log("x.canvas-demo: destroy");
     APP.with(|a| *a.borrow_mut() = None);
     0
 }
@@ -106,7 +106,7 @@ fn draw_frame(bx: f32, by: f32, size: f32, ticks: u64, w: f32, h: f32) {
     with_ctx(|ctx| {
         ctx.clear(BG);
         ctx.fill_text(24, 24, 3, "Hello, ChatX!", FG);
-        ctx.fill_text(24, 62, 2, "x.hello - the wasm sandbox is alive", MUTED);
+        ctx.fill_text(24, 62, 2, "x.canvas-demo - the wasm sandbox is alive", MUTED);
         let s = size as i32;
         ctx.fill_rect(bx as i32, by as i32, s, s, BOX);
         let line = format!("tick {ticks}   |   canvas {w:.0}x{h:.0}");

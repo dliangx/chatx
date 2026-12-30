@@ -2,14 +2,32 @@
 
 Run "mini-programs" inside the main app inside a WASM sandbox: document viewers (PDF / Excel / Word / PPT), map & location, and games. A mini-program **is not running by default** — its instance is loaded on demand (e.g. when the user opens an attachment in a chat) and torn down on close.
 
-> Status (2026-10): plan final; `x/x-m` is an empty skeleton, plugin directories and `crates/wasmhost` not yet started. Target platforms: **desktop + Android (wasmer backend) and iOS (WAMR backend)** — see §1. Related: [../README.md](../README.md) Roadmap.
+> Status (2026-12): P0 done on desktop — `x.canvas-demo` (canvas route) and `x.gui-demo` (route B: plugin-embedded Slint GUI) both run under the wasmer host (`crates/wasmhost`), verified headlessly (`cargo run -p wasmhost --example run_gui_demo`). `x/x-m` is still an empty skeleton; WAMR/iOS backend pending. Target platforms: **desktop + Android (wasmer backend) and iOS (WAMR backend)** — see §1. Related: [../README.md](../README.md) Roadmap.
+
+## Two UI routes for mini-programs
+
+| Route | What the plugin ships | UI model | Example |
+|---|---|---|---|
+| **canvas** | draws RGBA8 pixels into its own linear memory, commits via `x_frame_commit` | immediate-mode drawing (games, custom rendering) | `x/canvas-demo` |
+| **B (GUI)** | compiles its own `.slint` at build time (`slint-build`); runs a headless Slint (testing backend + software rasterizer) inside the wasm; frames flow through the same `x_frame_commit` | real Slint widget tree (layout, focus, input, bindings) | `x/gui-demo` |
+
+Both routes share one host pattern: one frame pump (`pump-mini-app`), one overlay page (`ui/x.slint`), one input queue. The host does not know or care which route a plugin uses — **zero host-side code per mini-program**. Select which one opens via `CHATX_X_APP` (default `x.canvas-demo`).
+
+Route-B plugin-side glue lives in `appsdk::gui` (feature `slint`): headless platform init, `EV_TOUCH_*`/`EV_KEY_*` → `Window::dispatch_event` mapping, mocked-clock advance per tick, snapshot → frame commit. Version coupling: `slint`, `i-slint-backend-testing` and `i-slint-core` are pinned to one exact version (=1.18.1) so a single `i-slint-core` is shared.
+
+Route-B build constraints (verified against slint 1.18.1 on wasm32-wasip1):
+* the plugin's `build.rs` must compile with `EmbedResourcesKind::EmbedForSoftwareRenderer` — fonts are pre-rasterized to a `BitmapFont` at compile time; the software renderer's runtime font query path is not reachable from plugin contexts;
+* on wasm32, runtime-loaded images (decoded document pages etc.) take the browser decode path (`web_sys`) and panic inside the sandbox — image-heavy plugins need a vendored `i-slint-core` with a wasip1-aware image gate (follow-up);
+* the host `wasi_snapshot_preview1` surface (`crates/wasmhost/src/wasi.rs`) was extended for what GUI plugins' std paths reference (`fd_filestat_get`, `fd_prestat_*`, `fd_read`, `path_open`, `path_readlink`, plus corrected `args_get`/`clock_time_get` signatures).
 
 ## Directory layout
 
 | Path | Role |
 |---|---|
 | `x/` | **Mini-program sources** (standalone cargo workspace, not merged into the main workspace) |
-| `x/appsdk` | Plugin SDK: Rust bindings for the host imports (canvas / input / fs / net / geo …) + text rasterisation primitives |
+| `x/appsdk` | Plugin SDK: Rust bindings for the host imports (canvas / input / fs / net / geo …) + text rasterisation primitives; feature `slint` adds the headless GUI route (`appsdk::gui`) |
+| `x/canvas-demo` | P0 canvas smoke plugin (immediate-mode drawing) |
+| `x/gui-demo` | Route-B GUI example: a real Slint widget tree compiled into the plugin wasm |
 | `x/pdfview` `x/sheetview` `x/docview` `x/pptview` `x/map` | The five built-in mini-programs |
 | `x/x-m` | **Mini-program management server** (crate `x-manager`: listing, upload, signature verification, distribution) |
 | `x-t/` | **Build artifacts** (gitignored): `<app_id>/<ver>/{manifest.json, app.wasm, assets/}` (+ optional per-platform AOT artifacts) |
@@ -208,13 +226,13 @@ x/map calls geo.locate() → imports.rs checks policy → host asks permission
 
 | Phase | Contents | Estimate |
 |---|---|---|
-| **P0** | `crates/wasmhost` (`WasmRuntime` trait + **wasmer backend** + limits) + `x/appsdk` + a `hello` smoke plugin end-to-end (desktop) | 2 days |
+| **P0** | `crates/wasmhost` (`WasmRuntime` trait + **wasmer backend** + limits) + `x/appsdk` + a `canvas-demo` smoke plugin end-to-end (desktop) | 2 days |
 | **P1** | `text.rs` layout foundation + `x/pdfview` + chat attachment entry + `MiniApp` subpage | 3–4 days |
 | **P2** | `x/sheetview` / `x/docview` / `x/pptview` (on the shared primitives) | 3–4 days |
 | **P3** | `x/map` (allowlisted net + location source incl. iOS CLLocation + tile cache) | 3 days |
 | **P4** | `x/x-m` server + signature/distribution chain + "Discover / Mini-programs" list page | 2–3 days |
 | **P5** | Android device regression + memory / frame-rate tuning | 2 days |
-| **P6** | **iOS**: build WAMR static lib with the Apple toolchain, `backend_wamr.rs` FFI, `hello` + `x/pdfview` on device, regression; per-plugin `wamrc` AOT if interpreter throughput falls short | 3 days |
+| **P6** | **iOS**: build WAMR static lib with the Apple toolchain, `backend_wamr.rs` FFI, `canvas-demo` + `x/pdfview` on device, regression; per-plugin `wamrc` AOT if interpreter throughput falls short | 3 days |
 
 ## 9. Risks
 

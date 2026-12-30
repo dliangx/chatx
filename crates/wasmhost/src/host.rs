@@ -1,5 +1,5 @@
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, mpsc,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -58,6 +58,10 @@ struct WasmRunner {
     f_init: TypedFunction<(u32, u32, u32), u32>,
     f_tick: TypedFunction<i64, u32>,
     f_destroy: TypedFunction<(), u32>,
+    /// Optional `compute(op, arg) -> i32` export — the synchronous
+    /// "compute-side" mini-program ABI (route C, see x/README.md). `None`
+    /// for plugins that don't export it (e.g. the canvas `canvas-demo`).
+    f_compute: Option<TypedFunction<(i32, i32), i32>>,
 }
 
 fn wasmer_err(e: impl std::fmt::Display) -> Error {
@@ -99,6 +103,11 @@ impl WasmRunner {
         let f_destroy = exports
             .get_typed_function::<(), u32>(&store, "destroy")
             .map_err(|_| Error::MissingExport("destroy".into()))?;
+        // Optional `compute(op, arg) -> i32` — the synchronous compute-side
+        // ABI (route C). Plugins without it (canvas `canvas-demo`) leave this None.
+        let f_compute = exports
+            .get_typed_function::<(i32, i32), i32>(&store, "compute")
+            .ok();
 
         let mem = exports.get_memory("memory").map_err(wasmer_err)?.clone();
         *mem_slot.lock().unwrap() = Some(mem);
@@ -110,7 +119,14 @@ impl WasmRunner {
             f_init,
             f_tick,
             f_destroy,
+            f_compute,
         })
+    }
+
+    /// Synchronously invoke the optional `compute(op, arg) -> i32` export.
+    /// `None` when the plugin does not export it.
+    fn call_compute(&mut self, op: i32, arg: i32) -> Option<i32> {
+        self.f_compute.as_ref()?.call(&mut self.store, op, arg).ok()
     }
 
     fn init(&mut self, width: u32, height: u32, dpr_x10: u32) -> Result<(), Error> {
@@ -283,6 +299,11 @@ pub fn open(
 const TICK_TARGET: Duration = Duration::from_millis(16);
 const TICK_SLICE: Duration = Duration::from_millis(4);
 
+/// Upper bound on a synchronous `call_compute` round-trip. Generous enough for
+/// a legitimately slow compute (e.g. document parsing) yet still prevents a
+/// permanent UI hang if the plugin thread dies.
+const COMPUTE_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn run_plugin_thread(
     sandbox: Arc<Sandbox>,
     bytes: Vec<u8>,
@@ -301,6 +322,16 @@ fn run_plugin_thread(
         let now = Instant::now();
         let dt_ms = now.duration_since(last).as_millis() as i64;
         last = now;
+        // Service pending synchronous compute requests (route C). The host UI
+        // thread blocks in `call_compute`; we answer each here — the plugin
+        // thread is the only thread that may touch the wasmer Store/Instance.
+        for (op, arg, reply) in sandbox.take_compute() {
+            if let Some(v) = runner.call_compute(op, arg) {
+                let _ = reply.send(v);
+            }
+            // None → plugin exports no `compute`; dropping the reply surfaces
+            // Disconnected to the blocked caller.
+        }
         if let Err(e) = runner.tick(dt_ms) {
             tracing::warn!("[x] {app_id}: tick failed ({e}); stopping instance");
             break;
@@ -328,6 +359,23 @@ impl PluginInstance {
     /// Push an input event for the plugin to drain on its next `tick`.
     pub fn push_input(&self, ev: InputEvent) {
         self.sandbox.push_input(ev);
+    }
+
+    /// Synchronously call the plugin's `compute(op, arg) -> i32` export from
+    /// the host UI thread (the "compute-side" mini-program ABI, route C).
+    ///
+    /// Blocks until the plugin thread services the request on its tick loop,
+    /// bounded by [`COMPUTE_TIMEOUT`]. Returns `Err` if the instance has
+    /// exited or the plugin does not export `compute` (the reply channel is
+    /// then dropped → `Disconnected`).
+    pub fn call_compute(&self, op: i32, arg: i32) -> Result<i32, Error> {
+        if self.settled() {
+            return Err(Error::other("plugin instance has exited"));
+        }
+        let (tx, rx) = mpsc::channel();
+        self.sandbox.push_compute(op, arg, tx);
+        rx.recv_timeout(COMPUTE_TIMEOUT)
+            .map_err(|e| Error::other(format!("compute call failed: {e}")))
     }
 
     /// Take the latest committed frame (if any).

@@ -1,0 +1,92 @@
+// x.gui-demo — GUI mini-program example (route B: plugin-embedded Slint).
+//
+// This .slint file is compiled into the plugin's wasm at build time by
+// build.rs (slint-build). At runtime it runs headlessly inside the sandbox:
+// the host's touch events are injected as Slint window events, and every
+// rendered frame is snapshotted and shipped over the existing x_frame_commit
+// ABI — so the host side is identical to canvas plugins.
+//
+// Text is Latin (the compile-time embedded bitmap font); CJK needs a bundled
+// subset font registered the same way.
+//
+// Route-B constraint (slint 1.18.1 on wasm32-wasip1): build.rs compiles this
+// file with `EmbedResourcesKind::EmbedForSoftwareRenderer`, which pre-renders
+// fonts AND images to pixel data at compile time — that is what makes text
+// work inside the sandbox (the software renderer's runtime font-collection
+// query path is not reachable from plugin contexts). Images *loaded at runtime*
+// (e.g. from decoded document pages) still take the browser decode path on
+// wasm32 and will not work until i-slint-core is vendored with a wasip1-aware
+// image gate — keep plugin UIs to shapes/text/buttons/compile-time resources.
+
+import { Button } from "std-widgets.slint";
+
+export component Demo inherits Window {
+    background: #101218;
+    property <int> counter: 0;
+    property <bool> done: false;
+
+    Text {
+        x: 0; y: 28px; width: parent.width; height: 32px;
+        text: "X GUI Demo";
+        font-size: 22px;
+        color: #eef0f8;
+        horizontal-alignment: center;
+    }
+    Text {
+        x: 0; y: 64px; width: parent.width; height: 20px;
+        text: "route B: a real Slint UI inside a wasm mini-program";
+        font-size: 12px;
+        color: #8b95a3;
+        horizontal-alignment: center;
+    }
+    Text {
+        x: 0; y: 100px; width: parent.width; height: 90px;
+        text: "\{counter}";
+        font-size: 64px;
+        color: done ? #4ade80 : #eef0f8;
+        horizontal-alignment: center;
+    }
+
+    // Button row (absolute positioning => deterministic hit targets).
+    Button {
+        x: (parent.width - 300px) / 2; y: 210px; width: 90px; height: 44px;
+        text: "- 1";
+        clicked => { counter = counter - 1; }
+    }
+    Button {
+        x: (parent.width - 90px) / 2; y: 210px; width: 90px; height: 44px;
+        text: "+ 1";
+        clicked => { counter = counter + 1; }
+    }
+    Button {
+        x: (parent.width + 210px) / 2; y: 210px; width: 90px; height: 44px;
+        text: "reset";
+        clicked => { counter = 0; }
+    }
+
+    // Custom toggle (pure shapes — the fluent CheckBox embeds an SVG
+    // checkmark, which panics on wasm32-wasip1; see the note above).
+    Rectangle {
+        x: (parent.width - 56px) / 2; y: 280px; width: 56px; height: 28px;
+        border-radius: 14px;
+        background: done ? #2f6f4f : #3a4152;
+
+        Rectangle {  // knob
+            x: done ? parent.width - 26px : 2px;
+            y: 2px; width: 24px; height: 24px; border-radius: 12px;
+            background: #eef0f8;
+        }
+
+        TouchArea {
+            clicked => { done = !done; }
+        }
+    }
+
+    Text {
+        x: 0; y: parent.height - 30px; width: parent.width; height: 20px;
+        text: done ? "done" : "tap the buttons — host input flows into Slint";
+        font-size: 11px;
+        color: #8b95a3;
+        horizontal-alignment: center;
+    }
+}

@@ -67,7 +67,7 @@ use std::collections::HashMap;
 
 /// Host-side registry of live + known plugin instances.
 ///
-/// P0: one `hello` instance at a time (the UI pumps whichever instance holds
+/// P0: one `canvas-demo` instance at a time (the UI pumps whichever instance holds
 /// a fresh frame). The registry shape supports P4's multi-instance Discover
 /// flow without rework.
 pub struct XHost {

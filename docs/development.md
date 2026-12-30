@@ -107,7 +107,7 @@ Cross-compiling from macOS needs a Linux C toolchain: `brew tap messense/macos-c
 .\scripts\build_x.ps1            # Windows
 ```
 
-Output: `x-t/<app_id>/<version>/{app.wasm,manifest.json}` (wasm32-wasip1; currently only the `hello` smoke plugin). Planning lives in [`x/README.md`](../x/README.md).
+Output: `x-t/<app_id>/<version>/{app.wasm,manifest.json}` (wasm32-wasip1; currently only the `canvas-demo` smoke plugin). Planning lives in [`x/README.md`](../x/README.md).
 
 ## Day-to-day development
 

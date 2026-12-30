@@ -73,6 +73,11 @@ apps/platform/android/build/
 # X mini-program build artifacts (built via scripts/build_x.sh)
 /x-t/
 
+# X mini-program UI mirror — generated at compile time by apps/chat/build.rs
+# (sync_x_ui): x/<app>/**/*.slint -> apps/chat/ui/x-t/<app>/. Source of truth
+# stays in x/; this is a build product, not committed.
+/apps/chat/ui/x-t/
+
 # Derived data / build products
 target/ios-derived/
 

@@ -4,11 +4,35 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-description = "ChatX mini-program (X) SDK: host-import bindings + canvas/text drawing primitives"
+description = "ChatX mini-program (X) SDK: host-import bindings + canvas/text drawing primitives (+ optional embedded-Slint GUI route)"
 
 [lib]
 # The SDK references host wasm imports; host-target test binaries can't link.
 test = false
 bench = false
 
+# GUI-route deps (route B: the plugin embeds a real Slint UI). Pinned to the
+# exact slint version the host app uses; all three must stay in lockstep.
 [dependencies]
+slint = { version = "=1.18.1", optional = true, default-features = false, features = ["std", "compat-1-18"] }
+i-slint-backend-testing = { version = "=1.18.1", optional = true }
+i-slint-core = { version = "=1.18.1", optional = true }
+
+[features]
+default = []
+# `slint` — GUI mini-programs (route B): headless Slint runtime inside the
+# plugin wasm. Canvas-only plugins (canvas-demo) leave this off and pay nothing.
+#
+# `i-slint-backend-testing` provides the headless Platform (windows with a real
+# software rasterizer => `Window::take_snapshot` yields pixels) and the mock
+# clock; `internal` unlocks `configure_test_fonts` (embedded font),
+# `renderer-software` unlocks the headless rasterizer option. Both are declared
+# features of the published crate; pinned to =1.18.1 alongside `slint` so the
+# whole stack shares one `i-slint-core`.
+slint = [
+    "dep:slint",
+    "dep:i-slint-backend-testing",
+    "dep:i-slint-core",
+    "i-slint-backend-testing/internal",
+    "i-slint-backend-testing/renderer-software",
+]

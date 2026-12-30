@@ -4,7 +4,7 @@
 #   x-t/<app_id>/<version>/app.wasm      (wasm32-wasip1)
 #   x-t/<app_id>/<version>/manifest.json (name/extension/permissions/sha256)
 #
-# P0 builds the `hello` smoke plugin only; the five document plugins (P1–P3)
+# P0 builds the `canvas-demo` smoke plugin only; the five document plugins (P1–P3)
 # get added here as their dirs land. Signatures (ed25519) are P4 (x/x-m).
 
 set -euo pipefail
@@ -20,7 +20,8 @@ build_app() {
     echo "==> $pkg ($app_id@$version)"
     local wasm
     wasm=$(cd "$X" && cargo build --release --target wasm32-wasip1 -p "$pkg" 2>&1 | tail -n0)
-    local artifact="$X/target/wasm32-wasip1/release/${pkg}.wasm"
+    # cargo sanitizes dashes in the artifact file name (gui-demo → gui_demo.wasm)
+    local artifact="$X/target/wasm32-wasip1/release/${pkg//-/_}.wasm"
     [ -f "$artifact" ] || { echo "missing: $artifact (build output):\n${wasm}"; exit 1; }
 
     local out="$OUT_ROOT/$app_id/$version"
@@ -57,7 +58,9 @@ EOF
 
 rustup target add wasm32-wasip1 >/dev/null 2>&1 || true
 
-# P0: hello only.
-build_app hello x.hello 0.1.0
+# P0: canvas-demo only.
+build_app canvas-demo x.canvas-demo 0.1.0
+# Route B GUI example: real Slint UI compiled into the plugin wasm.
+build_app gui-demo x.gui-demo 0.1.0
 
 echo "done: $OUT_ROOT"

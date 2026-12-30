@@ -1,9 +1,9 @@
-//! Headless P0 smoke: load the built `x.hello` plugin, run it a few ticks,
+//! Headless P0 smoke: load the built `x.canvas-demo` plugin, run it a few ticks,
 //! assert a frame came back, then destroy. Run with:
 //!
-//!   cargo run -p wasmhost --example run_hello [path/to/app.wasm]
+//!   cargo run -p wasmhost --example run_canvas_demo [path/to/app.wasm]
 //!
-//! (Defaults to `x-t/x.hello/0.1.0/app.wasm` at the repo root.)
+//! (Defaults to `x-t/x.canvas-demo/0.1.0/app.wasm` at the repo root.)
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -24,7 +24,7 @@ fn main() {
     eprintln!("loaded {} ({} bytes)", path.display(), bytes.len());
 
     // Canvas 640×400 @ dpr 2.
-    let inst = wasmhost::open("x.hello", bytes, 640, 400, 20)
+    let inst = wasmhost::open("x.canvas-demo", bytes, 640, 400, 20)
         .unwrap_or_else(|e| {
             eprintln!("open() failed: {e}");
             std::process::exit(1);
@@ -69,12 +69,12 @@ fn main() {
         eprintln!("close() failed: {e}");
         std::process::exit(1);
     });
-    println!("PASS: hello plugin ran init → ticks → frame → destroy cleanly");
+    println!("PASS: canvas-demo plugin ran init → ticks → frame → destroy cleanly");
 }
 
 fn default_path() -> PathBuf {
     // crate dir = <root>/crates/wasmhost → root = ../..
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     let root = here.parent().unwrap().parent().unwrap();
-    root.join("x-t/x.hello/0.1.0/app.wasm")
+    root.join("x-t/x.canvas-demo/0.1.0/app.wasm")
 }

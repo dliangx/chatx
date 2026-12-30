@@ -406,8 +406,8 @@ msgstr "Ouvrir le lecteur PDF"
 msgid "Open document viewer"
 msgstr "Ouvrir le lecteur de documents"
 
-msgid "Open sandbox app (x.hello)"
-msgstr "Ouvrir l'app sandbox (x.hello)"
+msgid "Open sandbox app (x.canvas-demo)"
+msgstr "Ouvrir l'app sandbox (x.canvas-demo)"
 
 msgid "This document has no readable content."
 msgstr "Ce document ne contient aucun contenu lisible."

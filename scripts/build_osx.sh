@@ -141,12 +141,12 @@ if [ -x "$ROOT/scripts/build_x.sh" ]; then
   echo "==> building X mini-app (x-t/)"
   chmod +x "$ROOT/scripts/build_x.sh" 2>/dev/null || true
   bash "$ROOT/scripts/build_x.sh" || echo "   (build_x.sh failed — X page will be unavailable)"
-  if [ -f "$ROOT/x-t/x.hello/0.1.0/app.wasm" ]; then
+  if [ -f "$ROOT/x-t/x.canvas-demo/0.1.0/app.wasm" ]; then
     rm -rf "$APP/Contents/Resources/x-t"
     cp -R "$ROOT/x-t" "$APP/Contents/Resources/x-t"
     echo "    -> bundled x-t/ into Resources ($(du -sh "$APP/Contents/Resources/x-t" | awk '{print $1}'))"
   else
-    echo "   (x-t/x.hello artifact absent — X extension page will report missing wasm)"
+    echo "   (x-t/x.canvas-demo artifact absent — X extension page will report missing wasm)"
   fi
 fi
 

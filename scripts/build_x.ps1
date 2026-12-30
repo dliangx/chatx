@@ -3,7 +3,7 @@
 #   x-t/<app_id>/<version>/app.wasm      (wasm32-wasip1)
 #   x-t/<app_id>/<version>/manifest.json (name/extension/permissions/sha256)
 #
-# P0 builds the `hello` smoke plugin only; the five document plugins (P1–P3)
+# P0 builds the `canvas-demo` smoke plugin only; the five document plugins (P1–P3)
 # get added here as their dirs land. Signatures (ed25519) are P4 (x/x-m).
 #
 # Usage:
@@ -97,8 +97,8 @@ if ($LASTEXITCODE -ne 0) {
     Err "Failed to add wasm32-wasip1 target"
 }
 
-# P0: hello only.
-Build-App -Pkg "hello" -AppId "x.hello" -Version "0.1.0"
+# P0: canvas-demo only.
+Build-App -Pkg "canvas-demo" -AppId "x.canvas-demo" -Version "0.1.0"
 
 Write-Host ""
 Ok "done: $OutRoot"

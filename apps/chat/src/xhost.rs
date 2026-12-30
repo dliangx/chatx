@@ -1,6 +1,6 @@
 //! X mini-app (wasm sandbox) bridge for the chat UI.
 //!
-//! Owns at most one live `wasmhost::PluginInstance` at a time (P0: x.hello).
+//! Owns at most one live `wasmhost::PluginInstance` at a time (P0: x.canvas-demo).
 //! The page side (`ui/x.slint`) polls `pump-mini-app` on a 16 ms timer;
 //! each pump pulls the latest committed frame out of the sandbox and sets it
 //! onto the `AppHost` global. Popping the page drives `close()`.
@@ -20,7 +20,18 @@ pub fn current() -> Option<Arc<PluginInstance>> {
     INST.lock().unwrap().clone()
 }
 
-/// Locate the built `x.hello` artifact (`scripts/build_x.sh` output).
+/// Which mini-program the "open sandbox app" entry loads: `CHATX_X_APP` env
+/// override (e.g. `x.gui-demo`), default `x.canvas-demo`. Artifacts live at
+/// `x-t/<app_id>/0.1.0/app.wasm` (see scripts/build_x.sh).
+pub fn app_id() -> String {
+    std::env::var("CHATX_X_APP").unwrap_or_else(|_| "x.canvas-demo".into())
+}
+
+fn rel_wasm_for(app_id: &str) -> String {
+    format!("x-t/{}/0.1.0/app.wasm", app_id)
+}
+
+/// Locate the built plugin artifact (`scripts/build_x.sh` output).
 ///
 /// Probe order:
 ///   1. The cwd — covers `cargo run` from the repo root (dev layout, where
@@ -31,8 +42,8 @@ pub fn current() -> Option<Arc<PluginInstance>> {
 ///      to `/Applications` or another machine.
 ///   3. Walking up from the executable's directory — covers any other host
 ///      layout where the exe is somewhere under the repo.
-fn find_hello_wasm() -> Result<PathBuf, String> {
-    let rel = PathBuf::from("x-t/x.hello/0.1.0/app.wasm");
+fn find_app_wasm(rel: &std::path::Path) -> Result<PathBuf, String> {
+    let rel = rel.to_path_buf();
     let mut bases: Vec<PathBuf> = Vec::new();
     if let Ok(d) = std::env::current_dir() {
         bases.push(d);
@@ -63,28 +74,37 @@ fn find_hello_wasm() -> Result<PathBuf, String> {
             return Ok(c);
         }
     }
-    Err(
-        "x-t/x.hello/0.1.0/app.wasm not found — run scripts/build_x.sh from the repo root"
-            .into(),
+    Err(format!(
+        "{} not found — run scripts/build_x.sh from the repo root",
+        rel.display()
     )
+    .into())
 }
 
-/// Start the x.hello plugin at the given canvas size (canvas px + dpr × 10).
-/// No-op if an instance is already live (page is re-entered quickly).
-pub fn open_hello(width: u32, height: u32, dpr_x10: u32) -> Result<(), String> {
+/// Start the mini-program selected by the [`app_id`] env override (default
+/// `x.canvas-demo`) at the given canvas size. No-op if an instance is already live.
+pub fn open_app(width: u32, height: u32, dpr_x10: u32) -> Result<(), String> {
+    open_app_as(&app_id(), width, height, dpr_x10)
+}
+
+/// Start the named mini-program (`x-t/<app_id>/0.1.0/app.wasm`) at the given
+/// canvas size (canvas px + dpr × 10). `app_id` is the generated registry's
+/// id (e.g. "x.gui-demo" — a Discover tile tap passes it). No-op if an
+/// instance is already live (page is re-entered quickly).
+pub fn open_app_as(app_id: &str, width: u32, height: u32, dpr_x10: u32) -> Result<(), String> {
     if current().is_some() {
         // Re-opened before the old one was released; keep the live one.
         return Ok(());
     }
-    const ASSET: &str = "x-t/x.hello/0.1.0/app.wasm";
+    let asset = rel_wasm_for(app_id);
     // Primary path: read via the JNI asset bridge (APK `assets/`).
     // Fallback: a plain filesystem probe (covers the Java `installAssets`
     // copy into the app-private files dir, and desktop dev layouts).
-    let bytes = if let Some(b) = bridge::read_asset(ASSET) {
+    let bytes = if let Some(b) = bridge::read_asset(&asset) {
         tracing::info!("[x] read_asset hit: {} bytes", b.len());
         b
     } else {
-        let path = match find_hello_wasm() {
+        let path = match find_app_wasm(std::path::Path::new(&asset)) {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!("[x] filesystem probe failed: {e}");
@@ -96,7 +116,7 @@ pub fn open_hello(width: u32, height: u32, dpr_x10: u32) -> Result<(), String> {
         tracing::info!("[x] loaded via fs: {} bytes", b.len());
         b
     };
-    let inst = wasmhost::open("x.hello", bytes, width, height, dpr_x10)
+    let inst = wasmhost::open(app_id, bytes, width, height, dpr_x10)
         .map_err(|e| {
             tracing::warn!("[x] wasmhost::open failed: {e}");
             e.to_string()

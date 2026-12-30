@@ -406,8 +406,8 @@ msgstr "PDFビューアーを開く"
 msgid "Open document viewer"
 msgstr "ドキュメントビューアーを開く"
 
-msgid "Open sandbox app (x.hello)"
-msgstr "サンドボックスアプリ（x.hello）を開く"
+msgid "Open sandbox app (x.canvas-demo)"
+msgstr "サンドボックスアプリ（x.canvas-demo）を開く"
 
 msgid "This document has no readable content."
 msgstr "このドキュメントには読み取り可能な内容がありません。"

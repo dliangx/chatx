@@ -406,8 +406,8 @@ msgstr "فتح عارض PDF"
 msgid "Open document viewer"
 msgstr "فتح عارض المستندات"
 
-msgid "Open sandbox app (x.hello)"
-msgstr "فتح تطبيق صندوق الرمل (x.hello)"
+msgid "Open sandbox app (x.canvas-demo)"
+msgstr "فتح تطبيق صندوق الرمل (x.canvas-demo)"
 
 msgid "This document has no readable content."
 msgstr "لا يحتوي هذا المستند على محتوى قابل للقراءة."

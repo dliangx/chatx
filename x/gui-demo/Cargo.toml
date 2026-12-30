@@ -1,0 +1,22 @@
+[package]
+name = "gui-demo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+description = "x.gui-demo — GUI mini-program example: a real Slint UI compiled into the plugin wasm (route B)"
+
+[lib]
+# `cdylib` → `gui-demo.wasm`. Not an `rlib`: plugins link wasm32 host imports
+# that can never link on a native host, so the crate must never be pulled into
+# a host test binary either.
+crate-type = ["cdylib"]
+test = false
+bench = false
+
+[dependencies]
+appsdk = { path = "../appsdk", features = ["slint"] }
+slint = { version = "=1.18.1", default-features = false, features = ["std", "compat-1-18"] }
+
+[build-dependencies]
+slint-build = { version = "=1.18.1", features = ["renderer-software"] }

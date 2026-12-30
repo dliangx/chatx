@@ -406,8 +406,8 @@ msgstr "打开 PDF 阅读器"
 msgid "Open document viewer"
 msgstr "打开文档阅读器"
 
-msgid "Open sandbox app (x.hello)"
-msgstr "打开沙盒应用 (x.hello)"
+msgid "Open sandbox app (x.canvas-demo)"
+msgstr "打开沙盒应用 (x.canvas-demo)"
 
 msgid "This document has no readable content."
 msgstr "文档没有可读内容。"

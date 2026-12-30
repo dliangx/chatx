@@ -11,10 +11,15 @@
 //!
 //! The plugin must still export the three lifecycle entry points
 //! `init(width, height, dpr_x10)` / `tick(dt_ms)` / `destroy()` from its own
-//! crate (see `x/hello`).
+//! crate (see `x/canvas-demo`).
 
 pub mod ctx;
 pub mod draw;
+
+// Route B (GUI mini-programs): headless Slint runtime inside the plugin wasm.
+// Off by default — canvas-only plugins never pay for it.
+#[cfg(feature = "slint")]
+pub mod gui;
 
 pub use ctx::{Ctx, rgba};
 

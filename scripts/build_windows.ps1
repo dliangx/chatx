@@ -449,7 +449,7 @@ foreach ($Variant in $Variants) {
         Copy-Item -Recurse -Force $XDir (Join-Path $Stage "x-t")
         Ok "bundled x-t/ into the package"
     } else {
-        Write-Host "   (x-t/x.hello artifact absent — X extension page will report missing wasm)" -ForegroundColor Yellow
+        Write-Host "   (x-t/x.canvas-demo artifact absent — X extension page will report missing wasm)" -ForegroundColor Yellow
     }
 
     $Zip = Join-Path $OutDir ("chatx-x64-{0}-{1}-windows.zip" -f $Mode, $Variant)

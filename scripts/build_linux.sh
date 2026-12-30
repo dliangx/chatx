@@ -187,12 +187,12 @@ rm -rf "$OUT_DIR"; mkdir -p "$OUT_DIR"
 install -m 0755 "$BIN" "$OUT_DIR/chatx"
 
 HAVE_X=0
-if [ -f "$ROOT/x-t/x.hello/0.1.0/app.wasm" ]; then
+if [ -f "$ROOT/x-t/x.canvas-demo/0.1.0/app.wasm" ]; then
   cp -R "$ROOT/x-t" "$OUT_DIR/x-t"
   HAVE_X=1
   echo "    -> bundled x-t/ ($(du -sh "$OUT_DIR/x-t" | awk '{print $1}'))"
 else
-  echo "   (x-t/x.hello artifact absent — X extension page will report missing wasm)"
+  echo "   (x-t/x.canvas-demo artifact absent — X extension page will report missing wasm)"
 fi
 
 cat > "$OUT_DIR/chatx.desktop" <<'DESK'
