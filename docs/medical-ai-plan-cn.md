@@ -37,6 +37,7 @@
 | X WASM 小程序运行时 | 🟡 P0 冒烟 | `crates/wasmhost`、`x/` |
 | **医学知识图谱（MKG）** | ❌ 新建 | `crates/mkg`（§3.1） |
 | **DHSSM 状态引擎** | ❌ 新建 | `crates/dhssm`（§3.2） |
+| **PHR 三清单 + 照护计划引擎** | ❌ 新建 | §3.9、§3.10 |
 | **药理学数据库 + 推理链** | ❌ 新建 | 数据 + `crates/mkg`（§3.3） |
 | **解剖模型与配准** | ❌ 新建（分级） | §3.4 |
 | **血管影像管线（CTA 分割/定量）** | ❌ 新建（分级） | §3.7 |
@@ -90,11 +91,15 @@
 
 ## 3. 核心组件设计
 
+> 整理约定：每个组件按 **总序**（定位与作用）→ **小结介绍**（包含什么：数据/工具/分级）→ **实现原理**（怎么做到：模式/模块/算法/数据流）展开。
+
 ### 3.1 医学知识图谱——`crates/mkg`（S1）
 
-**存储**：SQLite（现有 sqlx-sqlite 栈——**不用 Neo4j、不新增数据库依赖**）。表：`nodes(id, type, label, terminologies)`，type ∈ {anatomical_structure, disease, symptom, sign, examination, drug, target, gene, variant, pathway, tissue}；`edges(src, dst, relation, weight, evidence_id)`，relation ∈ {causes, produces, indicates, contraindicates, targets, inhibits, located_in, part_of, treats, interacts_with}；`evidence(id, source, citation, url, extracted_by, reviewed)`。图查询用 `WITH RECURSIVE` CTE（多跳链：症状 → 疾病 → 药物 → 靶点）。
+**总序**：S1 知识底座，神经符号推理的"符号结构"半边——MKG 提供*有根据的结构*（每条链边携带证据引用），MedGemma 2 提供假设生成、叙述与缺口检测。价值：诊断推理有可追溯结构而非模型自由联想；**未经审核的边永不进入加权图**。
 
-**内容来源**（许可是决策门禁，§5）：
+**小结介绍**：
+- **存储**：SQLite（现有 sqlx-sqlite 栈——**不用 Neo4j、不新增数据库依赖**）。表：`nodes(id, type, label, terminologies)`，type ∈ {anatomical_structure, disease, symptom, sign, examination, drug, target, gene, variant, pathway, tissue}；`edges(src, dst, relation, weight, evidence_id)`，relation ∈ {causes, produces, indicates, contraindicates, targets, inhibits, located_in, part_of, treats, interacts_with}；`evidence(id, source, citation, url, extracted_by, reviewed)`；`review_queue`（抽取审核队列，见实现原理）。
+- **内容来源**（许可是决策门禁，§5）：
 
 | 来源 | 内容 | 许可状态 |
 |---|---|---|
@@ -105,48 +110,86 @@
 | SNOMED CT / UMLS | 完整术语覆盖 | **需会员/许可——决策门禁** |
 | 文献抽取 | MedGemma 2 从开放获取论文（PMC-OA 类）拉取的关系 | MedGemma 输出 + 人工审核队列 |
 
-**推理模型**：神经符号。MKG 提供*有根据的结构*（每条链边携带证据引用）；MedGemma 2 在图上做假设生成（哪些链能解释这份表现）、叙述与缺口检测（"图中没有 X 的边——标记待审"）。抽取管线：MedGemma 辅助的文献关系抽取 → 候选边 → **人工审核队列**（S6 学习闭环由此开始；未经审核的边不进入加权图）。
+- **暴露的工具**：`mkg_query`（链查询）、`mkg_explain`（支持/反驳链）——完整契约见 §3.12 总表。
 
-**暴露的工具**：`mkg_query`（链查询：`{from, relation?, depth, limit}` → 带证据的路径）、`mkg_explain`（给定候选诊断，返回支持/反驳链）。
+**实现原理**：
+
+```
+crates/mkg/
+├── schema.rs     # 节点/边类型枚举——type/relation 为固定集合，编译期约束
+├── store.rs      # nodes/edges/evidence/review_queue 读写（sqlx；静态加密沿用既有模式）
+├── query.rs      # WITH RECURSIVE CTE 多跳链查询（mkg_query 后端：症状 → 疾病 → 药物 → 靶点）
+├── explain.rs    # 支持/反驳链组装（mkg_explain 后端）
+└── seed/         # build_mkg.py 产物导入（MeSH/DrugCentral/WHO 子集 + manifest 签名）
+```
+
+- **图查询**：`WITH RECURSIVE` CTE 多跳链——不引入图数据库，SQLite 够用（§2 选型纪律）。
+- **抽取管线与审核队列（S6 闭环）**：MedGemma 辅助文献关系抽取（约束解码产出 `{src, dst, relation, citation}` 候选）→ 候选边落 `review_queue(id, src, dst, relation, evidence_id, status(pending/approved/rejected), reviewer, decided_at)` → 人工审核（临床治理结构，§9.1）→ **仅 approved 边进入加权图**；拒绝理由回流为抽取提示的少样本示例（学习闭环由此开始）。
+- **缺口检测**：模型声明"图中没有 X 的边"→ 自动写入 review_queue 候选——需求驱动的图生长。
+- **边权重**：weight 是数据（版本化、可审计），初值 1.0，经审核结果与结局反馈（§10.8）调整——不在逻辑中硬编码。
 
 ### 3.2 DHSSM——`crates/dhssm`（S3/S4，量化状态模型）
 
-用户的核心洞见：疾病不是一条依赖边；它是**量化状态空间中的一条轨迹**。设计分两层，确定性优先：
+**总序**：用户的核心洞见——疾病不是一条依赖边，而是**量化状态空间中的一条轨迹**。作用五条：① **风险轨迹**——分散的体征/化验/影像变量 → 每患者时间序列 → 发病窗口预测，纵向增长率（动脉瘤 mm/年、eGFR 斜率）往往比单次测量更有临床意义；② **机制解释**——driving_paths 回答"为什么会得病"，由拟合系数 + MKG 机制边生成，而非 LLM 自由发挥；③ **决策支撑**——为 drug_recommend 与照护计划引擎（目标状态 + 干预触发，§3.10）提供量化基础；④ **可审计性**——阈值/系数全部是版本化数据，S5 可解释性的地基；⑤ **主权**——app 只运行参数，永不端上训练。设计分两层，确定性优先：
 
-**第 1 层——确定性状态引擎（现在即可构建，完全可审计）**：
-- 每患者状态向量模式：`x(t) = [BP_s, BP_d, HbA1c, CRP, BMI, Stress, Sleep, SpO2, Age, Smoking, Activity…]`（对话中的标准化变量表），以时间序列存入 SQLite（`states(patient_id, var, value, unit, t, source)`）。
-- 动力学第 1 层 = **显式规则方程 + 临界阈值**：`dx/dt` 用拟合的线性/SEM 风格系数近似，以版本化参数文件（TOML）随附；临界点规则（如 `BP≥140 ∧ CRP≥10 ∧ BMI≥25 → 高 MI 风险`）确定性求值；趋势算子（导数、移动平均、拐点检测）→ "风险轨迹"输出 + 发病窗口预测。
-- 个体参数 θ（代谢率、炎症敏感性）按患者从自身历史估计（简单贝叶斯更新/最小二乘——纯 Rust，无需端上训练框架）。
-- 每个阈值与系数都是**数据，版本化且可审计**——这正是让实体推理可审核（S5）、可归因（§3.5）的关键。
+**小结介绍**（两层设计，确定性优先）：
+- **第 1 层——确定性状态引擎（现在即可构建，完全可审计）**：每患者状态向量 `x(t) = [BP_s, BP_d, HbA1c, CRP, BMI, Stress, Sleep, SpO2, Age, Smoking, Activity…]`（对话中的标准化变量表），以时间序列存入 SQLite（`states(patient_id, var, value, unit, t, source)`）；动力学 = 显式规则方程 + 临界阈值（如 `BP≥140 ∧ CRP≥10 ∧ BMI≥25 → 高 MI 风险`），`dx/dt` 用拟合的线性/SEM 风格系数近似（版本化参数 TOML）；趋势算子（导数、移动平均、拐点检测）→ 风险轨迹 + 发病窗口预测；每患者 θ（代谢率、炎症敏感性）从自身历史估计（贝叶斯更新/最小二乘——纯 Rust，无端上训练框架）；每个阈值与系数都是**数据，版本化且可审计**——这正是让实体推理可审核（S5）、可归因（§3.5）的关键。
+- **第 2 层——拟合动态模型（离线，Phase 1+）**：非线性动力学（LSTM/SEM/贝叶斯状态空间）在开放纵向数据上**离线**拟合（NHANES 公开；MIMIC-IV 需 PhysioNet 资质认证；Framingham/UK Biobank 需申请），导出为 app 应用的参数文件；App *运行*模型，从不在端上训练——与本地优先、HAI-DEF、“医疗数据不出设备”的主权叙事一致。
+- **输出契约**：`dhssm_predict(patient, horizon)` → `{risk_score, onset_window, driving_paths: [(variable → mechanism → outcome)], intervention_points[]}`——驱动路径即"为什么会得病"机制解释，而非自由发挥的 LLM 散文。
+- **暴露的工具**：`dhssm_track`（写入状态时间序列：体征/化验/影像量化变量）、`dhssm_predict`——注册为 registry 普通项，自动获得清单注入、三态权限、强制审计、语法约束与错误反馈自校正（§2 框架层模型无关）。
 
-**第 2 层——拟合动态模型（离线，Phase 1+）**：非线性动力学（LSTM/SEM/贝叶斯状态空间）在开放纵向数据上**离线**拟合（NHANES 公开；MIMIC-IV 需 PhysioNet 资质认证；Framingham/UK Biobank 需申请），导出为 app 应用的参数文件。App *运行*模型，从不在端上训练——与本地优先、HAI-DEF、"医疗数据不出设备"的主权叙事一致。
+**实现原理**（叶子 crate，依赖方向 `crates/{mkg,dhssm} ← apps/cli`，不反向依赖 apps）：
 
-**输出契约**：`dhssm_predict(patient, horizon)` → `{risk_score, onset_window, driving_paths: [(variable → mechanism → outcome)], intervention_points[]}`。驱动路径正是对话中要求的"为什么会得病"机制解释——由拟合系数 + MKG 机制边生成，而非自由发挥的 LLM 散文。
+```
+crates/dhssm/
+├── schema.rs      # 状态变量定义（名称/单位/正常范围/类型）——本身也是数据
+├── store.rs       # states 表读写（sqlx migration；静态加密沿用既有模式）
+├── dynamics.rs    # L1：规则方程 + 阈值求值 + 趋势算子（导数/移动平均/拐点）
+├── estimate.rs    # 每患者 θ：贝叶斯更新/最小二乘（纯 Rust，无训练框架）
+├── trajectory.rs  # 风险轨迹 + 发病窗口 + driving_paths 组装
+├── predict.rs     # dhssm_predict 输出契约
+└── params/        # 版本化 TOML 系数/阈值文件（include! 进二进制）
+```
+
+- **L2 拟合管线（`scripts/fit_dhssm.py`，Phase 1+）**：输入 = 开放纵向数据（NHANES 公开分期；MIMIC-IV/Framingham/UK Biobank 受 G3 门禁 §5）；方法 = L1 线性/SEM 系数拟合（按队列）+ 阈值标定（临床先验 → 审核队列），L2 非线性状态空间（按器官路径）；输出 = 参数 TOML + manifest 签名 → 随 app 版本或 x-m 签名增量分发；验证 = 留出纵向数据分期预测发病窗口 + 临床医生合理性评价（M2 退出标准）；环境 uv/lockfile 固定可复现（§8-4）。
+- **集成点**（横切，无新基础设施）：影像量化变量进状态向量（§3.7 决策 3）；PRS/遗传先验（§11）作静态先验；结局采集（§10.8）馈入校准；照护计划引擎建立在轨迹之上（§3.10）。**验证**：L2 效度验证通过前风险数字按"指标"呈现，通过后才按"预测"呈现（§8-5）。
 
 ### 3.3 药理学推理链（S3）
 
-对话中的六步链，实现为数据 + 一个工具：
+**总序**：S3 治疗决策——把"病灶在哪"翻译成"用什么药、多大剂量、何时用、怎么监测"。确定性部分在 Rust 中计算（可审计、零幻觉），MedGemma 负责叙述与开放情形。
+
+**小结介绍**：
+- **数据**：药物–靶点–组织映射（DrugCentral/ChEMBL）、PK 参数（清除率、半衰期、组织穿透）、DDI 矩阵、指南抗生素表（对话中的肺实质表成为种子示例）、PGx 基因型规则（§11.2）。
+- **工具** `drug_recommend`：`{location/tissue, infection type?, patient factors (renal/hepatic function, age, allergies, current meds)} → [{drug, dose, route, timing, expected tissue concentration, mechanism, side-effect risk, monitoring}]`——每条建议都引用其证据（指南 + PK 来源 + DDI 检查）。
+
+**实现原理**：
 
 ```
 病灶部位 → 组织类型 → 灌注/代谢 → 药物分布（PK/PD）
    → 靶点激活 → 可执行建议
 ```
 
-- 数据：药物–靶点–组织映射（DrugCentral/ChEMBL）、PK 参数（清除率、半衰期、组织穿透）、DDI 矩阵、指南抗生素表（对话中的肺实质表成为种子示例）。
-- 工具 `drug_recommend`：`{location/tissue, infection type?, patient factors (renal/hepatic function, age, allergies, current meds)} → [{drug, dose, route, timing, expected tissue concentration, mechanism, side-effect risk, monitoring}]`——每条建议都引用其证据（指南 + PK 来源 + DDI 检查）。
-- 确定性部分（DDI 检查、经 `clinical_calc` 的肾功能剂量调整）在 Rust 中计算；MedGemma 负责叙述与开放情形。`clinical_calc` 工具在此作为给药引擎并入。
+- 六步链实现为数据 + 一个工具；DDI 矩阵/抗生素表/PGx 规则全部是版本化数据（与 §3.2 `params/` 同模式），不在逻辑中硬编码。
+- 建议输出的分类（OTC/处方药信息/实际处方）**结构性地携带处方边界**（§10.7），而非免责声明页脚。
+- 确定性部分（DDI 检查、肾功能剂量调整）经 `clinical_calc`（§3.11）计算；模型叙述与开放情形。
 
 ### 3.4 解剖模型与配准（S2，分级——最难的问题）
 
-对话正确地排序：图像到模型的配准（体位/呼吸/尺度/多模态）是最难的组件。诚实分级：
+**总序**：S2 空间基础。对话正确地排序：图像到模型的配准（体位/呼吸/尺度/多模态）是最难的组件——诚实分级，每级有独立门禁与回退。
+
+**小结介绍**（分级）：
 
 - **Stage A（Phase 1）：2D 定位**——MedGemma 2 视觉读附件图像；`report_extract` 产出带 2D 标注的结构化发现（区域标签来自 MKG 解剖节点："右下叶后段"）。不做 3D 配准；解剖*语义*来自 MKG 的 `part_of` 层级（肺叶 → 段 → 亚段），以标准化命名解决对话中"解剖语义不清"的难题。
 - **Stage B（Phase 2）：离线 3D**——开放解剖模型（3D Slicer 示例数据、Visible Human 衍生数据集——许可核查）+ ITK/Elastix 配准**离线**运行（`scripts/` 中 Python 管线），产出每患者解剖坐标输出供 app 作为数据消费。
 - **Stage C（Phase 3+）：应用内配准**——仅当 Stage B 证明临床价值后才做；3D 视图由 Bevy 应用内实时渲染（mask→网格、MPR/CPR 重建），实现病灶与解剖情境的可视化。
 
+**实现原理**：Stage A = MedGemma 视觉读片 + `report_extract` 结构化 + MKG `part_of` 层级提供解剖语义；Stage B = `register_3d.py` 离线 ITK/Elastix → 每患者解剖坐标 artifact（TRE 门禁 G-B，§12.4）；Stage C = Bevy 应用内渲染（技术方案 §9）。回退：配准失败 → 仅 2D 声明（§12.4）。
+
 ### 3.5 可解释报告与责任闭环（S5 + 责任）
 
-每个诊断输出都是**报告对象**，而非散文：
+**总序**：S5 可解释性 + 责任闭环——每个诊断输出都是可追溯、可审计、可归因的**报告对象**，而非散文；构建在现有机制上，而非新密码学。
+
+**小结介绍**：每个诊断输出都是**报告对象**，而非散文：
 
 ```
 report = {
@@ -164,21 +207,34 @@ report = {
 - 渲染为：聊天消息（现有气泡合成器 + Typst 公式）、可导出 PDF（X pdfview 或报告渲染器）、轨迹图（X 小程序 canvas / 离线 Plotly 等价物）。
 - 置信度 + "需人工复核"标记是结构化字段，而非凭感觉——部署模式（§6）决定是否由人工签核。
 
+**实现原理**：
+- `reports` 表（migration）：`reports(id, patient_id, kind, object_json, signature, device_key, timestamp, audit_log_ref, model_version, kb_version)`——报告对象整体入库并签名；审计日志反向引用。
+- ed25519 签名复用设备身份（现有机制，非新密码学）；部署模式门禁 = 场景 × 辖区 → autonomous/review-required 决策表（版本化数据），`apps/chat/medical.rs` 组装报告时强制执行——review-required 模式强制"需人工复核"字段并打开医师会签路径。
+- 渲染路径共享同一报告对象：聊天气泡 + Typst 公式、PDF 导出、轨迹图——渲染差异不产生内容差异。
+
 ### 3.6 采集：结构化问诊流
 
+**总序**：S2 采集入口——临床路径模板驱动的引导式问诊；模型决定"问什么"，确定性层保底（红旗置于模型*之前*，绝不依赖模型自觉）。
+
+**小结介绍**：
 - 临床路径驱动的引导式问诊（WHO/NICE 风格模板作为 MKG 数据）：实体基于当前证据状态问下一个问题（MedGemma 2 对 `mkg_query` 的工具调用决定缺什么："无 SpO2 → 询问/检查"）。
 - 语音采集复用现有环（VAD → ASR → 文本）；E4B 的原生医疗音频输入（GEMMA4A）是未来升级路径（Metal/Vulkan 上未验证——Phase 1 结束前做验证性试验）。
 - 确定性红旗检测器保留：硬编码关键词/正则层置于模型*之前*，绝不依赖模型自觉。
 
+**实现原理**：
+- `inquiry_next` 契约：`{state?, complaint?}` → 下一问/检查建议；模板（WHO/NICE 风格）是版本化 MKG 数据（§3.1），问诊进度 = 证据状态机（哪些槽位已填 → 缺什么）。
+- `red_flag_scan`：`{text}` → `{hits: [{rule, severity, action}]}`；语料是版本化数据，召回率是 M1 退出标准（§6）；命中 → 急救响应流程（F7'）**强制触发，不经模型自觉**。
+- 完整契约见 §3.12 总表。
+
 ### 3.7 血管影像管线——CTA 分割、重建、定量（S2 扩展，分级）
 
-血管分析（冠脉 CTA、主动脉/颈动脉/外周 CTA/MRA）是上述所有内容的**不同计算物种**：它需要体素级分割与形态测量。MedGemma 2 或任何 LLM 都不提供这个——模型的"体数据"输入是切片帧（§1.1），语言模型做不了形态测量。按项目根本原则（确定性计算走工具/管线；模型负责叙述），血管路径是**离线 ML 管线 → Rust 定量工具 → 模型叙述**，分级方式与 §3.4 完全一致：
+**总序**：血管分析（冠脉 CTA、主动脉/颈动脉/外周 CTA/MRA）是上述所有内容的**不同计算物种**：它需要体素级分割与形态测量。MedGemma 2 或任何 LLM 都不提供这个——模型的"体数据"输入是切片帧（§1.1），语言模型做不了形态测量。按项目根本原则（确定性计算走工具/管线；模型负责叙述），血管路径是**离线 ML 管线 → Rust 定量工具 → 模型叙述**，分级方式与 §3.4 完全一致：
 
 - **V-A（Phase 1，无器械声明）：2D 阅片 + 确定性测量辅助**——CT/MR 切片以 mmproj 帧进入；MedGemma 做系统性切片阅片（测试用例 H 模式），`report_extract` 用 MKG 解剖标签结构化发现。定量**仅为算术**：`vasc_measure` 从放射科报告或手工卡尺直径计算狭窄 %、从报告的 Agatston 评分计算钙化负荷、从给定测量值计算动脉瘤直径、按 Lung-RADS 标准数据（§10.5）评估结节尺寸。不自动分割、不自动出声明。
 - **V-B（Phase 2+，合作门禁）：离线分割 + 重建**——`scripts/segment_vessels.py`（与 `register_3d.py` 相同的离线模式）：TotalSegmentator 级预训练分割器 + nnU-Net 衍生模型，在公开冠脉/主动脉 CTA 集合与 MICCAI 挑战赛训练数据上微调（许可核查 → **G8**）。输出是 app 消费的**数据 artifact**：血管 mask/中心线、MPR/CPR/MIP 重建切片、定量表（直径/面积狭窄 % + 长度、按 HU 阈值的斑块定性——确定性、钙化 vs 非钙化负荷、动脉瘤直径、Agatston 评分）。GPU 重活留在离线（§12.2 算力理由）；app 从不在端上分割。
 - **V-C（Phase 3+，法规门禁）：声明**——自动狭窄检测/FFR-CT 级功能是处方器械软件（中国 NMPA 三类；海外 FDA 路径）→ 仅在部署模式门禁（§6）内、医师版部署中发布。消费级停留在测量/教育 + 转诊（§10.7 分层按器官路径适用）。
 
-设计决策：
+**实现原理**（设计决策）：
 
 1. **分割不是 LLM 的活**——专用视觉模型做体素；MedGemma 的角色是叙述、报告结构化、以及对定量发现做假设生成（与 §3.1 相同的神经符号分工）。
 2. **心脏运动是数据约束，不是软件补丁**——临床冠脉 CTA 用心电门控；管线从 DICOM 标签读取门控元数据，并**结构性地标记非门控/自由呼吸采集**（运动伪影 → 假性狭窄是经典失效）。关联 §12.2 配准难点 #2。
@@ -187,7 +243,7 @@ report = {
 
 ### 3.8 器官专属路径——器官矩阵（深度是决策，不是疏漏）
 
-本文档**刻意**器官无关（§9.7：一条端到端路径优于横向覆盖）。器官经三条通用通道进入——MKG `anatomical_structure` 节点（§3.1）、Stage A 2D 定位（§3.4）、`clinical_calc` 确定性评分（§10.5）。本矩阵使每器官深度成为显式决策；**每阶段最多一条器官路径做深**（Phase 0：呼吸——已是既定有界场景，§6；Phase 2+：冠脉/血管候选，§3.7）。其余保持通用通道：阅片 + 评分 + 转诊。
+**总序**：本文档**刻意**器官无关（§9.7：一条端到端路径优于横向覆盖）。器官经三条通用通道进入——MKG `anatomical_structure` 节点（§3.1）、Stage A 2D 定位（§3.4）、`clinical_calc` 确定性评分（§10.5）。本矩阵使每器官深度成为显式决策；**每阶段最多一条器官路径做深**（Phase 0：呼吸——已是既定有界场景，§6；Phase 2+：冠脉/血管候选，§3.7）。其余保持通用通道：阅片 + 评分 + 转诊。
 
 | 器官 | 主要模态 | 通用通道（所有器官） | 器官专属增量 | 深度/阶段 |
 |---|---|---|---|---|
@@ -201,6 +257,78 @@ report = {
 
 边界规则：器官专属**定量声明**遵循与 §10.7 相同的分层（消费级 = 教育/测量/参考；诊断权 = 医师版）；每器官验证队列是额外的机构成本（§12.1）——这是"每阶段一条路径"纪律的又一个理由。
 
+### 3.9 PHR 三清单与个人健康记录（纵向骨架）
+
+**总序**：医疗流程以三个清单为键——问题清单、用药清单（当前 + 既往）、过敏清单；下游一切以它们为键：DDI 检查需用药清单、禁忌检查需过敏 + 问题清单、DHSSM 风险需问题清单作为先验（§10.1）。PHR 是跨就诊的纵向骨架；DHSSM 状态是其一个组件，而非全部记录。
+
+**小结介绍**：
+- **三清单**：问题（label/onset/status）、用药（当前 + 既往：drug/dose/route/起止）、过敏（allergen/reaction/severity）——一等 SQLite 结构而非 JSON  blob，配套清单管理工具（读/写）。
+- **PHR 聚合**：问题、用药、过敏、化验/影像史、就诊摘要——全部以 patient profile 为键。
+- **异步证据整合**：真实照护带外到达（今天症状、3 天后化验、下周影像）→ "新证据到达 → 重估 → 通知用户"工作流。
+
+**实现原理**：
+- 表：`phr_problem(id, patient_id, label, code, onset, status(active/resolved), source)`、`phr_medication(id, patient_id, drug, dose, route, status(current/past), started, stopped, source)`、`phr_allergy(id, patient_id, allergen, reaction, severity, verified)`。
+- 写入路径唯一且确定性：清单维护经工具执行钩子（Rust）同步完成——`report_extract` 发现问题/过敏 → 清单；`inquiry_next` 采集 → 清单；模型永不直接写表。
+- 键与先验：`drug_recommend` 在 DDI/禁忌检查前读取用药 + 过敏清单；`inquiry_next` 以问题清单为先验；DHSSM 状态向量以问题清单 + PRS（§11）为静态先验。
+- 异步证据整合工作流：证据到达（用户口述/化验报告/影像 artifact）→ 落 evidence 行 → 触发重估（`dhssm_track` → `dhssm_predict` → 鉴别更新）→ notify-rust 桌面通知；消费幂等（consumed 标志），审计覆盖每次触发。当前 F1 假设同步会话——此为 Phase 1 结构性补课项（§10.1）。
+
+### 3.10 照护计划引擎（慢病管理闭环）
+
+**总序**：把 DHSSM 从"风险展示"变成管理部件——"替代医生"长期最有辩护力的阶段（慢病管理已规范化）；目前为 Phase 3 候选场景（§10.2），v1 随 M2 交付。
+
+**小结介绍**：照护计划四要素——**目标状态**（如 BP < 130/80，按年龄/合并症个体化）、**监测计划**（按慢病随访规范的就诊节奏）、**干预触发**（阈值突破 → 升级/调整）、**升级规则**（何时转诊）；随访提醒与复查排程。
+
+**实现原理**：
+- 表：`care_plan(id, patient_id, condition, status, created_at)`、`care_goal(plan_id, target_expr, rationale, guideline_ref)`、`care_trigger(plan_id, kind(monitor/escalate/refer), expr, action, cooldown)`。
+- 触发求值是确定性的：`dhssm_track` 写入新状态 → 触发器表达式经 Rust 求值（与 §3.2 L1 阈值同一模式）→ 动作生成（提醒/升级/转诊文书 §10.4）——不经模型自觉。
+- 目标是数据：目标表达式与随访节奏来自指南（版本化、可审计），个体化参数（年龄/合并症）是数据表；目标随时间渐进调整。
+- 提醒：桌面经现有 notify-rust 依赖；移动端后续（§10.2）。
+- 闭环：疗效评估（§10.6）→ 结局采集（§10.8 → §3.9）→ 目标/触发器校准 → 阈值更新走审核队列（S6）。
+
+### 3.11 clinical_calc——确定性评分引擎
+
+**总序**：所有确定性医学算术的收敛点（原则 2：医疗定量计算永远 Rust 工具——可审计、金标准测试、零幻觉）。模型叙述，工具计算。
+
+**小结介绍**：计算器清单（每个 = 版本化规则数据 + 金标准测试向量）：CrCl/eGFR（Cockcroft-Gault、CKD-EPI）、肾功能剂量调整、DDI 检查、分期与严重度评分（TNM、Child-Pugh、NYHA、Wells、CHA2DS2-VASc、APACHE/SOFA，§10.5）、FIB-4/纤维化（§3.8）、Lung-RADS 结节尺寸（§3.7）、Agatston/钙化负荷、孟德尔算术（`carrier_risk` 独立工具但同模式，§11.2）、BSA 等基础换算。
+
+**实现原理**：
+- 统一契约：`clinical_calc({calculator, params}) → {result, formula_version, inputs_echo, references[]}`——每个结果回显输入与公式版本（证据行，§3.1）。
+- 规则是数据：公式/阈值/参考范围是版本化 TOML（与 §3.2 `params/` 同模式），**人群感知**参考范围（年龄/性别/妊娠分层，§12）——非单值。
+- 金标准测试：每个计算器带发表来源测试向量（如 CKD-EPI 原文病例），CI 强制——计算器变更须通过全部向量。
+- 边界：计算器选择与临床解释属模型/医师；clinical_calc 只提供确定性算术并回显输入——错误输入产生错误结果，但结果永远可追溯。
+
+### 3.12 医疗工具契约总表（11 工具）
+
+全部实现现有 `Tool` trait（`crates/agent`），自动获得清单注入、三态权限（默认询问姿态）、强制审计、语法约束调用与错误反馈自校正。
+
+| 工具 | 输入 | 输出 | Phase |
+|---|---|---|---|
+| `mkg_query` | `{from, relation?, depth, limit}` | 带证据引用的路径 | 0 |
+| `mkg_explain` | `{diagnosis \| findings[]}` | 支持/反驳链（带 evidence_id） | 0–1 |
+| `drug_recommend` | `{location/tissue, infection?, patient factors}` | `[{drug, dose, route, timing, expected tissue concentration, mechanism, risk, monitoring}]`（每条引用证据） | 0 |
+| `dhssm_track` | `{patient, vars:[{name, value, unit, t?, source}]}` | 写入确认 + 趋势摘要 | 0 |
+| `dhssm_predict` | `{patient, horizon}` | `{risk_score, onset_window, driving_paths[], intervention_points[]}` | 0（L1）/ 1（L2） |
+| `clinical_calc` | `{calculator, params}` | `{result, formula_version, inputs_echo, references[]}`（§3.11） | 0 |
+| `report_extract` | `{attachment, modality?}` | 结构化发现 + MKG 解剖标签（+ 2D 标注，Stage A） | 0–1 |
+| `inquiry_next` | `{state?, complaint?}` | 下一问/检查步骤（路径模板 × 当前证据状态） | 0 |
+| `red_flag_scan` | `{text}` | `{hits:[{rule, severity, action}]}`（确定性，模型之前） | 0 |
+| `carrier_risk` | `{pedigree, pattern/variant}` | `{每次妊娠风险, 遗传模式, 解释}`（孟德尔算术，§11.2） | 1 |
+| `vasc_measure` | `{measurements \| 报告文本}` | `{狭窄 %, 钙化负荷, 径线, Lung-RADS 类}`（仅算术，§3.7） | 1–2 |
+
+契约纪律：全部工具是 registry 普通项——agent 核心不因医疗特设；`red_flag_scan` 架构上置于模型之前（确定性层，绝不依赖模型自觉）；写入类工具（`dhssm_track`）经 PHR 钩子（§3.9）。
+
+### 3.13 评估框架与金标准
+
+**总序**：每个 Phase 的退出标准都是评估集上的量化结果（§6/§7）——评估是门禁的 go/no-go 依据，而非事后装饰；没有 harness，退出标准只是口号。
+
+**小结介绍**：评估集清单（全部版本化数据、签名 manifest）：MedQA 风格子集（有界场景）、红旗召回语料（中文医疗红旗，含近失变体）、PGx 规则金标准测试（§3.11）、DHSSM 留出纵向验证（§3.2）、2D 定位 vs 放射科阅片小样本（G-A）、阅片者间一致性方案（§9.1）、人群公平性（demographic parity）、前瞻验证设计（Phase 2）。
+
+**实现原理**：
+- `scripts/eval/`（Python，uv/lockfile 固定）+ Rust 集成测试（金标准向量作 CI fixture）。
+- 评估集是版本化数据：每次结果按模型/KG 版本 + 采样参数元数据记录（M2）——可复现 = 注册档案要求。
+- 失效模式/不良事件分析（§9.1）经同一评估管线回流：事件 → 语料补充 → 回归。
+- 门禁映射：各评估集结果直接馈入 §5 门禁与 §12.4 go/no-go 判据。
+
 ---
 
 ## 4. 代码架构
@@ -211,7 +339,7 @@ crates/
 ├── mkg/            # 新建：知识图谱存储 + CTE 链查询 + 证据 + 抽取管线钩子
 ├── dhssm/          # 新建：状态模式、时间序列存储、确定性动力学、θ 估计、轨迹
 ├── core/            # 现有：配置（目录元数据）、加密、存储
-├── sqlite/          # 现有：+ states/nodes/edges/evidence/reports 表（迁移）
+├── sqlite/          # 现有：+ states/nodes/edges/evidence/reports/review_queue/phr_*/care_* 表（迁移）
 apps/
 ├── cli/
 │   └── src/capabilities/
@@ -231,7 +359,8 @@ scripts/
 ├── fit_dhssm.py       # 新建（Phase 1+）：离线动力学拟合 → 参数 TOML 导出
 ├── variant_effects.py  # 新建（Phase 1+）：变异节点离线 ESM/AlphaMissense 打分 → 证据行（§11.5）
 ├── register_3d.py     # 新建（Phase 2）：离线 ITK/Elastix 管线
-└── segment_vessels.py # 新建（Phase 2+）：离线 CTA 血管/器官分割 + 形态测量 → artifact（§3.7）
+├── segment_vessels.py # 新建（Phase 2+）：离线 CTA 血管/器官分割 + 形态测量 → artifact（§3.7）
+└── eval/               # 新建（Phase 0+）：评估框架与金标准向量（§3.13）
 ```
 
 依赖方向保持无环：`crates/agent ← apps/cli ← apps/chat`；`mkg`/`dhssm` 是被 `apps/cli` 能力依赖的叶子 crate。所有新代码为纯 Rust + SQLite → 全平台编译（移动端获得文本采集 + DHSSM 追踪；视觉/问诊 UX 优雅降级）。
@@ -313,7 +442,7 @@ scripts/
 
 ### 9.1 临床治理（阻塞 Phase 1 退出标准）
 - **临床审核结构**：MKG 边、DHSSM 阈值、红旗语料、抗生素表均需临床医生验证。目前无顾问体系 → 需要临床顾问或医院信息科合作，才能满足"临床医生合理性评价"退出标准。
-- **评估方案**：除"MedQA 风格子集 + 红旗召回"外：每场景金标准参考集、阅片者间一致性方案、失效模式/不良事件分析、人群公平性（demographic parity）评估、前瞻验证设计（Phase 2）。
+- **评估方案**：除"MedQA 风格子集 + 红旗召回"外：每场景金标准参考集、阅片者间一致性方案、失效模式/不良事件分析、人群公平性（demographic parity）评估、前瞻验证设计（Phase 2）。评估框架设计见 §3.13。
 - **特殊人群**：儿科/产科/老年/肝肾功能不全的用药安全未设计；那里的剂量错误是致命的。这些场景上线前需按人群验证门禁。
 - **事件响应**：无医疗错误事件预案（报告 → 临床审核 → 知识库/参数修复 → 通知受影响用户）。
 - **抗菌药物管理**：`drug_recommend` 必须编码管理规则（抗菌谱升级、基于培养结果的降阶梯），而不只是一张便利表。
@@ -365,27 +494,27 @@ scripts/
 | 流程阶段 | 当前覆盖 | 差距 |
 |---|---|---|
 | 预防与筛查 | ✗（设计始于症状） | 按风险组的筛查计划、疫苗接种提醒、体检报告解读作为入口 |
-| 健康监测 | 🟡 DHSSM 存储时间序列 | 状态存储之上无照护计划/调度层 |
+| 健康监测 | 🟡 DHSSM 存储时间序列 | 照护计划/调度层已设计（§3.10） |
 | 分诊与采集 | 🟡 问诊流 | 病历完整性标准、分级分诊级别、转诊文书 |
 | 诊断检查 | ✗ | 下一步检查推荐引擎、分期/严重度评分 |
 | 诊断 | ✅ 鉴别诊断 + 证据链 | 诊断标准作为一等版本化数据、对抗性鉴别、"尚不能诊断"路径 |
 | 治疗 | 🟡 药理学链 | 非药物治疗、外科转诊、妊娠/老年类别、MDT 模式、疗效评估闭环 |
 | 执行与监测 | ✗ | 用药依从性、不良反应采集 |
-| 随访/慢病管理 | ✗（Phase 3 候选） | **照护计划引擎——最大的结构性差距** |
+| 随访/慢病管理 | 🟡 组件设计已补（§3.10） | v1 随 M2 交付；完整闭环为 Phase 3 候选场景 |
 | 转诊 | 🟡 红旗 → 急救 | 分级分诊、上转/下转、转诊信 |
 | 急救 | 🟡 检测已有 | 响应流程（呼叫、位置共享、旁观者指导） |
 | 缓和/临终 | ✗ | 已认可阶段；暂不在范围 |
 | 公共卫生 | ✗ | 家庭队列信号——需隐私设计决策 |
 
 ### 10.1 纵向骨架：个人健康记录
-- 医疗流程以三个清单为键，设计尚未将其作为一等结构：**问题清单、用药清单（当前 + 既往）、过敏清单**。下游一切以它们为键：DDI 检查需用药清单、禁忌检查需过敏 + 问题清单、DHSSM 风险需问题清单作为先验。
+- 医疗流程以三个清单为键，已作为一等 SQLite 结构设计（组件设计见 §3.9）：**问题清单、用药清单（当前 + 既往）、过敏清单**。下游一切以它们为键：DDI 检查需用药清单、禁忌检查需过敏 + 问题清单、DHSSM 风险需问题清单作为先验。
 - 跨就诊的、与发作无关的 **PHR**（个人健康记录）：问题、用药、过敏、化验/影像史、就诊摘要。DHSSM 状态是其一个组件，而非全部记录。
-- **异步证据整合**：真实照护带外到达（今天症状、3 天后化验、下周影像）。需要："新证据到达 → 重估 → 通知用户"工作流；当前流程假设同步会话。
+- **异步证据整合**：真实照护带外到达（今天症状、3 天后化验、下周影像）。需要："新证据到达 → 重估 → 通知用户"工作流；当前流程假设同步会话——工作流设计见 §3.9。
 
 ### 10.2 照护计划引擎（慢病管理闭环）
 - 把 DHSSM 从"风险展示"变成管理的部件：**照护计划** = 目标状态（如 BP < 130/80，按年龄/合并症个体化）+ 监测计划（按慢病随访规范的就诊节奏）+ 干预触发（阈值突破 → 升级/调整）+ 升级规则（何时转诊）。
 - 随访提醒与复查排程（桌面通知经现有 `notify-rust` 依赖；移动端后续）；目标随时间渐进调整。
-- 这是"替代医生"长期最有辩护力的阶段（慢病管理已规范化），目前仅为 Phase 3 候选场景且无组件设计。
+- 这是"替代医生"长期最有辩护力的阶段（慢病管理已规范化）；组件设计见 §3.10——目前仅为 Phase 3 候选场景，v1 随 M2 交付。
 
 ### 10.3 预防与筛查入口
 - 设计始于患者已生病。缺失：**按风险组的筛查计划**（按指南为吸烟者的肺癌 LDCT、宫颈/结直肠癌筛查排程）、疫苗接种提醒、体检报告解读作为常见入口（A3 已覆盖报告阅读——把它接到风险分层，而不只是解释）。
@@ -395,6 +524,7 @@ scripts/
 - **分级分诊**：红旗 → 急救检测已有，但流程需要分级级别（如急诊四级分诊风格：立即/紧急/常规/自我照护-观察）驱动不同工作流——包括"自我照护 + 明确再评估窗口"（最常见的真实结局，目前未设计）。
 - **转诊文书**：当系统判定病例超出其范围时，应生成转诊单（发现摘要、证据链、给接收临床医生的问题）——诚实的"我处理不了"工件，通往真实照护的桥梁。医师版的上转/下转（双向转诊）。
 - **超越检测的急救响应**：tel: 拨打急救电话、位置共享（X SDK 已有 geo 导入）、旁观者急救指导（等待救护车时经语音环/TTS 给出 CPR 节奏）。只有检测没有响应流程是死路。
+- **设计落点**：分诊级别是版本化数据（立即/紧急/常规/自我照护+再评估窗口），驱动不同工作流；转诊单 = 报告对象变体（发现摘要 + 证据链 + 给接收临床医生的问题），由 `apps/chat/medical.rs` 生成；双向转诊状态在 PHR（§3.9）中追踪。
 
 ### 10.5 诊断检查：标准、分期、检查选择
 - **诊断标准作为一等 MKG 数据**：版本化标准集（如糖尿病诊断标准、自身免疫病分类标准）——鉴别引擎应对照标准评估病例，而不只是症状关联，并引用哪些标准满足/不满足。
@@ -417,10 +547,12 @@ scripts/
 ### 10.8 结局反馈与精度闭环
 - S6 目前仅从**文献**学习。医疗流程产生自己的真值：真实就诊后的确诊/延迟确诊、治疗结局、用户报告的痊愈。需要：结局采集钩子（用户好了吗？医院最终诊断什么？）馈入 DHSSM 校准与 MKG 边权重。
 - 没有这个闭环系统无法自测量；有了它，精度声明变为有据（且最终为法规要求）。
+- **设计落点**：结局采集钩子 = 结构化随访（用户报告痊愈？医院最终诊断？）→ `outcomes` 表 → 馈入 DHSSM 校准（§3.2 L2 重拟合）与 MKG 边权重（§3.1）；家庭队列信号默认消费级关闭（隐私决策，见上）。
 - **家庭队列信号**（家庭疾病聚集 → 流感样疫情检测）是 ChatX 独特能力（家庭群是天然队列）但隐私敏感：需显式设计决策（大概：消费级关闭；主权模型下数据本就不出设备，但聚合报告会）。
 
 ### 10.9 照护角色与照护者工作流
 - 真实老年照护涉及**照护接受者与照护者两个不同角色**：用药提醒必须到达正确的人、监护访问（§9.3）必须基于角色、照护者需要自己的教育/提醒。设计假设每设备单用户；家庭场景（A8）意味着多角色状态。
+- **设计落点**：角色模型（照护接受者/照护者/监护人）作为一等状态；提醒按角色路由；监护访问矩阵（§9.3）由角色而非设备决定——多角色状态是 Phase 2 结构项。
 
 ---
 

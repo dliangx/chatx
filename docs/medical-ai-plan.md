@@ -37,6 +37,7 @@ Constraints designed around: **HAI-DEF license** (not Apache; redistribution pas
 | X WASM mini-program runtime | 🟡 P0 smoke | `crates/wasmhost`, `x/` |
 | **Medical Knowledge Graph (MKG)** | ❌ new | `crates/mkg` (§3.1) |
 | **DHSSM state engine** | ❌ new | `crates/dhssm` (§3.2) |
+| **PHR three lists + care-plan engine** | ❌ new | §3.9, §3.10 |
 | **Pharmacology DB + chain** | ❌ new | data + `crates/mkg` (§3.3) |
 | **Anatomical model & registration** | ❌ new (staged) | §3.4 |
 | **Vascular imaging pipeline (CTA segmentation/quantification)** | ❌ new (staged) | §3.7 |
@@ -90,11 +91,15 @@ The six systems from the conversations map as: **S1 MKG** = L1; **S2 multimodal 
 
 ## 3. Core component designs
 
+> Convention: each component is expanded as **Overview** (positioning & role) → **Contents** (what it contains: data/tools/staging) → **Implementation** (how: schemas/modules/algorithms/data flow).
+
 ### 3.1 Medical Knowledge Graph — `crates/mkg` (S1)
 
-**Storage**: SQLite (existing sqlx-sqlite stack — **no Neo4j, no new DB dependency**). Tables: `nodes(id, type, label, terminologies)` where type ∈ {anatomical_structure, disease, symptom, sign, examination, drug, target, gene, variant, pathway, tissue}; `edges(src, dst, relation, weight, evidence_id)` where relation ∈ {causes, produces, indicates, contraindicates, targets, inhibits, located_in, part_of, treats, interacts_with}; `evidence(id, source, citation, url, extracted_by, reviewed)`. Graph queries via `WITH RECURSIVE` CTEs (multi-hop chains: symptom → disease → drug → target).
+**Overview**: S1 knowledge foundation, the "symbolic structure" half of neuro-symbolic reasoning — the MKG provides *grounded structure* (every chain edge carries an evidence citation); MedGemma 2 provides hypothesis generation, narrative, and gap detection. Value: diagnostic reasoning has traceable structure instead of free-form model association; **no unreviewed edge ever enters the weighted graph**.
 
-**Content sources** (licensing is a decision gate, §5):
+**Contents**:
+- **Storage**: SQLite (existing sqlx-sqlite stack — **no Neo4j, no new DB dependency**). Tables: `nodes(id, type, label, terminologies)` where type ∈ {anatomical_structure, disease, symptom, sign, examination, drug, target, gene, variant, pathway, tissue}; `edges(src, dst, relation, weight, evidence_id)` where relation ∈ {causes, produces, indicates, contraindicates, targets, inhibits, located_in, part_of, treats, interacts_with}; `evidence(id, source, citation, url, extracted_by, reviewed)`; `review_queue` (extraction review queue — see Implementation).
+- **Content sources** (licensing is a decision gate, §5):
 
 | Source | Content | License status |
 |---|---|---|
@@ -105,48 +110,86 @@ The six systems from the conversations map as: **S1 MKG** = L1; **S2 multimodal 
 | SNOMED CT / UMLS | full terminology coverage | **membership/license required — decision gate** |
 | Literature extraction | relations MedGemma 2 pulls from open-access papers (PMC-OA style) | MedGemma output + human review queue |
 
-**Reasoning model**: neuro-symbolic. The MKG provides *grounded structure* (every chain edge carries an evidence citation); MedGemma 2 provides hypothesis generation over the graph (which chains explain this presentation), narrative, and gap detection ("the graph has no edge for X — flag for review"). Extraction pipeline: MedGemma-assisted relation extraction from ingested literature → candidate edges → **human review queue** (S6 learning loop starts here; no unreviewed edge enters the weighted graph).
+- **Tools exposed**: `mkg_query` (chain lookup), `mkg_explain` (supporting/contradicting chains) — full contracts in the §3.12 master table.
 
-**Tools exposed**: `mkg_query` (chain lookup: `{from, relation?, depth, limit}` → paths with evidence), `mkg_explain` (given a proposed diagnosis, return supporting/contradicting chains).
+**Implementation**:
+
+```
+crates/mkg/
+├── schema.rs     # node/edge type enums — type/relation are fixed sets, compile-time checked
+├── store.rs      # nodes/edges/evidence/review_queue I/O (sqlx; static encryption as existing)
+├── query.rs      # WITH RECURSIVE CTE multi-hop chain queries (mkg_query backend: symptom → disease → drug → target)
+├── explain.rs    # supporting/contradicting chain assembly (mkg_explain backend)
+└── seed/         # build_mkg.py output import (MeSH/DrugCentral/WHO subsets + manifest signatures)
+```
+
+- **Graph queries**: `WITH RECURSIVE` CTE multi-hop chains — no graph database, SQLite suffices (§2 selection discipline).
+- **Extraction pipeline & review queue (S6 loop)**: MedGemma-assisted literature relation extraction (constrained decoding yields `{src, dst, relation, citation}` candidates) → candidate edges land in `review_queue(id, src, dst, relation, evidence_id, status(pending/approved/rejected), reviewer, decided_at)` → human review (clinical governance structure, §9.1) → **only approved edges enter the weighted graph**; rejection reasons feed back as few-shot examples for the extraction prompt (the learning loop starts here).
+- **Gap detection**: the model states "the graph has no edge for X" → auto-written as a review_queue candidate — demand-driven graph growth.
+- **Edge weights**: weight is data (versioned, auditable), initial 1.0, adjusted by review outcomes and outcome feedback (§10.8) — never hardcoded in logic.
 
 ### 3.2 DHSSM — `crates/dhssm` (S3/S4, the quantified state model)
 
-The user's core insight: a disease is not a dependency edge; it is a **trajectory in a quantified state space**. Design in two layers, deterministic-first:
+**Overview**: The user's core insight — a disease is not a dependency edge but a **trajectory in a quantified state space**. Five roles: ① **Risk trajectories** — scattered vitals/labs/imaging variables → per-patient time series → onset-window prediction; longitudinal growth rates (aneurysm mm/yr, eGFR slope) are often more clinically meaningful than any single measurement; ② **Mechanism explanation** — driving paths answer "why did I get sick", generated from fitted coefficients + MKG mechanism edges, not free-form LLM prose; ③ **Decision support** — the quantitative basis for drug_recommend and the care-plan engine (target state + intervention triggers, §3.10); ④ **Auditability** — every threshold/coefficient is versioned data, the S5 foundation; ⑤ **Sovereignty** — the app runs parameters, never trains on-device. Design in two layers, deterministic-first:
 
-**Layer 1 — deterministic state engine (buildable now, fully auditable)**:
-- State vector schema per patient: `x(t) = [BP_s, BP_d, HbA1c, CRP, BMI, Stress, Sleep, SpO2, Age, Smoking, Activity…]` (the conversations' standardized variable table), stored as time series in SQLite (`states(patient_id, var, value, unit, t, source)`).
-- Dynamics layer 1 = **explicit rule equations + critical thresholds**: `dx/dt` approximated by fitted linear/SEM-style coefficients shipped as a versioned parameter file (TOML); critical-point rules (e.g. `BP≥140 ∧ CRP≥10 ∧ BMI≥25 → high MI risk`) evaluated deterministically; trend operators (derivatives, moving averages, inflection detection) → "risk trajectory" output + onset-window prediction.
-- Individual parameters θ (metabolic rate, inflammation sensitivity) estimated per-patient from their own history (simple Bayesian update / least squares — pure Rust, no on-device training framework needed).
-- Every threshold and coefficient is **data, versioned and auditable** — this is what makes the entity's reasoning reviewable (S5) and attributable (§3.5).
+**Contents** (two-layer design, deterministic-first):
+- **Layer 1 — deterministic state engine (buildable now, fully auditable)**: per-patient state vector `x(t) = [BP_s, BP_d, HbA1c, CRP, BMI, Stress, Sleep, SpO2, Age, Smoking, Activity…]` (the conversations' standardized variable table), stored as time series in SQLite (`states(patient_id, var, value, unit, t, source)`); dynamics = explicit rule equations + critical thresholds (e.g. `BP≥140 ∧ CRP≥10 ∧ BMI≥25 → high MI risk`) evaluated deterministically, `dx/dt` approximated by fitted linear/SEM-style coefficients (versioned parameter TOML); trend operators (derivatives, moving averages, inflection detection) → risk trajectory + onset-window prediction; per-patient θ (metabolic rate, inflammation sensitivity) estimated from the patient's own history (Bayesian update / least squares — pure Rust, no on-device training framework). Every threshold and coefficient is **data, versioned and auditable** — this is what makes the entity's reasoning reviewable (S5) and attributable (§3.5).
+- **Layer 2 — fitted dynamic models (offline, Phase 1+)**: nonlinear dynamics (LSTM/SEM/Bayesian state-space) fitted **offline** on open longitudinal data (NHANES public; MIMIC-IV via PhysioNet credentialing; Framingham/UK Biobank by application), exported as parameter files the app applies. The app *runs* models, never trains them on-device — consistent with local-first, HAI-DEF, and the "no medical data leaves the device" sovereignty story.
+- **Output contract**: `dhssm_predict(patient, horizon)` → `{risk_score, onset_window, driving_paths: [(variable → mechanism → outcome)], intervention_points[]}` — the driving paths are the "why did I get sick" mechanism explanation, not free-form LLM prose.
+- **Tools exposed**: `dhssm_track` (writes the state time series: vitals/labs/imaging quantitative variables), `dhssm_predict` — ordinary registry entries: automatic manifest injection, tri-state permissions, mandatory audit, grammar-constrained calls, error-feedback self-correction (§2: the framework layer stays model-agnostic).
 
-**Layer 2 — fitted dynamic models (offline, Phase 1+)**: nonlinear dynamics (LSTM/SEM/Bayesian state-space) fitted **offline** on open longitudinal data (NHANES public; MIMIC-IV via PhysioNet credentialing; Framingham/UK Biobank by application), exported as parameter files the app applies. The app *runs* models, never trains them on-device — consistent with local-first, HAI-DEF, and the no-medical-data-leaves-device sovereignty story.
+**Implementation** (leaf crate; dependency direction `crates/{mkg,dhssm} ← apps/cli`, no reverse dependency on apps):
 
-**Output contract**: `dhssm_predict(patient, horizon)` → `{risk_score, onset_window, driving_paths: [(variable → mechanism → outcome)], intervention_points[]}`. The driving paths are exactly the "为什么会得病" mechanism explanations the conversations demanded — generated from fitted coefficients + MKG mechanism edges, not free-form LLM prose.
+```
+crates/dhssm/
+├── schema.rs      # state-variable definitions (name/unit/normal range/type) — itself data
+├── store.rs       # states table I/O (sqlx migrations; static encryption as existing)
+├── dynamics.rs    # L1: rule equations + threshold evaluation + trend operators (derivatives/moving averages/inflection points)
+├── estimate.rs    # per-patient θ: Bayesian update / least squares (pure Rust, no training framework)
+├── trajectory.rs  # risk trajectory + onset window + driving-paths assembly
+├── predict.rs     # dhssm_predict output contract
+└── params/        # versioned TOML coefficient/threshold files (include! into the binary)
+```
+
+- **L2 fitting pipeline (`scripts/fit_dhssm.py`, Phase 1+)**: input = open longitudinal data (NHANES public cohorts; MIMIC-IV/Framingham/UK Biobank behind the G3 gate §5); method = L1 linear/SEM coefficient fitting (per cohort) + threshold calibration (clinical priors → review queue), L2 nonlinear state-space (per organ pathway); output = parameter TOML + manifest signature → shipped with the app version or x-m signed increments; validation = held-out longitudinal onset-window prediction + clinician-rated plausibility (M2 exit criteria); environment pinned with uv/lockfile for reproducibility.
+- **Integration points** (cross-cutting, no new infrastructure): imaging quantitative variables enter the state vector (§3.7 decision 3); PRS/genetic priors (§11) as static priors; outcome capture (§10.8) feeds calibration; the care-plan engine builds on trajectories (§3.10). **Validation**: risk numbers are presented as "indicators" until L2 validation passes, as "predictions" only after (§8-5).
 
 ### 3.3 Pharmacology reasoning chain (S3)
 
-The conversations' six-step chain, implemented as data + one tool:
+**Overview**: S3 treatment decisions — translating "where is the lesion" into "which drug, what dose, when, how to monitor". Deterministic parts are computed in Rust (auditable, zero hallucination); MedGemma narrates and handles open-ended cases.
+
+**Contents**:
+- **Data**: drug–target–tissue mappings (DrugCentral/ChEMBL), PK parameters (clearance, half-life, tissue penetration), DDI matrix, guideline antibiotic tables (the lung-parenchyma table from the conversation becomes a seeded example), PGx genotype rules (§11.2).
+- **Tool** `drug_recommend`: `{location/tissue, infection type?, patient factors (renal/hepatic function, age, allergies, current meds)} → [{drug, dose, route, timing, expected tissue concentration, mechanism, side-effect risk, monitoring}]` — each recommendation cites its evidence (guideline + PK source + DDI check).
+
+**Implementation**:
 
 ```
 lesion location → tissue type → perfusion/metabolism → drug distribution (PK/PD)
    → target activation → executable recommendation
 ```
 
-- Data: drug–target–tissue mappings (DrugCentral/ChEMBL), PK parameters (clearance, half-life, tissue penetration), DDI matrix, guideline antibiotic tables (the lung-parenchyma table from the conversation becomes a seeded example).
-- Tool `drug_recommend`: `{location/tissue, infection type?, patient factors (renal/hepatic function, age, allergies, current meds)} → [{drug, dose, route, timing, expected tissue concentration, mechanism, side-effect risk, monitoring}]` — each recommendation cites its evidence (guideline + PK source + DDI check).
-- Deterministic parts (DDI check, renal dose adjustment via `clinical_calc`) are computed in Rust; MedGemma narrates and handles open-ended cases. The `clinical_calc` tool folds in here as the dosing engine.
+- The six-step chain is data + one tool; the DDI matrix / antibiotic tables / PGx rules are all versioned data (same pattern as §3.2 `params/`), never hardcoded in logic.
+- Recommendation output classes (OTC / prescription-drug information / actual prescribing) **carry the prescription boundary structurally** (§10.7), not as a disclaimer footer.
+- Deterministic parts (DDI check, renal dose adjustment) are computed via `clinical_calc` (§3.11); the model narrates and handles open-ended cases.
 
 ### 3.4 Anatomical model & registration (S2, staged — the hardest problem)
 
-The conversations correctly rank image-to-model registration (pose/respiration/scale/multimodality) as the hardest component. Staged honestly:
+**Overview**: S2 spatial foundation. The conversations correctly rank image-to-model registration (pose/respiration/scale/multimodality) as the hardest component — staged honestly, each stage with its own gate and fallback.
+
+**Contents** (staged):
 
 - **Stage A (Phase 1): 2D localization** — MedGemma 2 vision reads attached images; `report_extract` produces structured findings with 2D annotation (region labels from MKG anatomical nodes: "right lower lobe, posterior segment"). No 3D registration; anatomical *semantics* come from the MKG's `part_of` hierarchy (lobe → segment → subsegment), solving the conversations' "anatomical semantics unclear" difficulty via standardized naming.
 - **Stage B (Phase 2): offline 3D** — open anatomical models (3D Slicer sample data, Visible Human-derived datasets — license check) + ITK/Elastix registration run **offline** (Python pipeline in `scripts/`), producing per-patient anatomical coordinate outputs the app consumes as data.
 - **Stage C (Phase 3+): in-app registration** — only if Stage B proves the clinical value; the 3D view is rendered in-app by Bevy (real-time; mask→mesh, MPR/CPR reformation) for lesion-in-context visualization.
 
+**Implementation**: Stage A = MedGemma vision reading + `report_extract` structuring + MKG `part_of` hierarchy for anatomical semantics; Stage B = `register_3d.py` offline ITK/Elastix → per-patient anatomical coordinate artifacts (TRE gate G-B, §12.4); Stage C = Bevy in-app rendering (tech-solution §9). Fallback: registration failure → 2D claims only (§12.4).
+
 ### 3.5 Explainable report & responsibility closure (S5 + liability)
 
-Every diagnostic output is a **report object**, not prose:
+**Overview**: S5 explainability + responsibility closure — every diagnostic output is a traceable, auditable, attributable **report object**, not prose; built on existing machinery, not new crypto.
+
+**Contents**: Every diagnostic output is a **report object**, not prose:
 
 ```
 report = {
@@ -164,21 +207,34 @@ report = {
 - Rendered as: chat message (existing bubble compositor + Typst math for formulas), exportable PDF (X pdfview or a report renderer), trajectory charts (X mini-program canvas / Plotly-equivalent offline).
 - Confidence + "requires review" markers are structural fields, not vibes — deployment mode (§6) decides whether a human signs off.
 
+**Implementation**:
+- `reports` table (migration): `reports(id, patient_id, kind, object_json, signature, device_key, timestamp, audit_log_ref, model_version, kb_version)` — the whole report object stored and signed; audit log cross-referenced.
+- ed25519 signing reuses device identity (existing machinery, not new crypto); deployment-mode gate = scenario × jurisdiction → autonomous/review-required decision table (versioned data), enforced by `apps/chat/medical.rs` at report assembly — review-required mode forces the "requires review" field and opens the physician co-sign path.
+- Render paths share the same report object: chat bubble + Typst math, PDF export, trajectory charts — rendering differences produce no content differences.
+
 ### 3.6 Intake: structured inquiry flow
 
+**Overview**: S2 intake entry — clinical-pathway-template-driven guided inquiry; the model decides "what to ask", the deterministic layer backstops (red flags in front of the model, never relying on model self-awareness).
+
+**Contents**:
 - Guided inquiry driven by clinical pathways (WHO/NICE-style templates as MKG data): the entity asks the next question based on current evidence state (MedGemma 2 tool-calling over `mkg_query` decides what's missing: "no SpO2 → ask/check").
 - Voice intake reuses the existing loop (VAD → ASR → text); E4B's native medical audio input (GEMMA4A) is the future upgrade path (unverified on Metal/Vulkan — spike before Phase 1 end).
 - Deterministic red-flag detector stays: hard-coded keyword/regex layer *in front of* the model, never relying on model self-awareness.
 
+**Implementation**:
+- `inquiry_next` contract: `{state?, complaint?}` → next question/check suggestion; templates (WHO/NICE style) are versioned MKG data (§3.1); inquiry progress = evidence state machine (which slots are filled → what's missing).
+- `red_flag_scan`: `{text}` → `{hits: [{rule, severity, action}]}`; corpus is versioned data, recall is an M1 exit criterion (§6); a hit → emergency response flow (F7') **fires mandatorily, bypassing model self-awareness**.
+- Full contracts in the §3.12 master table.
+
 ### 3.7 Vascular imaging pipeline — CTA segmentation, reconstruction, quantification (S2 extension, staged)
 
-Vascular analysis (coronary CTA, aortic/carotid/peripheral CTA/MRA) is a **different computational species** from everything above: it needs voxel-level segmentation and morphometry. Neither MedGemma 2 nor any LLM provides that — the model's "volume" input is sliced frames (§1.1), and a language model cannot do morphometry. Per the project's founding principle (deterministic computation goes through tools/pipelines; the model narrates), the vascular track is an **offline ML pipeline → Rust quantification tools → model narration**, staged exactly like §3.4:
+**Overview**: Vascular analysis (coronary CTA, aortic/carotid/peripheral CTA/MRA) is a **different computational species** from everything above: it needs voxel-level segmentation and morphometry. Neither MedGemma 2 nor any LLM provides that — the model's "volume" input is sliced frames (§1.1), and a language model cannot do morphometry. Per the project's founding principle (deterministic computation goes through tools/pipelines; the model narrates), the vascular track is an **offline ML pipeline → Rust quantification tools → model narration**, staged exactly like §3.4:
 
 - **V-A (Phase 1, no device claims): 2D reads + deterministic measurement assist** — CT/MR slices enter as mmproj frames; MedGemma does systematic slice reading (test-case H pattern), `report_extract` structures findings with MKG anatomical labels. Quantification is **arithmetic only**: `vasc_measure` computes stenosis % from radiologist-reported or manually-calipered diameters, calcium burden from reported Agatston scores, aneurysm diameters from given measurements, nodule sizing per Lung-RADS criterion data (§10.5). No auto-segmentation, no auto-claims.
 - **V-B (Phase 2+, partnership-gated): offline segmentation + reconstruction** — `scripts/segment_vessels.py` (same offline pattern as `register_3d.py`): TotalSegmentator-class pretrained segmenters + nnU-Net-derived models fine-tuned on public coronary/aortic CTA collections and MICCAI challenge training data (license check → **G8**). Outputs are **data artifacts** the app consumes: vessel masks/centerlines, MPR/CPR/MIP reformat slices, quantification tables (diameter/area stenosis % + length, plaque character by HU threshold — deterministic, calcified vs non-calcified burden, aneurysm diameter, Agatston score). GPU-heavy work stays offline (§12.2 compute rationale); the app never segments on-device.
 - **V-C (Phase 3+, regulatory-gated): claims** — automated stenosis detection / FFR-CT-class functionality is prescription device software (NMPA Class III in China; FDA pathway abroad) → ships only behind the deployment-mode gate (§6) inside physician-edition deployments. The consumer tier stays at measurement/education + referral (§10.7 tier split applies per organ pathway).
 
-Design decisions:
+**Implementation** (design decisions):
 
 1. **Segmentation is not an LLM job** — dedicated vision models do the voxels; MedGemma's roles are narration, report structuring, and hypothesis generation over the quantified findings (same neuro-symbolic split as §3.1).
 2. **Cardiac motion is a data constraint, not a software fix** — clinical coronary CTA is ECG-gated; the pipeline reads gating metadata from DICOM tags and **flags non-gated/free-breathing acquisitions structurally** (motion artifact → false stenosis is the classic failure). Ties to §12.2 registration difficulty #2.
@@ -187,7 +243,7 @@ Design decisions:
 
 ### 3.8 Organ-specific pathways — the organ matrix (depth is a decision, not an oversight)
 
-The document is organ-agnostic **by design** (§9.7: one end-to-end pathway beats horizontal coverage). Organs enter through three generic channels — MKG `anatomical_structure` nodes (§3.1), Stage A 2D localization (§3.4), deterministic scoring in `clinical_calc` (§10.5). This matrix makes per-organ depth an explicit decision; **at most one organ pathway goes deep per phase** (Phase 0: respiratory — already the bounded scenario, §6; Phase 2+: coronary/vascular candidate, §3.7). Everything else stays on generic channels: read + score + refer.
+**Overview**: The document is organ-agnostic **by design** (§9.7: one end-to-end pathway beats horizontal coverage). Organs enter through three generic channels — MKG `anatomical_structure` nodes (§3.1), Stage A 2D localization (§3.4), deterministic scoring in `clinical_calc` (§10.5). This matrix makes per-organ depth an explicit decision; **at most one organ pathway goes deep per phase** (Phase 0: respiratory — already the bounded scenario, §6; Phase 2+: coronary/vascular candidate, §3.7). Everything else stays on generic channels: read + score + refer.
 
 | Organ | Primary modalities | Generic channels (all organs) | Organ-specific additions | Depth / phase |
 |---|---|---|---|---|
@@ -201,6 +257,78 @@ The document is organ-agnostic **by design** (§9.7: one end-to-end pathway beat
 
 Boundary rules: organ-specific **quantitative claims** follow the same tier split as §10.7 (consumer = education/measurement/reference; diagnostic authority = physician edition); per-organ validation cohorts are additional institutional cost (§12.1) — one more reason for the one-pathway-per-phase discipline.
 
+### 3.9 PHR three lists & the personal health record (longitudinal backbone)
+
+**Overview**: The medical process is keyed by three lists — problem list, medication list (current + past), allergy list; everything downstream keys off them: DDI checks need the medication list, contraindication checks need allergies + problems, DHSSM risk needs the problem list as priors (§10.1). The PHR is the cross-encounter longitudinal backbone; DHSSM states are one component of it, not the whole record.
+
+**Contents**:
+- **Three lists**: problems (label/onset/status), medications (current + past: drug/dose/route/start-stop), allergies (allergen/reaction/severity) — first-class SQLite structures, not JSON blobs, with list-management tools (read/write).
+- **PHR aggregation**: problems, medications, allergies, lab/imaging history, encounter summaries — all keyed by patient profile.
+- **Asynchronous evidence integration**: real care arrives out-of-band (symptoms today, labs in 3 days, imaging next week) → "new evidence arrived → reassess → notify user" workflow.
+
+**Implementation**:
+- Tables: `phr_problem(id, patient_id, label, code, onset, status(active/resolved), source)`, `phr_medication(id, patient_id, drug, dose, route, status(current/past), started, stopped, source)`, `phr_allergy(id, patient_id, allergen, reaction, severity, verified)`.
+- Write path unique and deterministic: list maintenance happens via tool-execution hooks (Rust) — `report_extract` discovers problems/allergies → lists; `inquiry_next` collects → lists; the model never writes tables directly.
+- Keys and priors: `drug_recommend` reads medication + allergy lists before DDI/contraindication checks; `inquiry_next` uses the problem list as priors; the DHSSM state vector takes problem list + PRS (§11) as static priors.
+- Async evidence-integration workflow: evidence arrives (user dictation / lab report / imaging artifact) → lands as evidence rows → triggers reassessment (`dhssm_track` → `dhssm_predict` → differential update) → notify-rust desktop notification; consumption idempotent (consumed flag), audit covers every trigger. Today's F1 assumes a synchronous session — this is the Phase 1 structural补课 item (§10.1).
+
+### 3.10 Care-plan engine (chronic-disease management loop)
+
+**Overview**: Turns DHSSM from "risk display" into a management component — the most defensible stage for long-term "替代医生" (chronic management is protocolized); currently a Phase 3 candidate scenario (§10.2), v1 ships with M2.
+
+**Contents**: Four care-plan elements — **target state** (e.g. BP < 130/80, individualized by age/comorbidity), **monitoring schedule** (visit cadence per chronic-disease follow-up norms), **intervention triggers** (threshold breach → escalate/adjust), **escalation rules** (when to refer); follow-up reminders and re-examination scheduling.
+
+**Implementation**:
+- Tables: `care_plan(id, patient_id, condition, status, created_at)`, `care_goal(plan_id, target_expr, rationale, guideline_ref)`, `care_trigger(plan_id, kind(monitor/escalate/refer), expr, action, cooldown)`.
+- Trigger evaluation is deterministic: `dhssm_track` writes new states → trigger expressions evaluated in Rust (same pattern as §3.2 L1 thresholds) → actions generated (reminders/escalation/referral documents §10.4) — no model self-awareness.
+- Goals are data: target expressions and follow-up cadence come from guidelines (versioned, auditable); individualization parameters (age/comorbidity) are data tables; goals titrate over time.
+- Reminders: desktop via the existing notify-rust dep; mobile later (§10.2).
+- Loop: treatment-response evaluation (§10.6) → outcome capture (§10.8 → §3.9) → goal/trigger calibration → threshold updates through the review queue (S6).
+
+### 3.11 clinical_calc — the deterministic scoring engine
+
+**Overview**: The convergence point for all deterministic medical arithmetic (Principle 2: medical quantitative computation is always a Rust tool — auditable, gold-standard tested, zero hallucination). The model narrates; the tool computes.
+
+**Contents**: Calculator inventory (each = versioned rule data + gold-standard test vectors): CrCl/eGFR (Cockcroft-Gault, CKD-EPI), renal dose adjustment, DDI checks, staging & severity scores (TNM, Child-Pugh, NYHA, Wells, CHA2DS2-VASc, APACHE/SOFA, §10.5), FIB-4/fibrosis (§3.8), Lung-RADS nodule sizing (§3.7), Agatston/calcium burden, Mendelian arithmetic (`carrier_risk` is a separate tool, same pattern, §11.2), BSA and other basic conversions.
+
+**Implementation**:
+- Unified contract: `clinical_calc({calculator, params}) → {result, formula_version, inputs_echo, references[]}` — every result echoes inputs and formula version (evidence row, §3.1).
+- Rules are data: formulas/thresholds/reference ranges are versioned TOML (same pattern as §3.2 `params/`), **population-aware** reference ranges (age/sex/pregnancy stratification, §12) — not single values.
+- Gold-standard tests: every calculator ships with published-case test vectors (e.g. the original CKD-EPI paper cases), CI-enforced — calculator changes must pass all vectors.
+- Boundary: calculator selection and clinical interpretation belong to the model/physician; clinical_calc provides deterministic arithmetic and echoes inputs — wrong input produces a wrong result, but the result is always traceable.
+
+### 3.12 Medical tool contract master table (11 tools)
+
+All implement the existing `Tool` trait (`crates/agent`), automatically getting manifest injection, tri-state permissions (ask-to-start posture), mandatory audit, grammar-constrained calls, and error-feedback self-correction.
+
+| Tool | Input | Output | Phase |
+|---|---|---|---|
+| `mkg_query` | `{from, relation?, depth, limit}` | paths with evidence citations | 0 |
+| `mkg_explain` | `{diagnosis \| findings[]}` | supporting/contradicting chains (with evidence_id) | 0–1 |
+| `drug_recommend` | `{location/tissue, infection?, patient factors}` | `[{drug, dose, route, timing, expected tissue concentration, mechanism, risk, monitoring}]` (each cites evidence) | 0 |
+| `dhssm_track` | `{patient, vars:[{name, value, unit, t?, source}]}` | write ack + trend summary | 0 |
+| `dhssm_predict` | `{patient, horizon}` | `{risk_score, onset_window, driving_paths[], intervention_points[]}` | 0 (L1) / 1 (L2) |
+| `clinical_calc` | `{calculator, params}` | `{result, formula_version, inputs_echo, references[]}` (§3.11) | 0 |
+| `report_extract` | `{attachment, modality?}` | structured findings + MKG anatomical labels (+ 2D annotation, Stage A) | 0–1 |
+| `inquiry_next` | `{state?, complaint?}` | next question/check step (pathway template × current evidence state) | 0 |
+| `red_flag_scan` | `{text}` | `{hits:[{rule, severity, action}]}` (deterministic, in front of the model) | 0 |
+| `carrier_risk` | `{pedigree, pattern/variant}` | `{per-pregnancy risk, inheritance pattern, explanation}` (Mendelian arithmetic, §11.2) | 1 |
+| `vasc_measure` | `{measurements \| report text}` | `{stenosis %, calcium burden, diameters, Lung-RADS category}` (arithmetic only, §3.7) | 1–2 |
+
+Contract discipline: all tools are ordinary registry entries — no medical special-casing in the agent core; `red_flag_scan` sits architecturally in front of the model (deterministic layer, never relying on model self-awareness); write-type tools (`dhssm_track`) go through PHR hooks (§3.9).
+
+### 3.13 Evaluation framework & gold standards
+
+**Overview**: Every phase's exit criteria are quantitative results on evaluation sets (§6/§7) — evaluation is the gate's go/no-go basis, not post-hoc decoration; without a harness, exit criteria are just slogans.
+
+**Contents**: Evaluation-set inventory (all versioned data, signed manifests): MedQA-style subset (bounded scenarios), red-flag recall corpus (Chinese medical red flags, incl. near-miss variants), PGx rule gold-standard tests (§3.11), DHSSM held-out longitudinal validation (§3.2), 2D localization vs radiologist reads small sample (G-A), inter-rater reliability protocol (§9.1), demographic-parity (equity) evaluation, prospective validation design (Phase 2).
+
+**Implementation**:
+- `scripts/eval/` (Python, uv/lockfile pinned) + Rust integration tests (gold-standard vectors as CI fixtures).
+- Evaluation sets are versioned data: every result recorded with model/KG version + sampling-parameter metadata (M2) — reproducibility = registration-dossier requirement.
+- Failure-mode/adverse-event analysis (§9.1) flows through the same evaluation pipeline: incident → corpus supplementation → regression.
+- Gate mapping: evaluation-set results feed directly into §5 gates and §12.4 go/no-go criteria.
+
 ---
 
 ## 4. Code architecture
@@ -211,7 +339,7 @@ crates/
 ├── mkg/            # NEW: knowledge graph store + CTE chain queries + evidence + extraction pipeline hooks
 ├── dhssm/          # NEW: state schema, time-series store, deterministic dynamics, θ estimation, trajectories
 ├── core/            # existing: config (catalog metadata), crypto, storage
-├── sqlite/          # existing: + states/nodes/edges/evidence/reports tables (migration)
+├── sqlite/          # existing: + states/nodes/edges/evidence/reports/review_queue/phr_*/care_* tables (migration)
 apps/
 ├── cli/
 │   └── src/capabilities/
@@ -231,7 +359,8 @@ scripts/
 ├── fit_dhssm.py       # NEW (Phase 1+): offline dynamics fitting → parameter TOML export
 ├── variant_effects.py  # NEW (Phase 1+): offline ESM/AlphaMissense scoring of variant nodes → evidence rows (§11.5)
 ├── register_3d.py     # NEW (Phase 2): offline ITK/Elastix pipeline
-└── segment_vessels.py # NEW (Phase 2+): offline CTA vessel/organ segmentation + morphometry → artifacts (§3.7)
+├── segment_vessels.py # NEW (Phase 2+): offline CTA vessel/organ segmentation + morphometry → artifacts (§3.7)
+└── eval/               # NEW (Phase 0+): evaluation framework & gold-standard vectors (§3.13)
 ```
 
 Dependency direction stays acyclic: `crates/agent ← apps/cli ← apps/chat`; `mkg`/`dhssm` are leaf crates depended on by `apps/cli` capabilities. All new code is pure Rust + SQLite → compiles on every platform (mobile gets text intake + DHSSM tracking; vision/inquiry UX scales down gracefully).
@@ -313,7 +442,7 @@ The design above covers the capability → architecture → path spine; the area
 
 ### 9.1 Clinical governance (blocks Phase 1 exit criteria)
 - **Clinical review structure**: MKG edges, DHSSM thresholds, red-flag corpora, and the antibiotic tables all need clinician validation. No advisory structure exists → need clinical advisors or a hospital informatics partnership before the "clinician-rated plausibility" exit criterion can be met.
-- **Evaluation protocol**: beyond "MedQA-style subset + red-flag recall": golden reference sets per scenario, inter-rater reliability protocol, failure-mode/adverse-event analysis, demographic-parity (equity) evaluation, prospective validation design (Phase 2).
+- **Evaluation protocol**: beyond "MedQA-style subset + red-flag recall": golden reference sets per scenario, inter-rater reliability protocol, failure-mode/adverse-event analysis, demographic-parity (equity) evaluation, prospective validation design (Phase 2). Evaluation framework design: §3.13.
 - **Special populations**: pediatric / obstetric / geriatric / renal-hepatic impairment dose safety is undesigned; dosing errors are fatal there. Per-population validation gates before those scenarios go live.
 - **Incident response**: no plan for a medical-error incident (report → clinical review → KB/parameter fix → notify affected users).
 - **Antimicrobial stewardship**: `drug_recommend` must encode stewardship rules (spectrum escalation, culture-driven de-escalation), not just a convenience table.
@@ -365,27 +494,27 @@ The design above covers the capability → architecture → path spine; the area
 | Process stage | Coverage today | Gap |
 |---|---|---|
 | Prevention & screening | ✗ (design starts at symptoms) | screening programs by risk group, vaccination reminders, health-checkup interpretation as an entry point |
-| Health monitoring | 🟡 DHSSM stores time series | no care-plan/scheduling layer on top of the state store |
+| Health monitoring | 🟡 DHSSM stores time series | care-plan/scheduling layer designed (§3.10) |
 | Triage & intake | 🟡 inquiry flow | medical-record completeness standard, graded triage levels, referral documents |
 | Diagnostics | ✗ | next-best-examination engine, staging/severity scoring |
 | Diagnosis | ✅ differential + evidence chains | diagnostic criteria as first-class versioned data, adversarial differential, "cannot diagnose yet" path |
 | Treatment | 🟡 pharmacology chain | non-pharmacologic therapy, surgical referral, pregnancy/geriatric categories, MDT mode, response-evaluation loop |
 | Execution & monitoring | ✗ | medication adherence, adverse-reaction capture |
-| Follow-up / chronic care | ✗ (Phase 3 candidate) | **care-plan engine — the biggest structural gap** |
+| Follow-up / chronic care | 🟡 component design added (§3.10) | v1 ships with M2; full loop is a Phase 3 candidate scenario |
 | Referral | 🟡 red-flag → emergency | graded triage, upward/downward referral, referral letters |
 | Emergency | 🟡 detection exists | response workflow (call, location share, bystander guidance) |
 | Palliative / end-of-life | ✗ | acknowledged stage; out of scope for now |
 | Public health | ✗ | family-cohort signals — privacy design decision required |
 
 ### 10.1 Longitudinal backbone: the personal health record
-- The medical process is keyed by three lists that the design does not yet have as first-class structures: **problem list, medication list (current + past), allergy list**. Everything downstream keys off them: DDI checks need the medication list, contraindication checks need allergies + problems, DHSSM risk needs the problem list as priors.
+- The medical process is keyed by three lists, now designed as first-class SQLite structures (component design: §3.9): **problem list, medication list (current + past), allergy list**. Everything downstream keys off them: DDI checks need the medication list, contraindication checks need allergies + problems, DHSSM risk needs the problem list as priors.
 - An episode-independent **PHR** (personal health record) spanning encounters: problems, medications, allergies, lab/imaging history, encounter summaries. DHSSM states are one component of it, not the whole record.
-- **Asynchronous evidence integration**: real care arrives out-of-band (symptoms today, labs in 3 days, imaging next week). Needed: "new evidence arrived → reassess → notify user" workflow; today's flow assumes a synchronous session.
+- **Asynchronous evidence integration**: real care arrives out-of-band (symptoms today, labs in 3 days, imaging next week). Needed: "new evidence arrived → reassess → notify user" workflow; today's flow assumes a synchronous session — workflow design: §3.9.
 
 ### 10.2 Care-plan engine (chronic-disease management loop)
 - The piece that turns DHSSM from "risk display" into management: a **care plan** = target state (e.g. BP < 130/80, individualized by age/comorbidity) + monitoring schedule (visit cadence per 慢病随访规范) + intervention triggers (threshold breach → escalate/adjust) + escalation rules (when to refer).
 - Follow-up reminders and re-examination scheduling (desktop notifications via the existing `notify-rust` dep; mobile later); goal titration over time.
-- This is the stage where "替代医生" is most defensible long-term (chronic management is protocolized), and it is currently only a Phase 3 candidate scenario with no component design.
+- This is the stage where "替代医生" is most defensible long-term (chronic management is protocolized); component design: §3.10 — currently only a Phase 3 candidate scenario, v1 ships with M2.
 
 ### 10.3 Prevention & screening entry points
 - The design starts when the patient is already sick. Missing: **screening programs by risk group** (lung cancer LDCT for smokers per guidelines, cervical/colorectal screening schedules), vaccination reminders, health-checkup report interpretation as a common entry point (A3 already covers report reading — wire it to risk stratification, not just explanation).
@@ -395,6 +524,7 @@ The design above covers the capability → architecture → path spine; the area
 - **Graded triage**: red-flag → emergency detection exists, but the process needs graded levels (e.g. 急诊四级分诊 style: immediate / urgent / routine / self-care-with-observation) driving different workflows — including "self-care with defined re-evaluation window" (the most common real outcome, currently undesigned).
 - **Referral documents**: when the system decides the case exceeds its scope, it should generate a referral letter (转诊单: summary of findings, evidence chains, questions for the receiving clinician) — the honest "I cannot handle this" artifact, and the bridge to real care. Upward/downward referral (双向转诊) for the physician edition.
 - **Emergency response beyond detection**: tel: dialing emergency services, location sharing (geo import exists in the X SDK), bystander first-aid guidance (CPR cadence via the voice loop/TTS while waiting for the ambulance). Detection without a response workflow is a dead end.
+- **Design landing**: triage levels are versioned data (immediate/urgent/routine/self-care-with-observation-window) driving different workflows; referral letters = report-object variants (findings summary + evidence chains + questions for the receiving clinician), generated by `apps/chat/medical.rs`; bidirectional referral status tracked in the PHR (§3.9).
 
 ### 10.5 Diagnostics: criteria, staging, examination selection
 - **Diagnostic criteria as first-class MKG data**: versioned criterion sets (e.g. diabetes diagnostic criteria, classification criteria for autoimmune disease) — the differential engine should evaluate cases against criteria, not just symptom associations, and cite which criteria are met/unmet.
@@ -417,10 +547,12 @@ The design above covers the capability → architecture → path spine; the area
 ### 10.8 Outcome feedback & the accuracy loop
 - S6 currently learns from **literature only**. The medical process produces its own ground truth: final/delayed diagnoses after real encounters, treatment outcomes, user-reported resolution. Needed: outcome-capture hooks (did the user get better? what did the hospital finally diagnose?) feeding DHSSM calibration and MKG edge weights.
 - Without this loop the system cannot self-measure; with it, accuracy claims become evidence-based (and regulatorily required eventually).
+- **Design landing**: outcome-capture hooks = structured follow-up (user-reported resolution? hospital final diagnosis?) → `outcomes` table → feeds DHSSM calibration (§3.2 L2 refit) and MKG edge weights (§3.1); family-cohort signals default off in the consumer tier (privacy decision, above).
 - **Family-cohort signals** (household illness clustering → influenza-like outbreak detection) are a unique ChatX capability (the family group is a natural cohort) but privacy-sensitive: an explicit design decision is required (probably: off in the consumer tier; the data would never leave devices anyway under the sovereignty model, but aggregate reporting would).
 
 ### 10.9 Care roles & caregiver workflow
 - Real elderly care involves **care recipients and caregivers as distinct roles**: medication reminders must reach the right person, guardianship access (§9.3) must be role-based, and the caregiver needs their own education/reminders. The design assumes a single user-per-device; the family scenarios (A8) imply multi-role state.
+- **Design landing**: role model (care recipient/caregiver/guardian) as first-class state; reminders routed by role; the guardianship access matrix (§9.3) determined by role, not device — multi-role state is a Phase 2 structural item.
 
 ---
 
