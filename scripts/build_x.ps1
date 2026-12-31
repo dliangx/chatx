@@ -49,7 +49,15 @@ function Build-App {
         Err "cargo build failed: $_"
     }
 
+    # cdylib artifacts are named after the *crate* name, and cargo maps
+    # hyphens to underscores there (package "canvas-demo" -> canvas_demo.wasm),
+    # while bin artifacts keep the package name. Try both.
     $artifact = Join-Path $X "target\wasm32-wasip1\release\${Pkg}.wasm"
+    if (-not (Test-Path $artifact)) {
+        $crateName = $Pkg -replace '-', '_'
+        $alt = Join-Path $X "target\wasm32-wasip1\release\${crateName}.wasm"
+        if (Test-Path $alt) { $artifact = $alt }
+    }
     if (-not (Test-Path $artifact)) {
         Err "missing: $artifact (build output):`n$wasmLog"
     }

@@ -62,6 +62,14 @@ function Say($m) { Write-Host "==> $m" -ForegroundColor Cyan }
 function Ok($m)  { Write-Host "    $m" -ForegroundColor Green }
 function Err($m) { $m | ForEach-Object { Write-Host $_ -ForegroundColor Red }; exit 1 }
 
+# Windows PowerShell 5.1 turns a native command's stderr into ErrorRecords; under
+# $ErrorActionPreference = "Stop" the very first progress line (cargo/rustup
+# write to stderr) would terminate the script as a NativeCommandError. Native
+# invocations therefore run through this helper with a temporarily relaxed
+# preference; real failures are still caught by the $LASTEXITCODE checks at the
+# call sites (same pattern as scripts/build_x.ps1).
+function Invoke-Native { param([scriptblock]$Cmd) $p = $ErrorActionPreference; $ErrorActionPreference = "Continue"; try { & $Cmd } finally { $ErrorActionPreference = $p } }
+
 Write-Host ""
 Write-Host ("──── chatx Windows build  (target = {0}, {1}) ────" -f $Target, $Mode)
 
@@ -72,10 +80,10 @@ if (-not (CmdOnPath "cargo"))  { Err "cargo not found on PATH. Install Rust: htt
 if (-not (CmdOnPath "rustup")) { Err "rustup not found on PATH. Install Rust: https://rustup.rs" }
 
 # ── rustup target ──────────────────────────────────────────────────────────────
-$installed = (rustup target list --installed) -split "`n" | ForEach-Object { $_.Trim() }
+$installed = (Invoke-Native { rustup target list --installed }) -split "`n" | ForEach-Object { $_.Trim() }
 if ($installed -notcontains $Target) {
     Say "rustup target add $Target"
-    rustup target add $Target | Out-Null
+    Invoke-Native { rustup target add $Target } | Out-Null
     if ($LASTEXITCODE -ne 0) { Err "rustup target add failed for $Target" }
 }
 
@@ -386,11 +394,11 @@ foreach ($Variant in $Variants) {
     Say "CX_GPU_BACKEND=$Variant"
     if ($Release) {
         Say "cargo build -p chatx --target $Target --release"
-        cargo build -p chatx --target $Target --release
+        Invoke-Native { cargo build -p chatx --target $Target --release }
     }
     else {
         Say "cargo build -p chatx --target $Target (debug)"
-        cargo build -p chatx --target $Target
+        Invoke-Native { cargo build -p chatx --target $Target }
     }
     if ($LASTEXITCODE -ne 0) { Err "cargo build failed (exit $LASTEXITCODE) for the $Variant variant" }
 
