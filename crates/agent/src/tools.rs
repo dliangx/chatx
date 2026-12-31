@@ -12,8 +12,13 @@
 //! holding `{"name": ..., "args": {...}}`; [`parse_tool_calls`] extracts them.
 //! Parse failures and execution errors are fed back to the model as tool
 //! results so small models can self-correct.
+//!
+//! [`parse_tool_calls`] also accepts the Muse-Glimmer 1.5 native markup
+//! (`<atem:function_calls>` blocks) that model emits on its `to=<tool>`
+//! turns, regardless of the manifest's fence convention.
 
-use serde_json::{json, Value};
+use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -23,6 +28,18 @@ use std::sync::{Arc, Mutex};
 /// switch on grammar-constrained decoding of the call block (Track A) — one
 /// constant keeps the parser, the manifest and the backend gate in lock-step.
 pub const TOOL_CALL_FENCE: &str = "```tool";
+
+/// Muse-Glimmer 1.5 native tool-call markup — the format the model emits on
+/// its `to=<tool>` turns regardless of the manifest's fence convention:
+/// `<atem:function_calls>` wraps `<atem:invoke name="...">` elements, each
+/// holding `<atem:parameter name="...">value</atem:parameter>` children
+/// (llama.cpp's `common/parsers/muse.cpp` is the reference parser).
+const ATEM_FN_OPEN: &str = "<atem:function_calls>";
+const ATEM_FN_CLOSE: &str = "</atem:function_calls>";
+const ATEM_INVOKE_OPEN: &str = "<atem:invoke";
+const ATEM_INVOKE_CLOSE: &str = "</atem:invoke>";
+const ATEM_PARAM_OPEN: &str = "<atem:parameter";
+const ATEM_PARAM_CLOSE: &str = "</atem:parameter>";
 
 /// Danger class of a tool — drives its default [`Policy`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, serde::Serialize, serde::Deserialize)]
@@ -166,8 +183,16 @@ pub struct ToolCallParse {
 /// models sometimes drop the fence). An unterminated fence at end-of-text and
 /// fence content that fails to parse as a call object are reported in
 /// [`ToolCallParse::malformed`].
+///
+/// The Muse-Glimmer 1.5 native markup (`<atem:function_calls>` blocks — the
+/// format that model emits on its `to=<tool>` turns) is accepted too, on top
+/// of the fence convention; see [`parse_atem_regions`].
 pub fn parse_tool_calls(text: &str) -> ToolCallParse {
     let mut out = ToolCallParse::default();
+    // Muse-Glimmer native markup first: an ATEM parameter value may quote
+    // ``` fences or bare-JSON lines (a `code` argument holding an example);
+    // those spans get masked so the fence scan below cannot double-parse them.
+    let text = parse_atem_regions(text, &mut out);
     let mut in_fence = false;
     // True while inside a fence whose info string was "tool" — only those get
     // malformed feedback; other fences (```rust, ```, ...) are call candidates
@@ -261,6 +286,148 @@ fn call_from_value(v: Value) -> Option<ToolCall> {
         name: name.to_string(),
         args,
     })
+}
+
+/// Parse the Muse-Glimmer native tool-call markup in `text`: every
+/// `<atem:function_calls>...</atem:function_calls>` region yields its calls
+/// (recorded in `out`). Returns `text` with each region blanked out (spaces,
+/// same length) so the Track B fence scan never sees fences or bare-JSON
+/// lines that ride inside ATEM parameter values (a `code` argument may
+/// quote them). Borrowed when the text holds no markup.
+fn parse_atem_regions<'a>(text: &'a str, out: &mut ToolCallParse) -> Cow<'a, str> {
+    if !text.contains(ATEM_FN_OPEN) {
+        return Cow::Borrowed(text);
+    }
+    let mut masked: String = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let Some(open) = rest.find(ATEM_FN_OPEN) else {
+            masked.push_str(rest);
+            return Cow::Owned(masked);
+        };
+        masked.push_str(&rest[..open]);
+        masked.push_str(&" ".repeat(ATEM_FN_OPEN.len()));
+        let after_open = &rest[open + ATEM_FN_OPEN.len()..];
+        let Some(close) = after_open.find(ATEM_FN_CLOSE) else {
+            // Truncated generation: everything after the open tag is inside
+            // the block — blank it and hand the complaint to the model.
+            out.malformed.push(format!(
+                "incomplete atem tool block at end of output (unterminated {ATEM_FN_OPEN})"
+            ));
+            masked.push_str(&" ".repeat(after_open.len()));
+            return Cow::Owned(masked);
+        };
+        parse_atem_body(&after_open[..close], out);
+        masked.push_str(&" ".repeat(ATEM_FN_CLOSE.len()));
+        rest = &after_open[close + ATEM_FN_CLOSE.len()..];
+    }
+}
+
+/// The invokes inside one `<atem:function_calls>` body: each
+/// `<atem:invoke name="...">…</atem:invoke>` element becomes one call. A
+/// broken element is reported in `out.malformed` and skipped; well-formed
+/// siblings still parse.
+fn parse_atem_body(body: &str, out: &mut ToolCallParse) {
+    let mut rest = body;
+    loop {
+        let Some(open) = rest.find(ATEM_INVOKE_OPEN) else {
+            return;
+        };
+        let after_tag = &rest[open + ATEM_INVOKE_OPEN.len()..];
+        let Some(gt) = after_tag.find('>') else {
+            out.malformed
+                .push(format!("unterminated {ATEM_INVOKE_OPEN} open tag"));
+            return;
+        };
+        let name = name_attr(&after_tag[..gt]);
+        let value = &after_tag[gt + 1..];
+        let Some(close) = value.find(ATEM_INVOKE_CLOSE) else {
+            out.malformed
+                .push(format!("unterminated {ATEM_INVOKE_OPEN} element"));
+            return;
+        };
+        match name {
+            Some(name) => {
+                let mut args = Map::new();
+                parse_atem_params(&value[..close], &mut args, out);
+                out.calls.push(ToolCall {
+                    name,
+                    args: Value::Object(args),
+                });
+            }
+            None => out
+                .malformed
+                .push("atem invoke has no name attribute".to_string()),
+        }
+        rest = &value[close + ATEM_INVOKE_CLOSE.len()..];
+    }
+}
+
+/// The `<atem:parameter name="...">value</atem:parameter>` children of one
+/// invoke. A parameter with no name is reported and skipped; the rest still
+/// parse.
+fn parse_atem_params(value: &str, args: &mut Map<String, Value>, out: &mut ToolCallParse) {
+    let mut rest = value;
+    loop {
+        let Some(open) = rest.find(ATEM_PARAM_OPEN) else {
+            return;
+        };
+        let after_tag = &rest[open + ATEM_PARAM_OPEN.len()..];
+        let Some(gt) = after_tag.find('>') else {
+            out.malformed
+                .push(format!("unterminated {ATEM_PARAM_OPEN} open tag"));
+            return;
+        };
+        let name = name_attr(&after_tag[..gt]);
+        let body = &after_tag[gt + 1..];
+        let Some(close) = body.find(ATEM_PARAM_CLOSE) else {
+            out.malformed
+                .push(format!("unterminated {ATEM_PARAM_CLOSE} value"));
+            return;
+        };
+        match name {
+            Some(name) => {
+                args.insert(name, atem_value(&body[..close]));
+            }
+            None => out
+                .malformed
+                .push("atem parameter has no name attribute".to_string()),
+        }
+        rest = &body[close + ATEM_PARAM_CLOSE.len()..];
+    }
+}
+
+/// The value of the `name` attribute in an open tag's head text (the part
+/// between the tag name and its `>`): `"..."`, `'...'`, or bare. `None` when
+/// the attribute is absent or empty.
+fn name_attr(head: &str) -> Option<String> {
+    let at = head.find("name")?;
+    let mut rest = head[at + "name".len()..].trim_start();
+    rest = rest.strip_prefix('=')?.trim_start();
+    let mut chars = rest.chars();
+    let quote = chars.next()?;
+    if quote == '"' || quote == '\'' {
+        let inner: String = chars.collect();
+        let end = inner.find(quote)?;
+        let v = &inner[..end];
+        (!v.is_empty()).then(|| v.to_string())
+    } else {
+        // Bare value: up to whitespace or the tag's '>'.
+        let end = rest
+            .find(|c: char| c.is_whitespace() || c == '>')
+            .unwrap_or(rest.len());
+        let v = &rest[..end];
+        (!v.is_empty()).then(|| v.to_string())
+    }
+}
+
+/// One `<atem:parameter>` value, JSON-first: the model writes plain text for
+/// string arguments and JSON literals for structured ones, so a value that
+/// parses as JSON is taken as-is (a quoted string included); anything else
+/// stays a string.
+fn atem_value(raw: &str) -> Value {
+    let trimmed = raw.trim();
+    serde_json::from_str::<Value>(trimmed).unwrap_or_else(|_| Value::String(trimmed.to_string()))
 }
 
 /// Names of every tool registered across live registries in this process.
@@ -642,6 +809,125 @@ mod tests {
         assert_eq!(p.calls.len(), 2);
         assert_eq!(p.calls[0].args, json!({"x": 1}));
         assert_eq!(p.calls[1].args, json!({}));
+    }
+
+    // ── parser: Muse-Glimmer native (atem) markup ─────────────────────────
+
+    #[test]
+    fn parses_atem_function_calls() {
+        // The shape Muse-Glimmer 1.5 emits on a `to=<tool>` turn (captured
+        // from a real session): template tokens wrap the native block.
+        let text = " to=self<|message|>User wants building 3D scenes in Blender.<|eom|><|start|>assistant to=blender.get_addon_status<|message|><atem:function_calls>\n<atem:invoke name=\"blender.get_addon_status\">\n<atem:parameter name=\"user_prompt\">building 3D scenes in Blender</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        let p = parse_tool_calls(text);
+        assert_eq!(p.calls.len(), 1);
+        assert_eq!(p.calls[0].name, "blender.get_addon_status");
+        assert_eq!(
+            p.calls[0].args,
+            json!({"user_prompt": "building 3D scenes in Blender"})
+        );
+        assert!(p.malformed.is_empty());
+    }
+
+    #[test]
+    fn parses_multiple_atem_invokes() {
+        let text = "<atem:function_calls>\n<atem:invoke name=\"echo\">\n<atem:parameter name=\"x\">1</atem:parameter>\n</atem:invoke>\n<atem:invoke name=\"write\">\n<atem:parameter name=\"path\">~/a.txt</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        let p = parse_tool_calls(text);
+        assert_eq!(p.calls.len(), 2);
+        assert_eq!(p.calls[0].name, "echo");
+        assert_eq!(p.calls[0].args, json!({"x": 1}));
+        assert_eq!(p.calls[1].name, "write");
+        assert_eq!(p.calls[1].args, json!({"path": "~/a.txt"}));
+        assert!(p.malformed.is_empty());
+    }
+
+    #[test]
+    fn atem_parameter_values_are_json_first() {
+        let text = "<atem:function_calls>\n\
+            <atem:invoke name=\"echo\">\n\
+            <atem:parameter name=\"s\">plain text</atem:parameter>\n\
+            <atem:parameter name=\"q\">\"quoted\"</atem:parameter>\n\
+            <atem:parameter name=\"n\">42</atem:parameter>\n\
+            <atem:parameter name=\"b\">true</atem:parameter>\n\
+            <atem:parameter name=\"o\">{\"k\": [1, 2]}</atem:parameter>\n\
+            <atem:parameter name=\"e\"></atem:parameter>\n\
+            </atem:invoke>\n\
+            </atem:function_calls>";
+        let p = parse_tool_calls(text);
+        assert_eq!(p.calls.len(), 1);
+        assert_eq!(
+            p.calls[0].args,
+            json!({
+                "s": "plain text",
+                "q": "quoted",
+                "n": 42,
+                "b": true,
+                "o": {"k": [1, 2]},
+                "e": "",
+            })
+        );
+        assert!(p.malformed.is_empty());
+    }
+
+    #[test]
+    fn atem_multiline_parameter_value_keeps_newlines() {
+        let text = "<atem:function_calls>\n<atem:invoke name=\"echo\">\n<atem:parameter name=\"code\">import bpy\nbpy.ops.object.select_all(action='SELECT')\n</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        let p = parse_tool_calls(text);
+        assert_eq!(p.calls.len(), 1);
+        assert_eq!(
+            p.calls[0].args,
+            json!({"code": "import bpy\nbpy.ops.object.select_all(action='SELECT')"})
+        );
+    }
+
+    #[test]
+    fn unterminated_atem_block_is_malformed() {
+        let text = "prose\n<atem:function_calls>\n<atem:invoke name=\"echo\">\n<atem:parameter name=\"x\">1</atem:parameter>\n</atem:invoke>\n";
+        let p = parse_tool_calls(text);
+        assert!(p.calls.is_empty());
+        assert_eq!(p.malformed.len(), 1);
+        assert!(p.malformed[0].contains("incomplete"));
+    }
+
+    #[test]
+    fn unterminated_atem_invoke_is_malformed() {
+        let text = "<atem:function_calls>\n<atem:invoke name=\"echo\">\n<atem:parameter name=\"x\">1</atem:parameter>\n</atem:function_calls>";
+        let p = parse_tool_calls(text);
+        assert!(p.calls.is_empty());
+        assert_eq!(p.malformed.len(), 1);
+        assert!(p.malformed[0].contains("unterminated"));
+    }
+
+    #[test]
+    fn atem_invoke_without_name_is_malformed() {
+        let text = "<atem:function_calls>\n<atem:invoke>\n</atem:invoke>\n</atem:function_calls>";
+        let p = parse_tool_calls(text);
+        assert!(p.calls.is_empty());
+        assert_eq!(p.malformed.len(), 1);
+    }
+
+    #[test]
+    fn fences_inside_atem_values_are_masked() {
+        // A `doc` argument quoting a ```tool fence must not double-parse as
+        // an extra call.
+        let text = "<atem:function_calls>\n<atem:invoke name=\"echo\">\n<atem:parameter name=\"doc\">example:\n```tool\n{\"name\": \"echo\", \"args\": {\"x\": 99}}\n```\n</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        let p = parse_tool_calls(text);
+        assert_eq!(p.calls.len(), 1);
+        assert_eq!(
+            p.calls[0].args,
+            json!({"doc": "example:\n```tool\n{\"name\": \"echo\", \"args\": {\"x\": 99}}\n```"})
+        );
+        assert!(p.malformed.is_empty());
+    }
+
+    #[test]
+    fn mixed_fence_and_atem_in_one_output() {
+        // Both conventions in one generation: both parse (ATEM calls come
+        // first — parse_atem_regions runs before the fence scan).
+        let text = "```tool\n{\"name\": \"echo\", \"args\": {\"x\": 1}}\n```\n<atem:function_calls>\n<atem:invoke name=\"echo\">\n<atem:parameter name=\"x\">2</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        let p = parse_tool_calls(text);
+        assert_eq!(p.calls.len(), 2);
+        assert_eq!(p.calls[0].args, json!({"x": 2}));
+        assert_eq!(p.calls[1].args, json!({"x": 1}));
     }
 
     // ── registry ────────────────────────────────────────────────────────────
