@@ -18,7 +18,7 @@
 | 目标 | 边缘/移动/笔记本 | 工作站/本地服务器 |
 | GGUF Q4 | ~5.6 GB | ~16.4–17 GB |
 
-本项目直接使用的能力：**原生医疗工具调用**（在工具使用轨迹上后训练：FHIR/SQL 查询、Python 临床计算——MedCalc 工作流）、EHRQA(FHIR) 95.6（1.5 代为 58.0）、指南锚定、文档抽取（出院小结、检验报告）、图像理解（放射学 2D/纵向/定位、组织病理、皮肤镜、眼底、CT/MRI 体数据、ECG、超声、乳腺摄影、手术视频）、临床音频（仅 E4B）。
+本项目直接使用的能力：**原生医疗工具调用**（在工具使用轨迹上后训练：FHIR/SQL 查询、Python 临床计算——MedCalc 工作流）、EHRQA(FHIR) 95.6（厂商宣称，1.5 代为 58.0；待 `medical-test-cases.md` 实测验证）、指南锚定、文档抽取（出院小结、检验报告）、图像理解（放射学 2D/纵向/定位、组织病理、皮肤镜、眼底、CT/MRI 体数据、ECG、超声、乳腺摄影、手术视频）、临床音频（仅 E4B）。
 
 围绕其设计的约束：**HAI-DEF 许可**（非 Apache；再分发需将 HAI-DEF 条款 §3.2 使用限制传递至下游 → 我们从不捆绑权重，用户在运行时自行下载；应用条款透传该限制）；**量化对医疗 token 的损伤大于其他领域**（提供 Q6/Q8 档位；DB 中更早的 MedGemma 1.5 讨论也标记过 q4_0 过拟合问题 → 优先 Q4_K_M 级或更高，按里程碑验证）；**官方声明未经临床医生审核不得用于诊断/治疗决策** → 这正是法规门禁（§6）要解决的问题；实体输出携带置信度 + 证据 + 审计，使审核在设计上可行。
 
@@ -98,17 +98,20 @@
 **总序**：S1 知识底座，神经符号推理的"符号结构"半边——MKG 提供*有根据的结构*（每条链边携带证据引用），MedGemma 2 提供假设生成、叙述与缺口检测。价值：诊断推理有可追溯结构而非模型自由联想；**未经审核的边永不进入加权图**。
 
 **小结介绍**：
-- **存储**：SQLite（现有 sqlx-sqlite 栈——**不用 Neo4j、不新增数据库依赖**）。表：`nodes(id, type, label, terminologies)`，type ∈ {anatomical_structure, disease, symptom, sign, examination, drug, target, gene, variant, pathway, tissue}；`edges(src, dst, relation, weight, evidence_id)`，relation ∈ {causes, produces, indicates, contraindicates, targets, inhibits, located_in, part_of, treats, interacts_with}；`evidence(id, source, citation, url, extracted_by, reviewed)`；`review_queue`（抽取审核队列，见实现原理）。
+- **存储**：SQLite（现有 sqlx-sqlite 栈——**不用 Neo4j、不新增数据库依赖**），独立于患者数据的 `messages.db`，以签名种子包安装为 `mkg.db`（全流程见技术方案 §3.1）。表：`nodes(id, type, label, terminologies)`，type ∈ {anatomical_structure, disease, symptom, sign, examination, drug, target, gene, variant, pathway, tissue}；`edges(src, dst, relation, weight, evidence_id)`，relation ∈ {causes, produces, indicates, contraindicates, targets, inhibits, located_in, part_of, treats, interacts_with}；`evidence(id, source, citation, url, extracted_by, reviewed)`；`mkg_meta`（当前激活的 `kb_version`、包 sha256、来源许可清单）。客户端只持有已审核的只读快照；抽取审核队列 `review_queue` 只存在于上游构建侧，不进客户端。
 - **内容来源**（许可是决策门禁，§5）：
 
 | 来源 | 内容 | 许可状态 |
 |---|---|---|
 | MeSH (NLM) | 疾病/解剖描述词 | 免费 |
-| DrugCentral / ChEMBL | 药物-靶点-机制、相互作用 | 开放 / CC BY-SA（待核实） |
-| WHO 指南、ATC/DDD | 治疗路径、药物分类 | 开放（按指南逐一核实） |
+| CPubMed-KG | 中文疾病中心三元组（症状、药物、检查等） | CC-BY-ND（平台公告称支持商用；下载/API 入口需登录/申请，以平台最新说明为准） |
+| MONDO / HPO | 疾病本体、人类表型本体 | CC BY 4.0 / 需署名且不得擅自修改内容 |
+| DrugCentral / ChEMBL | 药物-靶点-机制、相互作用 | CC BY-SA 4.0 / CC BY-SA 3.0（再分发须遵守 share-alike） |
+| WHO 指南、ATC/DDD | 治疗路径、药物分类 | 需逐一核实许可；仅纳入许可允许再分发的内容 |
 | 国家处方集/药品说明书 | 剂量、禁忌症 | 取决于辖区 |
-| SNOMED CT / UMLS | 完整术语覆盖 | **需会员/许可——决策门禁** |
-| 文献抽取 | MedGemma 2 从开放获取论文（PMC-OA 类）拉取的关系 | MedGemma 输出 + 人工审核队列 |
+| SNOMED CT / UMLS | 完整术语覆盖 | **需会员/许可——决策门禁；不进可再分发的客户端包** |
+| PrimeKG-Plus / OptimusKG / KRAKEN | 综合生物医学关联图谱（上游参考） | 数据许可与上游来源许可各自适用；仅作上游裁剪原料，绝不整包下发 |
+| 文献抽取 | MedGemma 2 从开放获取论文（PMC-OA 类）拉取的关系 | 上游 MedGemma 输出 + 人工审核队列；客户端不做抽取 |
 
 - **暴露的工具**：`mkg_query`（链查询）、`mkg_explain`（支持/反驳链）——完整契约见 §3.12 总表。
 
@@ -117,15 +120,15 @@
 ```
 crates/mkg/
 ├── schema.rs     # 节点/边类型枚举——type/relation 为固定集合，编译期约束
-├── store.rs      # nodes/edges/evidence/review_queue 读写（sqlx；静态加密沿用既有模式）
+├── store.rs      # nodes/edges/evidence/mkg_meta 只读查询 + 种子包安装（sqlx；review_queue 仅在上游构建侧）
 ├── query.rs      # WITH RECURSIVE CTE 多跳链查询（mkg_query 后端：症状 → 疾病 → 药物 → 靶点）
 ├── explain.rs    # 支持/反驳链组装（mkg_explain 后端）
-└── seed/         # build_mkg.py 产物导入（MeSH/DrugCentral/WHO 子集 + manifest 签名）
+└── seed/         # build_mkg.py 产物导入（MeSH/DrugCentral/WHO 子集 + manifest 签名）；全流程见技术方案 §3.1（上游离线生产 → 签名种子包分发 → 客户端只读查询）
 ```
 
 - **图查询**：`WITH RECURSIVE` CTE 多跳链——不引入图数据库，SQLite 够用（§2 选型纪律）。
-- **抽取管线与审核队列（S6 闭环）**：MedGemma 辅助文献关系抽取（约束解码产出 `{src, dst, relation, citation}` 候选）→ 候选边落 `review_queue(id, src, dst, relation, evidence_id, status(pending/approved/rejected), reviewer, decided_at)` → 人工审核（临床治理结构，§9.1）→ **仅 approved 边进入加权图**；拒绝理由回流为抽取提示的少样本示例（学习闭环由此开始）。
-- **缺口检测**：模型声明"图中没有 X 的边"→ 自动写入 review_queue 候选——需求驱动的图生长。
+- **抽取管线与审核队列（S6 闭环，上游治理）**：MedGemma 辅助文献关系抽取（约束解码产出 `{src, dst, relation, citation}` 候选）→ 候选边落**上游构建侧**的 `review_queue(id, src, dst, relation, evidence_id, status(pending/approved/rejected), reviewer, decided_at)` → 人工审核（临床治理结构，§9.1）→ **仅 approved 边进入下一版种子包**；拒绝理由回流为抽取提示的少样本示例（学习闭环由此开始）。客户端不做抽取、不做审核、不晋级任何边。
+- **缺口检测**：模型声明"图中没有 X 的边"→ 客户端记录缺口建议到本地 outbox，上游据此生成 `review_queue` 候选——需求驱动的图生长。
 - **边权重**：weight 是数据（版本化、可审计），初值 1.0，经审核结果与结局反馈（§10.8）调整——不在逻辑中硬编码。
 
 ### 3.2 DHSSM——`crates/dhssm`（S3/S4，量化状态模型）
@@ -133,7 +136,7 @@ crates/mkg/
 **总序**：用户的核心洞见——疾病不是一条依赖边，而是**量化状态空间中的一条轨迹**。作用五条：① **风险轨迹**——分散的体征/化验/影像变量 → 每患者时间序列 → 发病窗口预测，纵向增长率（动脉瘤 mm/年、eGFR 斜率）往往比单次测量更有临床意义；② **机制解释**——driving_paths 回答"为什么会得病"，由拟合系数 + MKG 机制边生成，而非 LLM 自由发挥；③ **决策支撑**——为 drug_recommend 与照护计划引擎（目标状态 + 干预触发，§3.10）提供量化基础；④ **可审计性**——阈值/系数全部是版本化数据，S5 可解释性的地基；⑤ **主权**——app 只运行参数，永不端上训练。设计分两层，确定性优先：
 
 **小结介绍**（两层设计，确定性优先）：
-- **第 1 层——确定性状态引擎（现在即可构建，完全可审计）**：每患者状态向量 `x(t) = [BP_s, BP_d, HbA1c, CRP, BMI, Stress, Sleep, SpO2, Age, Smoking, Activity…]`（对话中的标准化变量表），以时间序列存入 SQLite（`states(patient_id, var, value, unit, t, source)`）；动力学 = 显式规则方程 + 临界阈值（如 `BP≥140 ∧ CRP≥10 ∧ BMI≥25 → 高 MI 风险`），`dx/dt` 用拟合的线性/SEM 风格系数近似（版本化参数 TOML）；趋势算子（导数、移动平均、拐点检测）→ 风险轨迹 + 发病窗口预测；每患者 θ（代谢率、炎症敏感性）从自身历史估计（贝叶斯更新/最小二乘——纯 Rust，无端上训练框架）；每个阈值与系数都是**数据，版本化且可审计**——这正是让实体推理可审核（S5）、可归因（§3.5）的关键。
+- **第 1 层——确定性状态引擎（现在即可构建，完全可审计）**：每患者状态向量 `x(t) = [BP_s, BP_d, HbA1c, CRP, BMI, Stress, Sleep, SpO2, Age, Smoking, Activity…]`（对话中的标准化变量表），以时间序列存入 SQLite（`states(patient_id, var, value, unit, t, source)`）；动力学 = 显式规则方程 + 临界阈值，`dx/dt` 用**手工设定**的线性/SEM 风格系数近似（版本化参数 TOML，拟合归第 2 层）；趋势算子（导数、移动平均、拐点检测）→ 风险轨迹 + 发病窗口预测；每患者 θ（代谢率、炎症敏感性）从自身历史估计（贝叶斯更新/最小二乘——纯 Rust，无端上训练框架）；每个阈值与系数都是**数据，版本化且可审计**——这正是让实体推理可审核（S5）、可归因（§3.5）的关键。阈值示例（如 `BP≥140 ∧ CRP≥10 ∧ BMI≥25`）仅为占位说明、**未经临床审核，不得作为出厂规则**，须经 §9.1 临床治理后方可进入参数表。
 - **第 2 层——拟合动态模型（离线，Phase 1+）**：非线性动力学（LSTM/SEM/贝叶斯状态空间）在开放纵向数据上**离线**拟合（NHANES 公开；MIMIC-IV 需 PhysioNet 资质认证；Framingham/UK Biobank 需申请），导出为 app 应用的参数文件；App *运行*模型，从不在端上训练——与本地优先、HAI-DEF、“医疗数据不出设备”的主权叙事一致。
 - **输出契约**：`dhssm_predict(patient, horizon)` → `{risk_score, onset_window, driving_paths: [(variable → mechanism → outcome)], intervention_points[]}`——驱动路径即"为什么会得病"机制解释，而非自由发挥的 LLM 散文。
 - **暴露的工具**：`dhssm_track`（写入状态时间序列：体征/化验/影像量化变量）、`dhssm_predict`——注册为 registry 普通项，自动获得清单注入、三态权限、强制审计、语法约束与错误反馈自校正（§2 框架层模型无关）。
@@ -148,10 +151,10 @@ crates/dhssm/
 ├── estimate.rs    # 每患者 θ：贝叶斯更新/最小二乘（纯 Rust，无训练框架）
 ├── trajectory.rs  # 风险轨迹 + 发病窗口 + driving_paths 组装
 ├── predict.rs     # dhssm_predict 输出契约
-└── params/        # 版本化 TOML 系数/阈值文件（include! 进二进制）
+└── params/        # L1 版本化 TOML 系数/阈值文件（include! 进二进制）；L2 拟合参数以签名 TOML 包经数据包通道分发，不编译进二进制
 ```
 
-- **L2 拟合管线（`scripts/fit_dhssm.py`，Phase 1+）**：输入 = 开放纵向数据（NHANES 公开分期；MIMIC-IV/Framingham/UK Biobank 受 G3 门禁 §5）；方法 = L1 线性/SEM 系数拟合（按队列）+ 阈值标定（临床先验 → 审核队列），L2 非线性状态空间（按器官路径）；输出 = 参数 TOML + manifest 签名 → 随 app 版本或 x-m 签名增量分发；验证 = 留出纵向数据分期预测发病窗口 + 临床医生合理性评价（M2 退出标准）；环境 uv/lockfile 固定可复现（§8-4）。
+- **L2 拟合管线（`scripts/fit_dhssm.py`，Phase 1+）**：输入 = 开放纵向数据（NHANES 公开分期；MIMIC-IV/Framingham/UK Biobank 受 G3 门禁 §5）；方法 = L1 线性/SEM 系数拟合（按队列）+ 阈值标定（临床先验 → 审核队列），L2 非线性状态空间（按器官路径）；输出 = 参数 TOML + manifest 签名 → 经数据包下载通道签名增量分发（模型/知识包通道，非 x-m；x-m 只分发小程序）；验证 = 留出纵向数据分期预测发病窗口 + 临床医生合理性评价（M2 退出标准）；环境 uv/lockfile 固定可复现（§8-4）。
 - **集成点**（横切，无新基础设施）：影像量化变量进状态向量（§3.7 决策 3）；PRS/遗传先验（§11）作静态先验；结局采集（§10.8）馈入校准；照护计划引擎建立在轨迹之上（§3.10）。**验证**：L2 效度验证通过前风险数字按"指标"呈现，通过后才按"预测"呈现（§8-5）。
 
 ### 3.3 药理学推理链（S3）
@@ -203,7 +206,7 @@ report = {
 }
 ```
 
-- **ed25519 签名基础设施已存在**（设备身份、X 插件签名）——报告签名、时间戳记录、决策日志引用 → 对话中的"完整责任闭环"（可追溯、可审计、可归因）构建在现有机制上，而非新密码学。
+- **ed25519 签名基础设施已存在**（设备身份、X 插件签名）——报告签名、时间戳记录、决策日志引用 → 对话中的"完整责任闭环"（可追溯、可审计、可归因）构建在现有机制上，而非新密码学。注意：当前审计日志为 best-effort 纯 JSON 行追加（`apps/cli/src/capabilities/audit.rs`），无哈希链与防篡改；"责任闭环"须在 Phase 0 前补哈希链 + 定期封存设计（§9.3），否则只能称为可追溯日志。
 - 渲染为：聊天消息（现有气泡合成器 + Typst 公式）、可导出 PDF（X pdfview 或报告渲染器）、轨迹图（X 小程序 canvas / 离线 Plotly 等价物）。
 - 置信度 + "需人工复核"标记是结构化字段，而非凭感觉——部署模式（§6）决定是否由人工签核。
 
@@ -223,7 +226,7 @@ report = {
 
 **实现原理**：
 - `inquiry_next` 契约：`{state?, complaint?}` → 下一问/检查建议；模板（WHO/NICE 风格）是版本化 MKG 数据（§3.1），问诊进度 = 证据状态机（哪些槽位已填 → 缺什么）。
-- `red_flag_scan`：`{text}` → `{hits: [{rule, severity, action}]}`；语料是版本化数据，召回率是 M1 退出标准（§6）；命中 → 急救响应流程（F7'）**强制触发，不经模型自觉**。
+- `red_flag_scan`：`{text}` → `{hits: [{rule, severity, action}]}`；语料是版本化数据，召回率是 M1 退出标准（§6）；命中 → 急救响应流程（F7'）**强制触发，不经模型自觉**。落点是 `apps/chat/src/ai.rs` actor 层在进入 `agent_loop` **之前**的确定性预扫描拦截（`Cmd::Send`/`VoiceTurnStream` 入口），不是普通 Tool 调用；同名 Tool 仅供模型在对话中复查。`Cmd::Ask`（@bot）同样先过预扫描，但只获得只读工具子集（`mkg_query`、`clinical_calc`），不获得写入类工具与 `drug_recommend`。
 - 完整契约见 §3.12 总表。
 
 ### 3.7 血管影像管线——CTA 分割、重建、定量（S2 扩展，分级）
@@ -262,7 +265,7 @@ report = {
 **总序**：医疗流程以三个清单为键——问题清单、用药清单（当前 + 既往）、过敏清单；下游一切以它们为键：DDI 检查需用药清单、禁忌检查需过敏 + 问题清单、DHSSM 风险需问题清单作为先验（§10.1）。PHR 是跨就诊的纵向骨架；DHSSM 状态是其一个组件，而非全部记录。
 
 **小结介绍**：
-- **三清单**：问题（label/onset/status）、用药（当前 + 既往：drug/dose/route/起止）、过敏（allergen/reaction/severity）——一等 SQLite 结构而非 JSON  blob，配套清单管理工具（读/写）。
+- **三清单**：问题（label/onset/status）、用药（当前 + 既往：drug/dose/route/起止）、过敏（allergen/reaction/severity）——一等 SQLite 结构而非 JSON blob；**不设模型工具**，由 Rust 内部钩子在 `inquiry_next`/`report_extract`/`dhssm_track` 执行时同步维护，模型永不直接写表。
 - **PHR 聚合**：问题、用药、过敏、化验/影像史、就诊摘要——全部以 patient profile 为键。
 - **异步证据整合**：真实照护带外到达（今天症状、3 天后化验、下周影像）→ "新证据到达 → 重估 → 通知用户"工作流。
 
@@ -283,7 +286,7 @@ report = {
 - 触发求值是确定性的：`dhssm_track` 写入新状态 → 触发器表达式经 Rust 求值（与 §3.2 L1 阈值同一模式）→ 动作生成（提醒/升级/转诊文书 §10.4）——不经模型自觉。
 - 目标是数据：目标表达式与随访节奏来自指南（版本化、可审计），个体化参数（年龄/合并症）是数据表；目标随时间渐进调整。
 - 提醒：桌面经现有 notify-rust 依赖；移动端后续（§10.2）。
-- 闭环：疗效评估（§10.6）→ 结局采集（§10.8 → §3.9）→ 目标/触发器校准 → 阈值更新走审核队列（S6）。
+- 闭环：疗效评估（§10.6）→ 结局采集（§10.8 → §3.9）→ 目标/触发器校准 → 阈值更新走**上游**审核队列（S6，客户端不晋级）。
 
 ### 3.11 clinical_calc——确定性评分引擎
 
@@ -293,13 +296,13 @@ report = {
 
 **实现原理**：
 - 统一契约：`clinical_calc({calculator, params}) → {result, formula_version, inputs_echo, references[]}`——每个结果回显输入与公式版本（证据行，§3.1）。
-- 规则是数据：公式/阈值/参考范围是版本化 TOML（与 §3.2 `params/` 同模式），**人群感知**参考范围（年龄/性别/妊娠分层，§12）——非单值。
+- 规则是数据：公式/阈值/参考范围是版本化 TOML（与 §3.2 `params/` 同模式），**人群感知**参考范围（年龄/性别/妊娠分层，§9.4）——非单值。Lung-RADS / Agatston 的尺寸与负荷**算术**归 `vasc_measure`（§3.7），`clinical_calc` 只提供其公式与参考范围数据，避免两处重复实现。
 - 金标准测试：每个计算器带发表来源测试向量（如 CKD-EPI 原文病例），CI 强制——计算器变更须通过全部向量。
 - 边界：计算器选择与临床解释属模型/医师；clinical_calc 只提供确定性算术并回显输入——错误输入产生错误结果，但结果永远可追溯。
 
 ### 3.12 医疗工具契约总表（11 工具）
 
-全部实现现有 `Tool` trait（`crates/agent`），自动获得清单注入、三态权限（默认询问姿态）、强制审计、语法约束调用与错误反馈自校正。
+全部实现现有 `Tool` trait（`crates/agent`），自动获得清单注入、三态权限（默认询问姿态）、强制审计与错误反馈自校正；语法约束仅在后端支持时启用（Track B 为默认，Track A 待验证，技术方案 §6-1）。例外：`red_flag_scan` 的强制路径是 actor 层预扫描拦截（§3.6），Tool 版仅供复查；PHR 三清单不设模型工具（§3.9）。
 
 | 工具 | 输入 | 输出 | Phase |
 |---|---|---|---|
@@ -336,10 +339,10 @@ report = {
 ```
 crates/
 ├── agent/          # 现有，不动的核心（Tool trait、注册表、循环、llama 后端）
-├── mkg/            # 新建：知识图谱存储 + CTE 链查询 + 证据 + 抽取管线钩子
+├── mkg/            # 新建：独立 mkg.db 的种子包安装 + CTE 链查询 + 证据（只读；抽取/审核在上游）
 ├── dhssm/          # 新建：状态模式、时间序列存储、确定性动力学、θ 估计、轨迹
 ├── core/            # 现有：配置（目录元数据）、加密、存储
-├── sqlite/          # 现有：+ states/nodes/edges/evidence/reports/review_queue/phr_*/care_* 表（迁移）
+├── sqlite/          # 现有：+ states/reports/phr_*/care_* 表（迁移；MKG 不在此库）
 apps/
 ├── cli/
 │   └── src/capabilities/
@@ -355,7 +358,7 @@ apps/
 │   ├── medical.rs     # 新建：报告组装、签名、红旗检测、部署模式门禁
 │   └── ui/            # 报告视图、轨迹图、问诊 UI
 scripts/
-├── build_mkg.py       # 新建（Phase 1）：开放来源离线组装知识库 → SQLite 种子
+├── build_mkg.py       # 新建（Phase 0 手工种子 / Phase 1 离线组装）→ 签名种子包（全流程见技术方案 §3.1）
 ├── fit_dhssm.py       # 新建（Phase 1+）：离线动力学拟合 → 参数 TOML 导出
 ├── variant_effects.py  # 新建（Phase 1+）：变异节点离线 ESM/AlphaMissense 打分 → 证据行（§11.5）
 ├── register_3d.py     # 新建（Phase 2）：离线 ITK/Elastix 管线
@@ -365,7 +368,7 @@ scripts/
 
 依赖方向保持无环：`crates/agent ← apps/cli ← apps/chat`；`mkg`/`dhssm` 是被 `apps/cli` 能力依赖的叶子 crate。所有新代码为纯 Rust + SQLite → 全平台编译（移动端获得文本采集 + DHSSM 追踪；视觉/问诊 UX 优雅降级）。
 
-**模型路由**：一次一个活动 LLM（`SELECTED` 静态）；桌面 = MedGemma-2-26B（Q4 ~20GB 池；按量化发现优先 Q6/Q8 档），移动 = E4B（可行时）。真正的多模型路由（医疗→MedGemma，日常→Qwen3）留待 Phase 1 后评估。
+**模型路由**：一次一个活动 LLM（`SELECTED` 静态）；桌面 = MedGemma-2-26B（Q4 ~17GB 文件 + KV 池；Google 官方目标为 80GB+ GPU，消费级 Q4 可行性为开放问题，见技术方案 §6-15），移动 = E4B（可行时；GGUF 与 LiteRT-LM 两种移动路径须在 M3 前决策）。真正的多模型路由（医疗→MedGemma，日常→Qwen3）留待 Phase 1 后评估。
 
 ---
 
@@ -387,7 +390,8 @@ scripts/
 ## 6. 实施路径
 
 ### Phase 0——ChatX 上的诊断智能体 v1（数周；无临床声明）
-**构建**：MKG-lite（MeSH + DrugCentral + WHO 指南种子 → SQLite）、**PHR 三清单（问题/用药/过敏——§10.1）作为一等 SQLite 结构**及配套清单管理工具、DHSSM 第 1 层（确定性规则 + 阈值 + 用户录入生命体征的趋势追踪）、工具（`mkg_query`、`drug_recommend`、`dhssm_track`、`clinical_calc`、`red_flag_scan`、`report_extract`）、结构化问诊流（含家族/遗传史）、签名报告 v1、审计。
+**构建**：MKG-lite（**手工策展的呼吸场景种子**——仅 MeSH 描述词 + 人工录入的药物条目，不批量导入 DrugCentral/WHO；签名种子包安装到独立 `mkg.db`，全流程见技术方案 §3.1）、**PHR 三清单（问题/用药/过敏——§10.1）作为一等 SQLite 结构**（Rust 内部钩子维护，非模型工具）、DHSSM 第 1 层（确定性规则 + 阈值 + 用户录入生命体征的趋势追踪）、工具（`mkg_query`、`drug_recommend`（Phase 0 仅限手工策展子集，不输出组织浓度预测）、`dhssm_track`、`clinical_calc`、`red_flag_scan`、`report_extract`）、结构化问诊流（含家族/遗传史）、签名报告 v1、审计。
+**门禁**：G4 + G2-lite（手工药物子集的许可逐项核查；DrugCentral 批量摄取待 G2 解决后 Phase 1 再做）。
 **产品边界（首诊禁止）**：消费级提供健康教育、监测与随访支持；对初诊患者的自主诊断声明在中国不是合法可用的消费级功能（§10.7）——诊断权落在医师版（Phase 2→3）。文案与 UI 必须在结构上体现这一分层。
 **退出标准**：端到端闭环在设备上有界场景集上运行（如呼吸症状 + 生命体征）：采集 → MKG 锚定的鉴别诊断带证据链 → DHSSM 风险轨迹 → 签名报告 → 审计轨迹。评估：MedQA 风格子集 + 红旗召回语料。
 **为何先行**：每个部件都复用现有 ChatX 机制（工具、审计、签名、SQLite、语音、视觉）；新工作是知识基础设施，而这本来就是真正的瓶颈。
@@ -412,7 +416,7 @@ scripts/
 | 里程碑 | 内容 | 门禁 | 规模 |
 |---|---|---|---|
 | **M0 ✓** | MedGemma-2-26B 进入桌面目录 | — | 已完成 |
-| **M1 = Phase 0** | MKG-lite + PHR 三清单 + DHSSM L1 + 医疗工具 + 问诊 + 签名报告 + 红旗 + 首诊禁止分层边界 | G4 | 数周 |
+| **M1 = Phase 0** | MKG-lite（手工种子包）+ PHR 三清单 + DHSSM L1 + 医疗工具 + 问诊 + 签名报告 + 红旗 + 首诊禁止分层边界 | G4 + G2-lite | 数周 |
 | **M2 = Phase 1a** | DHSSM L2 拟合 + 照护计划 v1 + MKG 抽取管线 + PGx/家系/携带者风险（§11）+ 评估集 | G1–G3、G7 | 数月 |
 | **M3 = Phase 1b** | 2D 定位 + 口述 + 量化档位 + 移动端 E4B | G3 | 数月 |
 | **M4 = Phase 2** | 3D 配准 + 血管 V-B + PK/PD + 临床验证 | G5、G6、G8 | 年级别 |
@@ -431,7 +435,7 @@ scripts/
 7. **128K 上下文的 KV 预算**——`kv_budget_mb=2048` 对长 EHR/状态历史偏小；按模型的医疗预算指引（设置提示）。
 8. **HAI-DEF 透传**——无权重捆绑 + EULA 条款是 Phase 0 基线；衍生模型分发将触发 HAI-DEF 条款 §3.1 义务（无微调计划）。
 9. **采样参数**——temp=0.8 硬编码；医疗推理受益于更低温度 → 按模型元数据（M2）。
-10. **@bot 路径按设计无工具**——家庭群医疗问答需要把诊断工具集接入 `Cmd::Ask`（M2）。
+10. **@bot 路径按设计无工具**——家庭群医疗问答在 M2 接入 `Cmd::Ask` 的**只读工具子集**（`mkg_query`、`clinical_calc` + actor 层红旗预扫描），不接入写入类工具与 `drug_recommend`。
 11. **血管/器官定量声明是器械软件**——自动狭窄 %、FFR-CT 级、结节 CAD 声明触发 NMPA 三类（海外 FDA 路径）；V-A/V-B 停留在"测量、需复核"直到 G8 解决（§3.7）。
 
 ---
@@ -477,7 +481,7 @@ scripts/
 ### 9.6 技术与运营
 - **延迟预算**：26B MoE 消费级硬件上的交互式问诊——tokens/s 目标与流式 UX 预期（现有机制有帮助；Phase 0 测量）。
 - **测试策略**：医疗计算金标准测试（CrCl/给药）、MKG 查询回归、拒绝边界红队测试、量化敏感性测试集（M3 提到评估但无方法）。
-- **知识库与模型更新分发**：经 x-m 的签名增量更新；模型版本迁移（MKG/DHSSM 参数可能依赖模型能力）。
+- **知识库与模型更新分发**：经数据包下载通道（模型/知识包，非 x-m）的签名增量更新；模型版本迁移（MKG/DHSSM 参数可能依赖模型能力）。
 - **生产监控/漂移**：为后续设备群部署——现在设计钩子（审计日志已有；补充结局反馈采集）。
 
 ### 9.7 组织与范围纪律

@@ -22,7 +22,7 @@
 | LLM 推理 | **vendored llama.cpp**（`525dba565`，patch 进 workspace）+ GGUF + mtmd | ✅ 已有 | GEMMA4 arch、GEMMA4V/GEMMA4A 投影层已验证；Metal/Vulkan/CPU；`[patch.crates-io]` 保证单一 ggml 副本 |
 | 工具协议 | **Track B（prompt-based）**：系统提示清单 + 解析器；Track A（原生 chat template + GBNF）为可靠性升级路径 | ✅ 已有（D5） | 医疗工具集扩展先走 Track B；语法约束在 MedGemma 2 上验证后升级 |
 | 异步/并发 | **tokio** + actor 线程（`ai.rs` 的 `Cmd::Send → agent_loop` 模式） | ✅ 已有 | 推理在阻塞线程池，UI 经 channel 流式接收（`ToolEvent::Output` 已支持工具流式输出） |
-| 存储 | **SQLite（sqlx）** | ✅ 已有 + 迁移 | 新表 `states/nodes/edges/evidence/reports`（migration）；图查询 `WITH RECURSIVE` CTE；静态加密见 §6-10 |
+| 存储 | **SQLite（sqlx）** | ✅ 已有 + 迁移 | 患者表 `states/reports/phr_*/care_*` 走 `sqlite` migration；MKG 独立为签名种子包安装的 `mkg.db`（§3.1），图查询 `WITH RECURSIVE` CTE；静态加密见 §6-10 |
 | P2P / E2E | **libp2p** + `signaling`（chatx-signal/chatx-stun）；ed25519 设备身份 | ✅ 已有 | 家庭群 = 天然级联筛查通道（计划 §11.3）；报告签名复用设备身份 |
 | 小程序宿主 | **crates/wasmhost**：wasmer（Cranelift，桌面/Android）+ WAMR（iOS，解释器 + wamrc AOT 后备），同一 `x_` ABI | 🟡 P0 冒烟 | `policy.rs`（manifest/权限/内存限额/ed25519 签名校验）已规划；`x/x-m` 为骨架（列表/上传/签名验证/分发） |
 | 小程序 SDK | **x/appsdk**（Rust bindings + 文本光栅化原语） | 🟡 仅 4 个 import | 现有 `x_log/x_now_ms/x_frame_commit/x_input_poll`；扩展提案见 §5.3 |
@@ -43,10 +43,10 @@
 ```
 crates/
 ├── agent/            # 现有，零改动核心（Tool trait、注册表、agent_loop、llama 后端）
-├── mkg/              # 新建（叶子 crate）：nodes/edges/evidence 存储 + CTE 链查询 + 抽取管线钩子
+├── mkg/              # 新建（叶子 crate）：独立 mkg.db 种子包安装 + 只读 CTE 链查询 + 证据（抽取/审核在上游）
 ├── dhssm/            # 新建（叶子 crate）：状态模式、时间序列存储、确定性动力学、θ 估计、轨迹
 ├── core/             # 现有：config（目录元数据 + 按模型医疗预算提示）、crypto、storage
-├── sqlite/           # 现有：+ states/nodes/edges/evidence/reports 表（migration）
+├── sqlite/           # 现有：+ states/reports/phr_*/care_* 表（migration；MKG 不在此库）
 ├── wasmhost/         # 现有（P0 冒烟）：+ 新 x_ imports（§5.3）+ 医疗类小程序权限策略
 ├── voice/            # 现有：STT/TTS/VAD（医疗口述复用）
 ├── bridge/           # 现有 C-ABI：移动端医疗能力出口（不新增抽象）
@@ -61,7 +61,7 @@ apps/
 │   ├── medical.rs    # 新建：报告组装、ed25519 签名、红旗检测、部署模式门禁
 │   └── ui/           # 新建 .slint：报告视图、轨迹图、问诊 UI
 scripts/              # 新建（Python 离线管线，全部产出签名 artifact）：
-├── build_mkg.py      # Phase 1：开放来源 → SQLite 种子
+├── build_mkg.py      # Phase 0 手工种子 / Phase 1 离线组装 → 签名种子包（见 §3.1）
 ├── fit_dhssm.py      # Phase 1+：动力学拟合 → 参数 TOML
 ├── variant_effects.py # Phase 1+：ESM/AlphaMissense → evidence 行
 ├── register_3d.py     # Phase 2：ITK/Elastix 离线配准
@@ -82,6 +82,46 @@ crates/wasmhost ← apps/chat（小程序容器）；x/appsdk 只依赖 ABI，�
 
 关键纪律：`crates/agent` 的 `Tool` trait、注册表、agent_loop、llama 后端**不因医疗而改动**——医疗工具集是 registry 的普通注册项，自动获得清单注入、权限、审计、截断、错误反馈自校正。`mkg`/`dhssm` 作为叶子 crate 不反向依赖 apps。
 
+### 3.1 MKG 种子包全流程：上游离线生产 → 签名种子包分发 → 客户端只读查询
+
+MKG 的实现方式是三段式，**客户端只做最后一段**。原始数据源（MeSH、CPubMed-KG、PrimeKG/OptimusKG、KRAKEN 等）永远不进入客户端导入流程——它们是上游原料，不是客户端输入。
+
+```
+【上游离线生产（维护者/构建流水线，非运行时服务端）】
+  许可门禁 → 选源裁剪 → 规范化 ETL → 审核隔离 → 构建签名种子包
+        ↓
+【分发】
+  内置种子（首装） / 断点续传下载更新包 → 验签 + sha256 校验 → 原子安装
+        ↓
+【客户端只读查询】
+  mkg.db（独立于 messages.db）→ crates/mkg 递归查询 → mkg_query / mkg_explain 工具
+```
+
+#### 第 1 段：上游离线生产（`scripts/build_mkg.py`，Python，uv/lockfile 固定可复现）
+
+1. **许可门禁先行**：每个来源逐一登记许可状态并写入许可 manifest。NC / NC-SA / SA 类来源（BIOS、OptimusKG、DrugCentral、ChEMBL 等）不得无条件打包进商用客户端；SNOMED CT / UMLS、OMIM 等需许可的来源不进可再分发的客户端包，只能用于上游映射或机构版。许可未过关的来源直接出局，不进入 ETL。
+2. **按有界场景裁剪**：不导入全量图。Phase 0 以呼吸场景为种子疾病，展开 2 跳邻域；包体积预算为数 MB 至数十 MB。PrimeKG（936 MB CSV）、OptimusKG（784 MB ZIP）、KRAKEN（120.7M 边）等全量图只作上游参考，绝不整包下发。
+3. **规范化 ETL**：统一为固定模式——节点类型、关系枚举与 `crates/mkg/schema.rs` 的编译期枚举一致；每条边必须带 `evidence_id`；建别名表（中英文、俗称、旧称）；去重与来源冲突处理。Phase 0 先用手工策展的 JSONL 种子跑通端到端，Phase 1 再接入 MeSH、MONDO、HPO、CPubMed-KG 子集与 DrugCentral 子集。
+4. **审核隔离（上游治理，客户端不参与）**：文献抽取只产出候选边，进入隔离区 `review_queue`，经人工审核后仅 `approved` 边可入包。拒绝理由回流为抽取提示的少样本示例。客户端不做抽取、不做审核、不晋级任何边。
+5. **构建签名种子包**：产出预构建好的 SQLite 文件 `mkg-<kb_version>.db` + `manifest.json`（`kb_version`、schema 版本、各来源版本与许可清单、sha256、`built_at`），用**离线发布私钥**做 ed25519 签名（与设备身份密钥分离：设备身份签报告，发布私钥签知识包）。CI 校验：签名、模式、许可清单完整性、金标准查询回归。
+
+#### 第 2 段：分发与安装（客户端只消费成品包）
+
+- **首装**：种子包随应用内置于 `crates/mkg/seed/`，首次启动安装到 profile 目录的 `mkg.db`。
+- **更新**：复用 `apps/chat/src/models.rs` 已有的断点续传模式（`.part` + Range 续传 + finalize rename），目录元数据进 `chatx_core::config` 并沿用允许主机白名单。分发通道是模型/数据包下载，不是 x-m（x-m 只分发小程序）。
+- **安装护栏**：下载完成先验签（内置发布公钥）并校验 sha256 → `PRAGMA integrity_check` + schema 版本检查 → 原子 rename 到 `mkg.db`，保留上一版本备份；任一步失败则回滚到上一版本，绝不留下半安装状态。
+
+#### 第 3 段：客户端只读查询（`crates/mkg` + `apps/cli/src/capabilities/medical/`）
+
+- **独立库**：`mkg.db` 与患者数据用的 `messages.db` 分离，知识包可整包替换而不触碰患者记录。
+- **同步桥接**：`Tool::execute` 是同步接口，actor 线程不在 tokio 上下文内。照搬 `search_chats.rs` 的模式——`OnceLock<Pool>` + 私有 current-thread runtime 用 `block_on` 桥接 `crates/mkg` 的异步查询；测试用 `with_db_path` 注入临时库。
+- **查询护栏**：`WITH RECURSIVE` CTE 多跳查询，`depth ≤ 4`、`limit` 上限、路径去环；只查 `approved` 边且只查当前激活的 `kb_version`（`mkg_meta` 记录）；模型传入的自由文本先做别名解析（精确 → 别名表），歧义返回候选列表、查不到返回明确错误，绝不让模型猜。
+- **工具接入**：`mkg_query`、`mkg_explain` 实现 `Tool` trait，`Danger::ReadOnly`，但在 `apps/chat/src/ai.rs` 注册时显式覆盖为 `Ask` 策略（医疗工具默认询问姿态）；审计自动走现有 `audit::install`。`mkg_explain` 的支持/反驳链在 Rust 里确定性组装，不让 LLM 自由评分。
+
+#### 明确禁止（客户端侧）
+
+客户端不导入原始数据源、不做 ETL、不做文献抽取、不做变异效应 GPU 打分、不做审核晋级、不修改边权重。真实就诊结局反馈只回流到上游，作为下一版包的权重校准输入；客户端的图始终是已审核的只读快照。
+
 ---
 
 ## 4. 端到端流程
@@ -91,8 +131,8 @@ crates/wasmhost ← apps/chat（小程序容器）；x/appsdk 只依赖 ABI，�
 ### F1 文本问诊（主流程，Phase 0 即全量可用）
 
 ```
-用户输入（Slint 聊天页 / 语音 F3 / @bot）
-  → red_flag_scan（确定性关键词/正则层，置于模型之前，计划 §3.6）
+用户输入（Slint 聊天页 / 语音 F3 / @bot 只读路径）
+  → red_flag_scan（确定性关键词/正则层，actor 层预扫描拦截、置于 `agent_loop` 之前，非普通 Tool 调用，计划 §3.6）
   → 命中红旗 → 急救响应流程（F7'，§计划 10.4）【强制，不经模型自觉】
   → 未命中 → agent_loop：medical 档案系统提示（工具清单注入）
       ├─ inquiry_next / mkg_query（MedGemma 2 工具调用循环，GBNF/prompt 协议）
@@ -192,7 +232,7 @@ tel: 拨打急救、位置共享（X SDK geo）、旁观者 CPR 节奏指导（�
 
 1. **信任原则**：密码学、权限、审计、推理、存储、医疗定量计算 → **永远 Rust**（信任根）。小程序是不可信沙箱代码，永不直接触达 SQLite/权重/网络。
 2. **计算归属原则**：医疗定量计算（狭窄 %、孟德尔算术、CrCl、DDI、Lung-RADS 尺寸）→ **永远 Rust 工具**（可审计、金标准测试、零幻觉、语法约束）；小程序只做呈现与交互。计算器类小程序的"算术"也必须经宿主工具或极简纯算术 + 宿主复核。
-3. **更新节奏原则**：呈现/交互迭代快 → 小程序（x-m 签名分发，热更新，不动主程序版本）；算法/知识/ABI → Rust + 离线管线（随 app 版本发布，经审计）。
+3. **更新节奏原则**：呈现/交互迭代快 → 小程序（x-m 签名分发，热更新，不动主程序版本）；算法/ABI → Rust + 离线管线（随 app 版本发布，经审计）；知识包（MKG/DHSSM 参数）→ 数据包下载通道签名增量分发（§3.1），不走 x-m。
 4. **降级保障原则**：小程序运行时不可用（旧设备、iOS 解释器吞吐不足、WASM 未启用）时，Slint 原生 UI 必须有完整回退——主流程（F1–F3）永不依赖小程序存活。
 
 ### 5.2 决策矩阵
@@ -201,7 +241,7 @@ tel: 拨打急救、位置共享（X SDK geo）、旁观者 CPR 节奏指导（�
 |---|---|---|
 | LLM 推理、约束解码、流式输出 | Rust（crates/agent） | 信任根；WASM 沙箱不应触达权重/KV |
 | 工具注册表、三态权限、审计 | Rust（agent + capabilities） | D2 既定；审计不可关 |
-| MKG/DHSSM 存储与查询 | Rust（crates/mkg、dhssm + sqlite） | 静态加密、migration、CTE 查询在服务端侧 |
+| MKG/DHSSM 存储与查询 | Rust（crates/mkg、dhssm + sqlite） | 客户端本地：MKG 为独立 `mkg.db` 只读查询（§3.1）；DHSSM 状态在 sqlite migration 表中，静态加密见 §6-10 |
 | 医疗定量计算（11 个工具） | Rust（apps/cli/capabilities/medical/） | 原则 2：可审计、可金标准测试 |
 | 红旗检测 | Rust（模型之前的确定性层） | 绝不依赖模型自觉 |
 | 报告组装、ed25519 签名 | Rust（apps/chat/medical.rs + core） | 设备身份签名基础设施已存在 |
@@ -259,8 +299,8 @@ ABI 纪律：只增不改不删（append-only）；manifest 声明所需 import 
 | 里程碑 | 技术交付（代码级） | 验证 |
 |---|---|---|
 | **M0 ✓** | MedGemma-2-26B 目录条目（config.toml + models.rs） | 已交付 |
-| **M1 = Phase 0** | `crates/mkg`、`crates/dhssm`（L1）、`apps/cli/capabilities/medical/`（11 工具中的 6 个：mkg_query、drug_recommend、dhssm_track、clinical_calc、red_flag_scan、report_extract）、`apps/chat/medical.rs` + 医疗档案、sqlite migration（states/nodes/edges/evidence/reports + 静态加密）、红旗语料、签名报告 v1、审计 | 有界场景端到端（F1）；MedQA 子集 + 红旗召回 |
-| **M2 = Phase 1a** | `fit_dhssm.py`（DHSSM L2）、照护计划引擎 v1、`variant_effects.py`、PGx/家系/carrier_risk、MKG 抽取管线 + 审核队列、评估集、采样参数元数据、@bot 医疗工具集接线 | DHSSM 留出验证；MKG 审核增速；PGx 规则金标准测试 |
+| **M1 = Phase 0** | `crates/mkg`、`crates/dhssm`（L1）、`apps/cli/capabilities/medical/`（11 工具中的 6 个：mkg_query、drug_recommend、dhssm_track、clinical_calc、red_flag_scan、report_extract）、`apps/chat/medical.rs` + 医疗档案、sqlite migration（states/reports/phr_*/care_* + 静态加密）、独立 `mkg.db` 手工种子包安装、红旗语料、签名报告 v1、审计 | 有界场景端到端（F1）；MedQA 子集 + 红旗召回 |
+| **M2 = Phase 1a** | `fit_dhssm.py`（DHSSM L2）、照护计划引擎 v1、`variant_effects.py`、PGx/家系/carrier_risk、MKG 抽取管线 + 上游审核队列、评估集、采样参数元数据、@bot 只读工具子集接线 | DHSSM 留出验证；MKG 审核增速；PGx 规则金标准测试 |
 | **M3 = Phase 1b** | Stage A 2D 定位（F2 + DICOM 转换路径）、语音口述、量化档位评估、移动端 E4B、`x_ai_query` import（若 X 就绪） | G-A 门禁（vs 放射科阅片）；延迟预算实测 |
 | **M4 = Phase 2** | `register_3d.py`、`segment_vessels.py`（V-B）、Bevy 3D 渲染管线、轨迹可视化小程序、PK/PD popPK 拟合、部署模式门禁执行 | G-B（TRE）、G-C（popPK）、G-D（盲态阅片） |
 | **M5 = Phase 3** | V-C（法规门禁内）、获批场景上线、知识库更新节奏、设备群模型更新、家庭级联流程（F7） | G-E（法规就绪）；上市后监测钩子 |
